@@ -65,7 +65,7 @@ lore = "lore.vllm.plugin:register_vllm_plugins"
 lore = "lore.quail.plugin:LOREQuailPlugin"
 
 [tool.setuptools.packages.find]
-where = ["."]
+where = ["src"]
 include = ["lore*"]
 
 [tool.pytest.ini_options]

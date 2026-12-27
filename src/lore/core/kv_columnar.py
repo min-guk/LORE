@@ -220,7 +220,8 @@ def _encode_layer_rg(torch, layer_kv: Any, codec_name: str,
     if codec_name == "bf16zc" and piece_bytes != kv_store.PIECE_BYTES:
         import struct
 
-        import zstandard
+        from lore.core.kv_cpu_fast import get_zstandard_compat
+        zstandard = get_zstandard_compat()
 
         pairs = layer_kv.contiguous().view(torch.uint8).view(-1, 2)
         hi = pairs[:, 1].contiguous().cpu().numpy()

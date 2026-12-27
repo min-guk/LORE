@@ -6922,7 +6922,8 @@ def decode(t, g, cid, L, H, D, P, ext=(0, 0), pieces=None, piece_bytes=None):
                 .view(L, 2, P, H, D)
             )
         import numpy as np
-        import zstandard
+        from lore.core.kv_cpu_fast import get_zstandard_compat
+        zstandard = get_zstandard_compat()
 
         host = g.cpu().numpy()
         z = zstandard.ZstdDecompressor()
@@ -7012,7 +7013,8 @@ def _decode_qcol_doc_cpu(
         src_offs, src_sizes, dst_offs, uncomp_sizes = parsed
 
     if cid == CODECS["bf16zc"]:
-        import zstandard
+        from lore.core.kv_cpu_fast import get_zstandard_compat
+        zstandard = get_zstandard_compat()
 
         z = zstandard.ZstdDecompressor()
         hi_np = np.empty(total_lo, dtype=np.uint8)
@@ -7087,7 +7089,8 @@ def encode(t, kv, name):
             high = b"".join(x.ljust(_pad16(len(x)), b"\0") for x in [table] + blobs)
             low = b"".join(low_parts)
             return high + low, (len(high), len(low))
-        import zstandard
+        from lore.core.kv_cpu_fast import get_zstandard_compat
+        zstandard = get_zstandard_compat()
 
         if name == "bf16e8":
             hi = ((pairs[:, 1] << 1) | (pairs[:, 0] >> 7)).contiguous()

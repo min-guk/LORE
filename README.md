@@ -1,109 +1,90 @@
-# LORE (`lore-kv`)
+# LORE (`lore-kv` v0.2)
 
-**LORE & CLORE: Standalone Cost-Based & Columnar Transformer KV Cache Engine for Semantic Analytics and Serving**
+**LORE & CLORE: Standalone Batch/Multi-Query Transformer State Optimizer & Columnar KV Execution Engine**
 
-Unlike general-purpose key-value databases (RocksDB / Redis), `lore-kv` manages **context-dependent intermediate Transformer KV activations** across GPU HBM, Host DRAM, local NVMe (`O_DIRECT`), and Cloud Object Storage (Amazon S3 / S3 Express One Zone). Given a batch or SQL query over recurring text, image, or audio documents, LORE decides what to materialize, how to compress it losslessly (`QKV3` / `bf16e8` E8-ANS / multi-dtype TBP-ANS), when to stream it layer-by-layer into an **O(1) 2-layer flat GPU slab (`CLORE`)** with statistical early-exit (`LTT` / `CRC`), and when to recompute from raw inputs.
+Unlike general-purpose key-value stores (RocksDB / Redis) or online-only chat block-offload pipes (LMCache / Mooncake), `lore-kv` is built for **workloads that repeatedly query, filter, join, extract, or audit documents, images, and audio** across GPU HBM, Host DRAM, NVMe (`O_DIRECT`), and Cloud Object Storage (S3 / S3 Express).
 
-`lore-kv` runs with **0 lines of fork/modification** to vLLM, SGLang, or Quail.
-
----
-
-## 3-Layer Standalone Architecture
-
-```
-┌───────────────────────────────────────────────────────────────────────────┐
-│ Layer 3: Declarative SQL & Multimodal Batch Frontend (`lore.runtime`)     │
-│  • DuckDB + PyArrow vectorized UDFs (`LORESQLSession`)                    │
-│  • 5 Semantic Operators: SEM_FILTER, SEM_CLASSIFY, SEM_MAP,               │
-│    SEM_SCORE, SEM_JOIN (cost-based cross-modal anchor orientation)        │
-│  • Optional ~100-line `ExternalKVPlugin` adapter for CMU Quail            │
-├───────────────────────────────────┬───────────────────────────────────────┤
-│ Layer 2a: vLLM Plugins            │ Layer 2b: SGLang Plugin               │
-│ (`lore.vllm`, 0-line vLLM fork)   │ (`lore.sglang`, 0-line SGLang fork)   │
-│  • `LOREKVConnectorV1` (Paged)    │  • `LOREHiCacheStorage`               │
-│  • `CLOREKVConnectorV1`           │    (`--hicache-storage-backend        │
-│    (`wait_for_layer_load` &       │     dynamic`)                         │
-│     `save_kv_layer` streaming)    │  • V1 & V2 multi-pool transfers       │
-│  • `worker_cls=`                  │    with lossless `QKV3` compression   │
-│    `"lore.vllm.CLOREWorker"`      │                                       │
-│    (O(1) 2-layer slab, CacheLine  │                                       │
-│     split-attn, LTT/CRC exit)     │                                       │
-├───────────────────────────────────┴───────────────────────────────────────┤
-│ Layer 1: Standalone Core Engine (`lore.core`, ~33.6K LoC, 0 Quail deps)   │
-│  • `kv_store` / `kv_branch_store`: Cost-based load-or-recompute & Tree-DP │
-│  • `kv_codec`: Multi-dtype lossless TBP-ANS (`bf16e8`, `fp16`, `fp8`, ..) │
-│  • `kv_columnar` / `kv_columnar_decode` / `kv_qcol_paged`: `QCOL2` engine │
-│  • `attention`: Exact LSE Split-Attention & CacheLine multi-partner joins │
-│  • `early_exit`: Distribution-free `LTT` & `CRC` probes + token stoppers  │
-│  • `kv_multigpu`: `k*_G` RG-LPT sharding, `SharedHostSlabCache`, CLORE-PP │
-└───────────────────────────────────────────────────────────────────────────┘
-```
+> **Ecosystem Positioning**: If LMCache / Mooncake are `Redis` for single-request chat prefix offloading, **LORE is `DuckDB + Lance` for batch, multimodal, and multi-query Transformer KV states** — owning the **Cost Optimizer (`lore.planner`)**, **Open Columnar KV Formats (`QKV3` / `QCOL2`)**, and **O(1) 2-Layer Execution Engine (`CLOREEngine`)**, while coexisting cleanly with unmodified **vLLM**, **SGLang**, **LMCache**, and **DuckDB**.
 
 ---
 
-## Quickstart
+## Architecture (`0` Fork of vLLM, SGLang, LMCache, or Quail)
+
+```
+┌────────────────────────────────────────────────────────────────────────────┐
+│ 1. Declarative SQL, Multimodal Runtime & Auditing (`lore.runtime`, `audit`)│
+│    • DuckDB + PyArrow vectorized 5-Operator SQL (`LORESQLSession`)         │
+│    • `lore explain`: counterfactual cost & reuse-loss audit                │
+│    • `lore verify` : row-ID, agreement, and positive-pair F1 audit         │
+├────────────────────────────────────────────────────────────────────────────┤
+│ 2. Zero-Torch Batch & Join Cost Optimizer (`lore.planner`, <5 ms import)   │
+│    • Contract & Tree-DP selective materialization (`plan_materialization`) │
+│    • Multi-tier Load-vs-Recompute crossover `k*` (`plan_batch`)            │
+│    • Candidate-graph Join Anchor & degree-1 singleton bypass (`plan_join`) │
+│    • `BatchAdmissionRouter`: schedules waves above vLLM, SGLang, & LMCache │
+├─────────────────────────────────────┬──────────────────────────────────────┤
+│ 3a. Track 1: Official Engine        │ 3b. Track 2: Standalone Columnar     │
+│     Connectors (0 internal hooks)   │     Engine (`lore.clore.CLOREEngine`)│
+│  • vLLM V1 `LOREKVConnectorV1` &    │  • Uses vLLM/HF loader as a library  │
+│    layerwise `CLOREKVConnectorV1`   │    (0 EngineCore / 0 ModelRunner)    │
+│    (`vllm.general_plugins`)         │  • Real `QCOL2` `LayerPrefetcher` +  │
+│  • SGLang `LOREHiCacheStorage`      │    O(1) 2-layer `FlatPingPongPool` + │
+│    (`--hicache-storage-backend      │    L0 RoPE Hoist + CacheLine Joins + │
+│     dynamic`)                       │    Wave-1 LOOCV `LTT`/`CRC` Exit     │
+├─────────────────────────────────────┴──────────────────────────────────────┤
+│ 4. Open Physical KV Formats & Scoped Config (`lore.format`, `lore.config`) │
+│    • `QKV3Store`   : Multi-dtype lossless TBP-ANS (`bf16e8`, `fp8`, ...)   │
+│    • `QCOL2Dataset`: 4KiB-aligned Row-Group layer-major columnar KV slabs  │
+│    • `LOREConfig`  : Immutable thread/task-scoped config (0 env pollution) │
+└────────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 10-Second Quickstart
 
 ```bash
 pip install -e .
-lore info
 lore demo
+lore explain --tier s3 --hbm-gb 2.0 --qcol2
+lore codecs
 ```
 
-### 1. Stock vLLM (Drop-in `KVConnectorBase_V1`, 0-line vLLM change)
+### 1. Standalone `CLOREEngine` + `QCOL2Dataset` (Zero Quail, Zero vLLM Fork)
 
-Once `lore-kv` is installed, `vllm.general_plugins` automatically registers `LOREKVConnectorV1` and `CLOREKVConnectorV1`:
+```python
+from lore import LOREConfig
+from lore.clore import CLOREEngine, StandaloneCLOREPipeline
+
+pipeline = StandaloneCLOREPipeline.from_pretrained("Qwen/Qwen3-8B", loader="auto")
+cfg = LOREConfig.create(codec="bf16zc", layer_slab_gb=2.0, early_exit_mode="pilot_crc")
+
+engine = CLOREEngine(pipeline, config=cfg)
+dataset = engine.materialize(corpus_token_ids, "/mydata/corpus.qcol2")
+result = engine.execute(corpus_token_ids, query_suffixes_per_doc, candidate_token_ids=[1, 2])
+```
+
+### 2. Scheduling Over Stock vLLM, SGLang, or Existing LMCache (`BatchAdmissionRouter`)
+
+```python
+from lore.integrations import BatchAdmissionRouter
+from lore.planner import DocumentCostSpec, HardwareProfile
+
+router = BatchAdmissionRouter(HardwareProfile.h100_qwen3_8b_fp8(available_kv_hbm_gb=8.0))
+routed = router.route_batch(docs, has_qcol2=True)
+# High-ROI prefixes go to `routed.cache_load_wave`; low-ROI short records get
+# `X-LMCache-Bypass: 1` / `bypass_l3_storage` in `routed.compute_bypass_wave`!
+```
+
+### 3. Stock vLLM (`KVConnectorBase_V1`) & Stock SGLang (`HiCacheStorage`)
 
 ```python
 from vllm import LLM
 from lore.vllm import build_lore_kv_transfer_config
 
-# Standard LORE cost-based Paged restoration:
 llm = LLM(
     model="Qwen/Qwen3-8B",
     enable_prefix_caching=True,
-    kv_transfer_config=build_lore_kv_transfer_config("lore"),
-)
-
-# CLORE O(1) 2-Layer Flat Slab + Split-Attention + LTT/CRC Early-Exit Worker:
-clore_llm = LLM(
-    model="Qwen/Qwen3-8B",
-    worker_cls="lore.vllm.CLOREWorker",
-    kv_transfer_config=build_lore_kv_transfer_config("clore"),
+    kv_transfer_config=build_lore_kv_transfer_config("lore"),  # or "clore" for layerwise streaming
 )
 ```
-
-### 2. Stock SGLang (`HiCacheStorage` Dynamic Backend)
-
-```bash
-python -m sglang.launch_server \
-  --model-path Qwen/Qwen3-8B \
-  --enable-hierarchical-cache \
-  --hicache-storage-backend dynamic \
-  --hicache-storage-backend-extra-config '{"backend_name":"lore","module_path":"lore.sglang","class_name":"LOREHiCacheStorage","store_dir":"/tmp/lore_sglang","codec":"bf16e8"}'
-```
-
-### 3. DuckDB + 5-Operator Multimodal Semantic Runtime (`lore.runtime`)
-
-```python
-from lore.runtime import LORESQLSession, VLLMMultimodalBackend
-
-backend = VLLMMultimodalBackend(
-    model_name="Qwen/Qwen2.5-Omni-7B",
-    mode="lore",
-    store_dir="/mydata/kv_cache",
-)
-session = LORESQLSession(backend)
-session.register_table("inspections", [
-    {"id": 1, "notes": "Sleeve color mismatch compared to product spec"},
-    {"id": 2, "notes": "All accessories present and color verified"},
-])
-result_arrow, metrics = session.sql("""
-    SELECT id, sem_classify(notes, 'Defect severity?', 'HIGH,LOW') AS severity
-    FROM inspections
-    WHERE sem_filter(notes, 'Does the note report a color mismatch?')
-""")
-```
-
-### 4. Upstream CMU Quail Thin Plugin (`integrations/quail_upstream_pr/`)
-
-See [`integrations/quail_upstream_pr/README.md`](integrations/quail_upstream_pr/README.md) for the 100-line `ExternalKVPlugin` upstream PR patch against `fsdatalab/quail`, paired with `lore.quail.LOREQuailPlugin`.

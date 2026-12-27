@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import os
 import sys
 import threading
@@ -13,16 +15,25 @@ import torch
 
 _DEFAULT_GRAPH_LOCK = threading.RLock()
 _CUSTOM_GRAPH_LOCK: Any | None = None
+_ACTIVE_CONFIG_ENV: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
+    "_ACTIVE_CONFIG_ENV", default=None
+)
+
+
+@contextlib.contextmanager
+def scoped_lore_env(overrides: dict[str, str]):
+    """Activate thread/task-scoped LORE settings without mutating global `os.environ`."""
+    cur = dict(_ACTIVE_CONFIG_ENV.get() or {})
+    cur.update({k: str(v) for k, v in overrides.items() if v is not None})
+    token = _ACTIVE_CONFIG_ENV.set(cur)
+    try:
+        yield cur
+    finally:
+        _ACTIVE_CONFIG_ENV.reset(token)
 
 
 def lore_env(name: str, default: str | None = None) -> str | None:
-    """Read a LORE configuration env var, honoring both `LORE_*` and legacy `QUAIL_*` names.
-
-    Lookup priority:
-      1. Canonical `LORE_...` name (e.g. `LORE_KV_STORE`, `LORE_KV_COLUMNAR`)
-      2. Legacy `QUAIL_...` alias (e.g. `QUAIL_KV_STORE`, `QUAIL_KV_COLUMNAR`)
-      3. `default`
-    """
+    """Read a LORE setting from active `LOREConfig` scope first, then `LORE_*` / `QUAIL_*` env vars."""
     if name.startswith("QUAIL_"):
         lore_name = "LORE_" + name[len("QUAIL_") :]
         quail_name = name
@@ -30,8 +41,19 @@ def lore_env(name: str, default: str | None = None) -> str | None:
         lore_name = name
         quail_name = "QUAIL_" + name[len("LORE_") :]
     else:
+        scoped = _ACTIVE_CONFIG_ENV.get()
+        if scoped:
+            sv = scoped.get(name)
+            if sv:
+                return sv
         val = os.environ.get(name)
         return val if val else default
+
+    scoped = _ACTIVE_CONFIG_ENV.get()
+    if scoped:
+        sv = scoped.get(lore_name) or scoped.get(quail_name)
+        if sv:
+            return sv
 
     val = os.environ.get(lore_name)
     if val:

@@ -454,3 +454,84 @@ def cpu_decode_bf16zc_layer(
     else:
         with concurrent.futures.ThreadPoolExecutor(min(len(active_rgs), n_threads)) as ex:
             list(ex.map(_decode_one_rg, active_rgs))
+
+
+# ---------------------------------------------------------------- ctypes libzstd fallback
+_ZSTD_COMPAT_MOD: Any = None
+
+
+def get_zstandard_compat() -> Any:
+    """Return `zstandard` Python module if installed, else a zero-dep ctypes `libzstd` shim."""
+    global _ZSTD_COMPAT_MOD
+    if _ZSTD_COMPAT_MOD is not None:
+        return _ZSTD_COMPAT_MOD
+    try:
+        import zstandard as _zmod  # type: ignore
+
+        _ZSTD_COMPAT_MOD = _zmod
+        return _ZSTD_COMPAT_MOD
+    except Exception:
+        pass
+
+    import ctypes
+    import ctypes.util
+
+    zpath = _find_libzstd_path() or ctypes.util.find_library("zstd") or "libzstd.so.1"
+    zlib = ctypes.CDLL(zpath)
+    zlib.ZSTD_compressBound.argtypes = [ctypes.c_size_t]
+    zlib.ZSTD_compressBound.restype = ctypes.c_size_t
+    zlib.ZSTD_compress.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_int,
+    ]
+    zlib.ZSTD_compress.restype = ctypes.c_size_t
+    zlib.ZSTD_getFrameContentSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    zlib.ZSTD_getFrameContentSize.restype = ctypes.c_ulonglong
+    zlib.ZSTD_decompress.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    zlib.ZSTD_decompress.restype = ctypes.c_size_t
+    zlib.ZSTD_isError.argtypes = [ctypes.c_size_t]
+    zlib.ZSTD_isError.restype = ctypes.c_uint
+
+    class _CtypesZstdCompressor:
+        def __init__(self, level: int = 1, **_kwargs: Any) -> None:
+            self.level = int(level)
+
+        def compress(self, data: bytes | bytearray | memoryview) -> bytes:
+            raw = bytes(data) if not isinstance(data, bytes) else data
+            n = len(raw)
+            cap = int(zlib.ZSTD_compressBound(n))
+            out = ctypes.create_string_buffer(cap)
+            written = zlib.ZSTD_compress(out, cap, raw, n, self.level)
+            if zlib.ZSTD_isError(written):
+                raise RuntimeError(f"libzstd ZSTD_compress failed (code={written})")
+            return out.raw[: int(written)]
+
+    class _CtypesZstdDecompressor:
+        def decompress(self, data: bytes | bytearray | memoryview, max_output_size: int = 0) -> bytes:
+            raw = bytes(data) if not isinstance(data, bytes) else data
+            n = len(raw)
+            orig = int(zlib.ZSTD_getFrameContentSize(raw, n))
+            if orig >= (1 << 62) or orig < 0:
+                cap = max(max_output_size, n * 8, 65536)
+            else:
+                cap = orig
+            out = ctypes.create_string_buffer(max(1, cap))
+            written = zlib.ZSTD_decompress(out, max(1, cap), raw, n)
+            if zlib.ZSTD_isError(written):
+                raise RuntimeError(f"libzstd ZSTD_decompress failed (code={written})")
+            return out.raw[: int(written)]
+
+    class _ZstdCompatNamespace:
+        ZstdCompressor = _CtypesZstdCompressor
+        ZstdDecompressor = _CtypesZstdDecompressor
+
+    _ZSTD_COMPAT_MOD = _ZstdCompatNamespace()
+    return _ZSTD_COMPAT_MOD
