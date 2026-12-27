@@ -1,0 +1,77 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lore-kv"
+version = "0.1.0"
+description = "LORE & CLORE: Standalone Cost-Based & Columnar Transformer KV Cache Engine for Semantic Analytics and Serving (vLLM, SGLang, DuckDB)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "LORE Contributors" },
+]
+keywords = [
+    "kv-cache",
+    "llm-inference",
+    "vllm",
+    "sglang",
+    "duckdb",
+    "semantic-queries",
+    "columnar-storage",
+    "early-exit",
+]
+dependencies = [
+    "numpy>=1.24",
+    "torch>=2.2",
+]
+
+[project.optional-dependencies]
+vllm = [
+    "vllm>=0.8.0",
+    "triton>=3.0.0",
+]
+sglang = [
+    "sglang>=0.4.0",
+]
+sql = [
+    "duckdb>=1.0.0",
+    "pyarrow>=14.0.0",
+    "Pillow>=10.0.0",
+]
+s3 = [
+    "awscrt>=0.20.0",
+    "boto3>=1.34.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.6.0",
+    "duckdb>=1.0.0",
+    "pyarrow>=14.0.0",
+    "Pillow>=10.0.0",
+]
+all = [
+    "lore-kv[vllm,sql,s3]",
+]
+
+[project.scripts]
+lore = "lore.cli:main"
+
+[project.entry-points."vllm.general_plugins"]
+lore = "lore.vllm.plugin:register_vllm_plugins"
+
+[project.entry-points."quail.kv_plugins"]
+lore = "lore.quail.plugin:LOREQuailPlugin"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["lore*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

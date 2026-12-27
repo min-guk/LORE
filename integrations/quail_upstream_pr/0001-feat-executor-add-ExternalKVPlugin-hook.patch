@@ -1,0 +1,158 @@
+From 236ec3d7be9564e6057207312b162c7b1a4d5972 Mon Sep 17 00:00:00 2001
+From: LORE Contributors <lore@open-source.dev>
+Date: Sun, 27 Dec 2026 09:05:48 -0700
+Subject: [PATCH] feat(executor): add thin ExternalKVPlugin hook for
+ out-of-tree KV engines
+
+---
+ .../quail/executor/external_kv_plugin.py      | 78 +++++++++++++++++++
+ .../backends/quail/executor/stage_executor.py | 22 ++++++
+ 2 files changed, 100 insertions(+)
+ create mode 100644 quail/backends/quail/executor/external_kv_plugin.py
+
+diff --git a/quail/backends/quail/executor/external_kv_plugin.py b/quail/backends/quail/executor/external_kv_plugin.py
+new file mode 100644
+index 00000000..b6e37b6b
+--- /dev/null
++++ b/quail/backends/quail/executor/external_kv_plugin.py
+@@ -0,0 +1,78 @@
++"""Pluggable external KV cache & execution interface for Quail (`ExternalKVPlugin`).
++
++Allows out-of-tree KV storage and execution engines (such as `lore-kv`, LMCache, or
++custom S3/NVMe tiered caches) to integrate with `StageExecutor` without modifying
++Quail's planner or core executor loop.
++
++Discovery order:
++  1. Explicit `QUAIL_EXTERNAL_KV_PLUGIN="package.module:PluginClass"`
++  2. Python `importlib.metadata.entry_points(group="quail.kv_plugins")`
++"""
++
++from __future__ import annotations
++
++import importlib
++from importlib.metadata import entry_points
++import os
++from typing import Any, Protocol, runtime_checkable
++
++PLUGIN_ENV = "QUAIL_EXTERNAL_KV_PLUGIN"
++ENTRYPOINT_GROUP = "quail.kv_plugins"
++
++
++@runtime_checkable
++class ExternalKVPlugin(Protocol):
++    """Lifecycle hooks invoked by `StageExecutor` when an external KV plugin is active."""
++
++    def plan_anchors(
++        self,
++        executor: Any,
++        resident: dict[int, int],
++        *,
++        prefix_tree: Any = None,
++    ) -> set[int]:
++        """Return anchor indices whose prefix KV will be restored from external storage."""
++        ...
++
++    def try_execute(self, executor: Any) -> tuple[Any, list[Any], int] | None:
++        """Optionally execute the stage list directly (e.g. columnar 2-layer slab); None falls through."""
++        ...
++
++    def restore_anchor(self, executor: Any, anchor: int, key: Any) -> int:
++        """Populate `executor.arena` for a planned anchor on admission; return restored token count."""
++        ...
++
++    def on_anchor_prefilled(self, executor: Any, anchor: int, key: Any) -> None:
++        """Notify the plugin when a fresh anchor's prefix KV is newly materialized in `arena`."""
++        ...
++
++    def close(self, executor: Any) -> None:
++        """Release plugin resources and flush async writes at the end of `StageExecutor.run()`."""
++        ...
++
++
++def _instantiate(spec: str) -> ExternalKVPlugin:
++    mod_name, _, attr = spec.partition(":")
++    if not mod_name or not attr:
++        raise ValueError(f"Expected 'module:Class' in {PLUGIN_ENV}, got {spec!r}")
++    module = importlib.import_module(mod_name)
++    cls = getattr(module, attr)
++    return cls()
++
++
++def load_external_kv_plugin() -> ExternalKVPlugin | None:
++    """Resolve and instantiate an active `ExternalKVPlugin`, or return None."""
++    explicit = os.environ.get(PLUGIN_ENV, "").strip()
++    if explicit:
++        return _instantiate(explicit)
++
++    for ep in entry_points(group=ENTRYPOINT_GROUP):
++        try:
++            cls = ep.load()
++            is_en = getattr(cls, "is_enabled", None)
++            if callable(is_en) and not is_en():
++                continue
++            return cls()
++        except Exception:
++            continue
++    return None
+diff --git a/quail/backends/quail/executor/stage_executor.py b/quail/backends/quail/executor/stage_executor.py
+index 4d23ed7c..96e3d0b8 100644
+--- a/quail/backends/quail/executor/stage_executor.py
++++ b/quail/backends/quail/executor/stage_executor.py
+@@ -336,6 +336,17 @@ class StageExecutor:
+         for a in resident:
+             self.arena.pin(self.keys[a])
+ 
++        from quail.backends.quail.executor.external_kv_plugin import (
++            load_external_kv_plugin,
++        )
++
++        self.kv_plugin = load_external_kv_plugin() if self.paged else None
++        self._plugin_planned = (
++            self.kv_plugin.plan_anchors(self, resident, prefix_tree=prefix_tree)
++            if self.kv_plugin is not None
++            else set()
++        )
++
+         self.asking = any(stage.requests is not None or stage.own_suffixes
+                           for stage in self.stages)
+         try:
+@@ -560,6 +571,8 @@ class StageExecutor:
+ 
+     def _reserved(self, anchor, key, parent):
+         """Commit answer demand and hold the KV an admitted document reads and lends."""
++        if self.kv_plugin is not None and anchor in self._plugin_planned:
++            self.kv_plugin.restore_anchor(self, anchor, key)
+         if self.answer_admission is not None:
+             self.answer_admission.admit(anchor)
+         if parent is not None:
+@@ -1132,6 +1145,11 @@ class StageExecutor:
+ 
+     def run(self):
+         """Drive admission and drain the launched answer handles in order."""
++        if self.kv_plugin is not None:
++            fast = self.kv_plugin.try_execute(self)
++            if fast is not None:
++                self.kv_plugin.close(self)
++                return fast
+         while True:
+             for settlement in self.sched.take_settled():
+                 self._event(settlement)
+@@ -1191,6 +1209,8 @@ class StageExecutor:
+             self._run_part(groups, decode, replays, prefills)
+             self._prefilled(prefills)
+             for a, _, start, _, carried in groups:
++                if carried and start == 0 and self.kv_plugin is not None:
++                    self.kv_plugin.on_anchor_prefilled(self, a, self.keys[a])
+                 parent = (self.borrowing.tree_parent[a]
+                           if a < len(self.borrowing.tree_parent) else None)
+                 if carried and start == 0 and parent is not None:
+@@ -1265,4 +1285,6 @@ class StageExecutor:
+                     "curves": {f"{q}:{b}": [round(float(v), 4) for v in curve[::8]]
+                                for (q, b), curve in curves.items()}}))
+                 logger.info("%s: headroom trace goes to %s", self.label, path)
++        if self.kv_plugin is not None:
++            self.kv_plugin.close(self)
+         return self.sched.answers, self.spans, self.tokens
+-- 
+2.34.1
+
