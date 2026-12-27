@@ -1,23 +1,8 @@
-"""`lore.vllm.worker`: Fork-free `CLOREWorker` & O(1) 2-Layer `CLORELayerRunner` for stock vLLM.
+"""Optional vLLM worker exposing CLORE via explicit execute_columnar_batch RPC.
 
-Loaded dynamically by unmodified `pip install vllm` via:
-    `LLM(model=..., worker_cls="lore.vllm.CLOREWorker")`
-
-Architecture (LMCache / CacheBlend style plugin override, 0-line vLLM fork):
-  1. Model weights, quantization (FP8 / Marlin / AWQ / GPTQ), tokenizer, and multimodal
-     ViT/Audio encoders are loaded and executed by stock `vllm.v1.worker.gpu_worker.Worker`.
-  2. `CLORELayerSlabPool` allocates an O(1) **2-layer ping-pong flat KV slab** (`slot 0` and
-     `slot 1`), cutting prefix KV HBM footprint by `L / 2` (`18x-32x` on 36L-64L models).
-  3. `CLORELayerRunner` drives the 2-layer ping-pong forward loop with:
-     - **CLORE Split-Attention & CacheLine Multi-Partner Joins** (`lore.core.attention`),
-       combining suffix causal self-attention with flat 2-layer prefix cross-attention via
-       exact Log-Sum-Exp (LSE) weighting without paged KV duplication.
-     - **Distribution-Free Statistical Early-Exit** (`lore.core.early_exit`: `LTT` & `CRC`
-       risk-controlled `LogitLensProbe`, `PilotRidgeReadoutProbe`, `TunedLensAdapter`),
-       dynamically pruning settled queries mid-network so layers `l+1..L-1` skip both
-       Row-Group I/O and transformer FLOPs.
-     - **Token-Axis Early Stopping (`T > 1`)** (`ReasoningEarlyStopper`,
-       `TrieUniqueBranchStopper`, `PredicateShortCircuitStopper`).
+Normal vLLM generation still uses its own model runner. Attaching this worker
+does not route LLM.generate through the columnar runner or enable early exit.
+The standalone CLOREEngine owns the QCOL2 execution path.
 """
 
 from __future__ import annotations
@@ -591,13 +576,7 @@ _VllmWorkerBase = _resolve_vllm_gpu_worker_base()
 
 
 class CLOREWorker(_VllmWorkerBase):  # type: ignore[misc]
-    """Drop-in vLLM V1 Worker plugin (`LLM(..., worker_cls="lore.vllm.CLOREWorker")`).
-
-    Reuses stock vLLM's model loader, FP8/Marlin quantization, tokenizer, and multimodal
-    encoders with 0 lines of vLLM modification, while attaching `CLORELayerRunner`
-    (O(1) 2-layer flat slab + CacheLine split-attention + LTT/CRC statistical early-exit)
-    and token-axis early-stopping controllers (`early_exit.py`).
-    """
+    """Use stock generation and expose a separate, explicit CLORE batch RPC."""
 
     def __init__(
         self,

@@ -1,24 +1,12 @@
-"""`lore.integrations.router`: Batch & Join Admission Router above vLLM, SGLang, and LMCache.
+"""Partition batch and join requests above a serving backend.
 
-Online KV cache pipes (LMCache, Mooncake, SGLang HiCache) operate request-by-request: whenever
-a prefix hash hits in L2/L3 storage, they unconditionally fetch it. On batch, multimodal, or
-join workloads over NVMe/S3, unconditional fetching causes severe I/O bottlenecks and multi-wave
-HBM thrashing (`T_load_all >> T_recompute_all` on text-heavy corpora like QUAIL-B).
-
-`BatchAdmissionRouter` sits *above* any serving cluster (vLLM + LORE, vLLM + official LMCache,
-SGLang + HiCache, or `CLOREEngine`) and applies `LOREPlanner` across the whole batch/join:
-  1. Splits incoming batch items into `cache_load_wave` (ordered by `pi*` ROI density) vs
-     `compute_bypass_wave` (routed directly to GPU prefill with external-KV lookup bypassed).
-  2. Orders candidate join pairs into Anchor-grouped CacheLine waves (`deg >= min_degree`) so
-     vLLM Automatic Prefix Caching / SGLang RadixAttention / `CLOREEngine` achieves 100% HBM
-     anchor locality while keeping `deg == 1` unstored singletons out of the KV store.
-  3. Automatically recommends switching from Paged serving (`vLLM`/`SGLang`) to `CLOREEngine`
-     when corpus KV exceeds HBM arena capacity (`paged_waves_required >= 2`).
+Header and cache hints are application conventions. Use separate load and
+recompute callables to ensure that a backend actually bypasses external KV.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -57,6 +45,25 @@ class RoutedBatch:
     def ordered_requests(self) -> list[RoutedRequest]:
         """Dispatch high-ROI external KV loads first so storage I/O overlaps with bypass prefill."""
         return list(self.cache_load_wave) + list(self.compute_bypass_wave)
+
+
+    def dispatch(
+        self,
+        *,
+        load: Callable[[list[Any]], Sequence[Any]],
+        recompute: Callable[[list[Any]], Sequence[Any]],
+    ) -> list[Any]:
+        """Execute both waves on the specified backends, then restore the input order."""
+        results = [None] * len(self.plan.decisions)
+        for wave, submit in ((self.cache_load_wave, load), (self.compute_bypass_wave, recompute)):
+            if not wave:
+                continue
+            outputs = submit([r.payload for r in wave])
+            if len(outputs) != len(wave):
+                raise ValueError("Expected one backend output per routed request")
+            for request, output in zip(wave, outputs):
+                results[request.original_index] = output
+        return results
 
 
 @dataclass(frozen=True)
@@ -127,7 +134,7 @@ class BatchAdmissionRouter:
                     doc_id=docs[idx].doc_id,
                     payload=items[idx],
                     fetch_external_kv=False,
-                    # Signals LMCache / LORE connector / gateway to skip L2/L3 lookup on this request!
+                    # Advisory metadata for gateways that explicitly consume these headers.
                     vllm_extra_headers={
                         "X-LORE-KV-Action": "recompute",
                         "X-LMCache-Bypass": "1",

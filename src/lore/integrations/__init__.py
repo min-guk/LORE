@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from lore.integrations.clore_backend import CLORESemanticBackend
 from lore.integrations.router import (
     BatchAdmissionRouter,
     RoutedBatch,
@@ -17,3 +16,9 @@ __all__ = [
     "RoutedJoin",
     "RoutedRequest",
 ]
+
+def __getattr__(name):
+    if name == "CLORESemanticBackend":
+        from lore.integrations.clore_backend import CLORESemanticBackend
+        return CLORESemanticBackend
+    raise AttributeError(name)

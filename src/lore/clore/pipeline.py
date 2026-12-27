@@ -1,17 +1,7 @@
-"""`lore.clore.pipeline`: Zero-Fork, Hardware-Parity Transformer Pipeline for `CLOREEngine`.
+"""Standalone dense transformer pipeline with optional CUDA and FP8 kernels.
 
-Achieves 100% GPU kernel parity with the VLDB LORE & CLORE H100 / A100 / L40S / Blackwell
-experiments while maintaining zero Quail dependency and zero vLLM `GPUModelRunner` monkey-patching:
-  - Fused Triton CUDA kernels (`qk_norm_rope`, `qkv_norm_rope`, `add_rms_norm_quant`,
-    `silu_mul_quant`, `kv_row_scatter`, `merge_attn_quant`, `broadcast_rope_qkv`)
-  - Capability-aware FlashAttention-2 / 3 / 4 varlen & paged dispatch (`fa_version=3` on H100,
-    batch-invariant `num_splits=1`, and A100/L40S FA2 unpaged LSE exactness fix)
-  - Hopper / Blackwell `DeepGEMM` (`vllm.utils.deep_gemm.fp8_gemm_nt`) and Triton block-scaled
-    W8A8 FP8 GEMMs (`Qwen3-4B-FP8` `float8_e4m3fn` group-128 weights)
-  - vLLM C++ `rms_norm`, in-place `fused_add_rms_norm` (zero extra residual tensor allocations),
-    and `torch.ops._C.silu_and_mul`
-  - Complete engine surface required by `kv_columnar`, `kv_columnar_decode`, `kv_qcol_paged`,
-    and `kv_multigpu` (`CLORE-MG` & `CLORE-PP`), with exact PyTorch execution on CPU.
+The optional vLLM loader depends on its single-rank group and loader APIs.
+Use a matched hardware run to assess speed and output agreement.
 """
 
 from __future__ import annotations
@@ -301,7 +291,7 @@ def load_vllm_backbone(
     device: str = "cuda:0",
     dtype: str = "auto",
     quantization: str | None = None,
-    trust_remote_code: bool = True,
+    trust_remote_code: bool = False,
 ) -> nn.Module:
     """Load processed model weights via vLLM's public loader library (0 EngineCore / 0 Scheduler)."""
     from vllm.config import VllmConfig, set_current_vllm_config
@@ -350,7 +340,7 @@ def apply_neox_rope_flat(
     if n == 0:
         return x_2d
     half = head_dim // 2
-    cs = cos_sin_cache.index_select(0, positions.clamp(min=0, max=cos_sin_cache.shape[0] - 1))
+    cs = cos_sin_cache.index_select(0, positions)
     cos = cs[:, None, :half].float()
     sin = cs[:, None, half:].float()
     x3 = x_2d.view(n, num_heads, head_dim).float()
@@ -1079,6 +1069,9 @@ class StandaloneCLOREPipeline:
         self.head_dim = int(head_dim)
         self.max_positions = int(max_positions)
         self.model_name = model_name
+        self.compute_logits = None
+        if self.num_q_heads % self.num_kv_heads or self.head_dim % 2:
+            raise ValueError("Expected integral GQA groups and an even rotary head dimension")
 
         ref_param = next(self.embed.parameters(), next(self.layers[0].parameters()))
         self.device = ref_param.device
@@ -1101,6 +1094,10 @@ class StandaloneCLOREPipeline:
                 max_positions, self.head_dim, rope_theta=rope_theta, device=self.device
             )
 
+        if cos_sin_cache is not None:
+            if cos_sin_cache.ndim != 2 or cos_sin_cache.shape[1] != self.head_dim:
+                raise ValueError("CLORE requires full-head NeoX rotary embeddings")
+            self.max_positions = min(self.max_positions, len(cos_sin_cache))
         self.engine = StandaloneAttentionEngine(
             num_q_heads=self.num_q_heads,
             num_kv_heads=self.num_kv_heads,
@@ -1122,10 +1119,10 @@ class StandaloneCLOREPipeline:
         head_dim: int | None = None,
         use_rope: bool = True,
         rope_theta: float = 10000.0,
-        max_positions: int = 32768,
+        max_positions: int | None = None,
         arena: Any = None,
         kernels: str = "lore",
-        model_name: str = "standalone_clore",
+        model_name: str | None = None,
     ) -> "StandaloneCLOREPipeline":
         """Wrap any vLLM-loaded (BF16 or FP8), HuggingFace `transformers`, or PyTorch model."""
         root = getattr(model, "language_model", model)
@@ -1178,8 +1175,20 @@ class StandaloneCLOREPipeline:
             h_dim = int(getattr(cfg, "hidden_size")) // int(q_h)
         if not (q_h and kv_h and h_dim):
             raise ValueError("Could not infer (num_q_heads, num_kv_heads, head_dim); pass explicitly.")
-        theta = float(getattr(cfg, "rope_theta", rope_theta)) if cfg is not None else rope_theta
-        return cls(
+        rope = getattr(cfg, "rope_parameters", None) or getattr(cfg, "rope_scaling", None) or {}
+        if use_rope and rope.get("rope_type", rope.get("type", "default")) != "default":
+            raise ValueError("Scaled and multimodal rotary embeddings need a model-specific pipeline")
+        if getattr(cfg, "sliding_window", None) or getattr(cfg, "model_type", "") in {"gemma", "gemma2", "gemma3"}:
+            raise ValueError("Unsupported attention or embedding semantics for the dense Qwen pipeline")
+        theta = float(rope.get("rope_theta", getattr(cfg, "rope_theta", None) or rope_theta))
+        limit = int(max_positions or getattr(cfg, "max_position_embeddings", None) or 32768)
+        cache = None
+        if use_rope and hasattr(backbone, "rotary_emb") and not hasattr(attn0, "rotary_emb"):
+            weight = embed.weight
+            cache = build_neox_cos_sin_cache(
+                limit, int(h_dim), rope_theta=theta, device=weight.device
+            ).to(weight.dtype)
+        pipeline = cls(
             embed=embed,
             layers=list(layers),
             final_norm=final_norm,
@@ -1189,11 +1198,14 @@ class StandaloneCLOREPipeline:
             head_dim=int(h_dim),
             use_rope=use_rope,
             rope_theta=theta,
-            max_positions=max_positions,
+            max_positions=limit,
+            cos_sin_cache=cache,
             arena=arena,
             kernels=kernels,
-            model_name=model_name,
+            model_name=model_name or getattr(cfg, "_name_or_path", None) or "standalone_clore",
         )
+        pipeline.compute_logits = getattr(root, "compute_logits", None)
+        return pipeline
 
     @classmethod
     def from_pretrained(
@@ -1204,15 +1216,16 @@ class StandaloneCLOREPipeline:
         device: str = "cuda:0" if torch.cuda.is_available() else "cpu",
         dtype: torch.dtype = torch.bfloat16,
         quantization: str | None = None,
-        trust_remote_code: bool = True,
+        trust_remote_code: bool = False,
         arena: Any = None,
         kernels: str = "lore",
     ) -> "StandaloneCLOREPipeline":
-        """Load a checkpoint from disk or HuggingFace Hub using vLLM's library loader (default on
-        CUDA so fused `qkv_proj` / `gate_up_proj` and FP8 DeepGEMM weights load identically to
-        the paper) or HuggingFace `AutoModelForCausalLM`.
-        """
-        use_vllm = loader == "vllm" or (loader == "auto" and device.startswith("cuda"))
+        """Select vLLM for explicit GPU quantization, or request a loader directly."""
+        if loader not in {"hf", "auto", "vllm"}:
+            raise ValueError(f"Unknown loader {loader!r}")
+        if quantization and (loader == "hf" or torch.device(device).type != "cuda"):
+            raise ValueError("Explicit quantization requires the CUDA vLLM loader")
+        use_vllm = loader == "vllm" or (loader == "auto" and quantization is not None)
         if use_vllm:
             model = load_vllm_backbone(
                 model_name_or_path,
@@ -1239,7 +1252,8 @@ class StandaloneCLOREPipeline:
             if self.engine.cos_sin_cache is not None
             else self.max_positions
         )
-        if int(total_tokens) > limit:
+        limit = min(self.max_positions, limit)
+        if not 0 < int(total_tokens) <= limit:
             raise ValueError(
                 f"Sequence length {total_tokens} exceeds max_positions {limit}"
             )
@@ -1361,11 +1375,16 @@ class StandaloneCLOREPipeline:
         """Project final RMS-normed hidden rows `[M, D_model]` to vocabulary or candidate logits."""
         if self.lm_head is None:
             raise RuntimeError("Pipeline has no `lm_head` attached for readout_logits")
-        if candidate_token_ids is not None and hasattr(self.lm_head, "weight"):
-            cand = torch.tensor(list(candidate_token_ids), dtype=torch.int64, device=normed_hidden.device)
-            w_sub = self.lm_head.weight.index_select(0, cand)
-            return F.linear(normed_hidden, w_sub).float()
-        logits = self.lm_head(normed_hidden)
+        weight = getattr(self.lm_head, "weight", None)
+        if (candidate_token_ids is not None and weight is not None and weight.ndim == 2
+                and weight.dtype == normed_hidden.dtype and type(self.lm_head) is nn.Linear
+                and self.compute_logits is None):
+            cand = torch.as_tensor(candidate_token_ids, dtype=torch.long, device=weight.device)
+            bias = self.lm_head.bias
+            return F.linear(normed_hidden, weight.index_select(0, cand),
+                            None if bias is None else bias.index_select(0, cand)).float()
+        project = self.compute_logits or self.lm_head
+        logits = project(normed_hidden)
         if isinstance(logits, tuple):
             logits = logits[0]
         if candidate_token_ids is not None:
@@ -1399,6 +1418,8 @@ class StandaloneCLOREPipeline:
         if not documents:
             return []
         lens = [len(doc) for doc in documents]
+        for length in lens:
+            self.check_length(length)
         cu = [0]
         flat_ids: list[int] = []
         flat_pos: list[int] = []
@@ -1434,6 +1455,8 @@ class StandaloneCLOREPipeline:
                         torch.stack([k3[s0:s1].to(torch.bfloat16), v3[s0:s1].to(torch.bfloat16)], dim=0)
                     )
 
+            if l_idx == len(self.layers) - 1:
+                break
             attn_out, _ = varlen_sdpa_with_lse(
                 q3,
                 k3,
@@ -1452,9 +1475,39 @@ class StandaloneCLOREPipeline:
             return []
         return [torch.stack(doc_l, dim=0) for doc_l in per_doc_layers]
 
+    def _prefill(self, token_ids, *, collect_kv):
+        n = len(token_ids)
+        self.check_length(n)
+        ids = torch.as_tensor(token_ids, dtype=torch.long, device=self.device)
+        pos = torch.arange(n, device=self.device)
+        hidden = self.embed(ids)
+        residual = None
+        kv = hidden.new_empty((len(self.layers), 2, n, self.num_kv_heads, self.head_dim)) if collect_kv else None
+        rep = self.num_q_heads // self.num_kv_heads
+        for i, layer in enumerate(self.layers):
+            q, k, v, residual = self.before_attention(hidden, residual, pos, layer)
+            q = q.view(n, self.num_q_heads, self.head_dim)
+            k = k.view(n, self.num_kv_heads, self.head_dim)
+            v = v.view_as(k)
+            if kv is not None:
+                kv[i, 0].copy_(k)
+                kv[i, 1].copy_(v)
+                if i == len(self.layers) - 1:
+                    return kv
+            q, k, v = (x.transpose(0, 1).unsqueeze(0) for x in (q, k, v))
+            if rep != 1 and not q.is_cuda:
+                k, v = (x.repeat_interleave(rep, dim=1) for x in (k, v))
+            kwargs = {"enable_gqa": True} if rep != 1 and q.is_cuda else {}
+            out = F.scaled_dot_product_attention(q, k, v, is_causal=True, **kwargs)
+            hidden = self.after_attention(out[0].transpose(0, 1).reshape(n, -1), None, residual, layer)
+        return self.engine.fused_add_rms_norm(hidden[-1:], residual[-1:], self.final_norm)[0]
+
     @torch.no_grad()
     def compute_prefix_kv(self, token_ids: Sequence[int]) -> torch.Tensor:
         """Compute `[L, 2, P, H_kv, D]` prefix KV for one document via varlen FlashAttention."""
+        self.check_length(len(token_ids))
+        if self.device.type == "cpu" and not self.engine.is_fp8:
+            return self._prefill(token_ids, collect_kv=True)
         return self.compute_prefix_kv_batch([token_ids])[0]
 
     @torch.no_grad()
@@ -1466,6 +1519,10 @@ class StandaloneCLOREPipeline:
     ) -> torch.Tensor:
         """Exact causal full-sequence reference forward pass via varlen FlashAttention."""
         tot = len(full_token_ids)
+        self.check_length(tot)
+        if self.device.type == "cpu" and not self.engine.is_fp8:
+            normed = self._prefill(full_token_ids, collect_kv=False)
+            return self.readout_logits(normed, candidate_token_ids).squeeze(0)
         ids_t = torch.tensor(list(full_token_ids), dtype=torch.int64, device=self.device)
         pos_t = torch.arange(tot, dtype=torch.int64, device=self.device)
         cu_t = torch.tensor([0, tot], dtype=torch.int32, device=self.device)

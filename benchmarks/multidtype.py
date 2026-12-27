@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Turnkey CPU + GPU benchmark and empirical entropy/ratio profiler for LORE's
 generalized Type-Aware Bit-Plane ANS (`TBP-ANS` / `QKV3`) codec across all
 QUAIL-B / Quail model families and KV/state data types.
@@ -21,7 +20,6 @@ from __future__ import annotations
 import argparse
 import glob
 import json
-import math
 import os
 from pathlib import Path
 import time
@@ -406,9 +404,6 @@ def benchmark_all_dtypes(
             else:
                 # GDN fp32 state or E5_PACK8 state restore
                 g0 = qmeta.groups[0]
-                gdn_dst = torch.empty_like(t_in)
-                rows_1d = torch.arange(g0.n_tokens, dtype=torch.int64, device=dev)
-                k_view = [gdn_dst.view(1, g0.n_tokens, -1, g0.dim if g0.dim > 0 else 1)[0]]
                 for _ in range(3):
                     kv_codec.decode_ans_chunks_batch(
                         torch, pay_dev, qmeta.chunk_rel_offs, qmeta.chunk_entries,
@@ -484,7 +479,8 @@ def benchmark_all_dtypes(
                 kv_codec.view_as_uint8(torch, s_in),
                 kv_codec.view_as_uint8(torch, decoded[1][1]),
             )
-        assert exact_ok, f"Bit-exact mismatch on {label}!"
+        if not exact_ok:
+            raise RuntimeError(f"Bit-exact mismatch on {label}!")
 
         ans_share = float(c_u8.numel()) / max(1.0, float(raw_bytes))
         raw_chunk_cnt = sum(1 for e in qmeta.chunk_entries if (e & kv_codec.RAW_CHUNK_FLAG))
@@ -504,8 +500,9 @@ def benchmark_all_dtypes(
                 total_chunks=len(qmeta.chunk_entries),
                 entropy_gated_raw_chunks=raw_chunk_cnt,
                 enc_GBps=round(enc_gbps, 2),
-                pg_GBps=round(pg_gbps, 2),
-                h2p_GBps=round(h2p_gbps, 2),
+                cpu_decode_GBps=None if use_cuda else round(pg_gbps, 2),
+                pg_GBps=round(pg_gbps, 2) if use_cuda else None,
+                h2p_GBps=round(h2p_gbps, 2) if use_cuda else None,
                 bit_exact=True,
             )
         )
@@ -548,14 +545,17 @@ def main():
         print(f"  * {arch} ({len(items)}): {', '.join(items[:3])}" + (" ..." if len(items) > 3 else ""))
 
     print("\n=== Multi-Dtype TBP-ANS (`QKV3`) Empirical Compression & Bit-Exact Verification ===")
-    print(f"{'Format / Transform':30s} | {'ANS%':>5s} | {'H_64K(C)':>8s} | {'Bits/Val':>11s} | {'Ratio':>7s} | {'Exact':>5s} | {'Enc GB/s':>8s} | {'Pg GB/s':>8s} | {'H2P GB/s':>8s}")
+    decode_label = "Pg GB/s" if bench[0]["pg_GBps"] is not None else "CPU GB/s"
+    print(f"{'Format / Transform':30s} | {'ANS%':>5s} | {'H_64K(C)':>8s} | {'Bits/Val':>11s} | {'Ratio':>7s} | {'Exact':>5s} | {'Enc GB/s':>8s} | {decode_label:>8s} | {'H2P GB/s':>8s}")
     print("-" * 113)
     for r in bench:
+        decode_rate = r["pg_GBps"] if r["pg_GBps"] is not None else r["cpu_decode_GBps"]
+        h2p = f"{r['h2p_GBps']:.2f}" if r["h2p_GBps"] is not None else "n/a"
         bpv_str = f"{r['stored_bits_per_val']:.2f}/{r['raw_bits_per_val']:.1f}"
         print(
             f"{r['label']:30s} | {100*r['ans_byte_share']:4.0f}% | {r['H_c_64k_bpb']:7.2f}b | "
             f"{bpv_str:>11s} | {r['compression_ratio']:6.3f}x | {'PASS':>5s} | "
-            f"{r['enc_GBps']:8.2f} | {r['pg_GBps']:8.2f} | {r['h2p_GBps']:8.2f}"
+            f"{r['enc_GBps']:8.2f} | {decode_rate:8.2f} | {h2p:>8s}"
         )
 
     payload = dict(source="sampled_exponent_distribution", layers=args.layers,

@@ -1,0 +1,436 @@
+{
+  "kind": "archive_inventory",
+  "tasks": {
+    "quailb": {
+      "queries": 85,
+      "model": "qwen3-4b-fp8",
+      "slower_than_recompute_in_archive": {
+        "dram": 39,
+        "nvme": 40,
+        "s3": 50
+      },
+      "paired_f1": 64,
+      "different_f1_rec_lore": {
+        "WRENCH-3": [
+          0.352645,
+          0.348485
+        ],
+        "BIO-3": [
+          0.216083,
+          0.217417
+        ],
+        "BIO-4": [
+          0.293044,
+          0.293027
+        ],
+        "IMDB-10": [
+          0.31059,
+          0.31052
+        ],
+        "REL-AGENT-2": [
+          0.384615,
+          0.391489
+        ]
+      }
+    },
+    "sembench": {
+      "queries": 55,
+      "model": "Qwen/Qwen2.5-Omni-7B",
+      "slower_than_recompute_in_archive": {
+        "dram": 0,
+        "nvme": 1,
+        "s3": 8
+      }
+    },
+    "clore": {
+      "columnar_files": 19,
+      "records_with_runtime_field": 315,
+      "accuracy_missing_or_null": 315,
+      "status": {
+        "complete": 285,
+        "failed": 10,
+        "failed_prior_profile": 20
+      },
+      "long_28k_3p5gb_failures": [
+        "lore_qkv"
+      ]
+    }
+  },
+  "excluded_projection": "projected_v3_estimates.json",
+  "sha256": {
+    "aws_final_metrics.json": "9af9b71ffea5d54c72a138d7d37774b40095ac25fda165d3c368aa2be432930b",
+    "projected_v3_estimates.json": "d4d3f748739fc845f8970052d5a8e7df88ce87f23beb6287b0800c874c499aa8",
+    "aws_p5_h100_measured.json": "2f6bd434282ecb66084b2b361e03b3db77bd88d2b0ef32ba8a2ab7522088df8c",
+    "col21_CUAD5_8b_l40s_col.json": "7bddb344199734d6fe1232772337ff16978a126005e4b9ea4abb957bf37b2af7",
+    "col21_CUAD5_8b_l40s_doc.json": "744af70b05610f4ddded6b6a10b9920d1cbe4ad581a80b3c40e4efae88552fb2",
+    "col21_CUAD5_col.json": "0004c1c7dca735c48a03b7748a17bdb365fb147553e48ffd4be88f1a24977ec4",
+    "col21_CUAD5_doc.json": "b857ad4ed44499595922c54f668622fb59ced91786c3490fc446871a008449e5",
+    "col21_SALES3_doc_cal.json": "f883e21e6895a33a66a6242b9093f9462d6a4bb6a66c823b96af6b01189b0885",
+    "col21_SUPPORT1_col.json": "8552717bbd6d0988c5dae92957e8c84e5c1cf7088397fefb8b1c6be5e0c35469",
+    "col21_SUPPORT1_doc.json": "860924798f497186c22018aa8cf960d2bcd90ee749bbbc9f04d9274d79c56819",
+    "col21_SUPPORT2_col.json": "1744f7ed1e971ee5a6524140ffc0463f7a9846f3887746e4945f5a72052cc3e4",
+    "col21_SUPPORT2_doc.json": "3f9d0b741cff41b7fba194b680e9363102e7b284dc6510bf892e7215fabea5ed",
+    "hbm_sweep_CUAD5_8b.json": "806c013239d902f2598b22618c789b49bd4dd388a6183cbf3893b998e66a05a5",
+    "hbm_sweep_CUAD5_8b_cliff.json": "96c5fbb4edf5001bd7f244f46ac9e695a7c65dd13a8b594d1b5288de969bc2bb",
+    "hbm_sweep_SUPPORT1_8b.json": "7913b795a4ec00712e3854047c35cb15eb3e3f70145073c4bcc524dee40df25f",
+    "hbm_sweep_SUPPORT1_sf1_4b.json": "b10ea62114ecabfcbf7027d31d51c31fb13708908dca1a60683884514104119b",
+    "q32b_SUPPORT1_col.json": "62abfb84cfb3dfa8216d01a0d6d6741a8e2675c7c6343bb675b16b290ff8d09b",
+    "q32b_SUPPORT1_doc.json": "6e65639c9ef0a35b609e7b493b9c9ae1cf34ecb7b632ccb535df8990767bbfd3",
+    "q32b_SUPPORT1_sf1_col.json": "8eff4dcc447ca7a7a0cb6e3bb05e4475f8d3f59b7dba15de3f40417ad3aef230",
+    "q32b_SUPPORT1_sf1_doc.json": "259800e38a598bebbfca967cb7591215386ebc1221f3228cf82aa09288dc578d",
+    "sf1_SUPPORT1_col.json": "2464f888caf536f21b5a33c8bce6de7a7609229fb8f88b64e7cb78aaa6590f2a",
+    "sf1_SUPPORT1_doc.json": "2d83606ed93602d61c0134243edfe4e7389d04e01f7679687c0fbd1561fd47de"
+  },
+  "replay": {
+    "kind": "functional_replay",
+    "model_inference": false,
+    "quailb": {
+      "queries": 85,
+      "labels": 67,
+      "factorized_joins": 7
+    },
+    "sembench": {
+      "queries": 55,
+      "outputs": 11254,
+      "calls": 29786,
+      "different_call_counts_mock_archive": {
+        "MMQA-Q2b": [
+          2620,
+          2607
+        ]
+      },
+      "matching_signatures": {
+        "Movie-Q1": {
+          "input_sha256": "6db96a6a2d171267ecfbbac4f3c835ff75fc7f9e33456d79221eb59e0783ad55",
+          "output_sha256": "b77eff3d0fa986a61d1f25199ec30e74de5800cae4dd44b2e479d28d3f8ef170",
+          "calls": 200,
+          "outputs": 5
+        },
+        "Movie-Q2": {
+          "input_sha256": "6db96a6a2d171267ecfbbac4f3c835ff75fc7f9e33456d79221eb59e0783ad55",
+          "output_sha256": "5a46de5f13e326e87e3db975550780b40a25bd5d179f0f298bd9a85140bf761e",
+          "calls": 120,
+          "outputs": 5
+        },
+        "Movie-Q3": {
+          "input_sha256": "6db96a6a2d171267ecfbbac4f3c835ff75fc7f9e33456d79221eb59e0783ad55",
+          "output_sha256": "0d05c977b40aeac25b528f38f8345869dcc86febbccb244de1d45e22faf315e0",
+          "calls": 120,
+          "outputs": 1
+        },
+        "Movie-Q4": {
+          "input_sha256": "6db96a6a2d171267ecfbbac4f3c835ff75fc7f9e33456d79221eb59e0783ad55",
+          "output_sha256": "d0f0cb4ac76ff72a5f293ec1ce45924771ca8cd4a05979f8b73ca0c30a83a307",
+          "calls": 120,
+          "outputs": 1
+        },
+        "Movie-Q5": {
+          "input_sha256": "6db96a6a2d171267ecfbbac4f3c835ff75fc7f9e33456d79221eb59e0783ad55",
+          "output_sha256": "e0881a1e86d3dfd17b4a7f8e15335c0cce3770994711bdba6e3d1dd0b11fde8d",
+          "calls": 80,
+          "outputs": 10
+        },
+        "Movie-Q6": {
+          "input_sha256": "6db96a6a2d171267ecfbbac4f3c835ff75fc7f9e33456d79221eb59e0783ad55",
+          "output_sha256": "e0881a1e86d3dfd17b4a7f8e15335c0cce3770994711bdba6e3d1dd0b11fde8d",
+          "calls": 80,
+          "outputs": 10
+        },
+        "Movie-Q7": {
+          "input_sha256": "6db96a6a2d171267ecfbbac4f3c835ff75fc7f9e33456d79221eb59e0783ad55",
+          "output_sha256": "3997142a440f541245668def66e8e4460c5ab5556a96d21a12d779bbfefda5a9",
+          "calls": 1554,
+          "outputs": 893
+        },
+        "Movie-Q8": {
+          "input_sha256": "6db96a6a2d171267ecfbbac4f3c835ff75fc7f9e33456d79221eb59e0783ad55",
+          "output_sha256": "51e43a9d37a04c69e7907b28757d9aef781c4c7c7712d0ce8439f858e931de5b",
+          "calls": 120,
+          "outputs": 2
+        },
+        "Movie-Q9": {
+          "input_sha256": "6db96a6a2d171267ecfbbac4f3c835ff75fc7f9e33456d79221eb59e0783ad55",
+          "output_sha256": "a8f806b4facf234c288030d959722faf0afe572f284b246d60e16db249352aa2",
+          "calls": 256,
+          "outputs": 256
+        },
+        "Movie-Q10": {
+          "input_sha256": "6db96a6a2d171267ecfbbac4f3c835ff75fc7f9e33456d79221eb59e0783ad55",
+          "output_sha256": "6c7de535958e5fb8552b69fdca43dc37e2505d68f58d94733158b6576c77682b",
+          "calls": 300,
+          "outputs": 84
+        },
+        "Wildlife-Q1": {
+          "input_sha256": "92ae9a0b4b8362ecc4a98c6249c8bd435209e036cf46d1c48c3cfd36dd33abc7",
+          "output_sha256": "d87d87fcb97d56dbc66eb1ecee9fe6761bae1d3aad82cd72367082a015182e27",
+          "calls": 200,
+          "outputs": 1
+        },
+        "Wildlife-Q2": {
+          "input_sha256": "92ae9a0b4b8362ecc4a98c6249c8bd435209e036cf46d1c48c3cfd36dd33abc7",
+          "output_sha256": "e177a5016c1f3690cd46842ca5796adc0a946375c252713206e501d45df8a71c",
+          "calls": 66,
+          "outputs": 1
+        },
+        "Wildlife-Q3": {
+          "input_sha256": "92ae9a0b4b8362ecc4a98c6249c8bd435209e036cf46d1c48c3cfd36dd33abc7",
+          "output_sha256": "80e40f06daca13f436763002ce25358f7e3b74653709c7a34080480632f2ce1a",
+          "calls": 200,
+          "outputs": 5
+        },
+        "Wildlife-Q4": {
+          "input_sha256": "92ae9a0b4b8362ecc4a98c6249c8bd435209e036cf46d1c48c3cfd36dd33abc7",
+          "output_sha256": "80e40f06daca13f436763002ce25358f7e3b74653709c7a34080480632f2ce1a",
+          "calls": 66,
+          "outputs": 5
+        },
+        "Wildlife-Q5": {
+          "input_sha256": "92ae9a0b4b8362ecc4a98c6249c8bd435209e036cf46d1c48c3cfd36dd33abc7",
+          "output_sha256": "80e40f06daca13f436763002ce25358f7e3b74653709c7a34080480632f2ce1a",
+          "calls": 266,
+          "outputs": 5
+        },
+        "Wildlife-Q6": {
+          "input_sha256": "92ae9a0b4b8362ecc4a98c6249c8bd435209e036cf46d1c48c3cfd36dd33abc7",
+          "output_sha256": "80e40f06daca13f436763002ce25358f7e3b74653709c7a34080480632f2ce1a",
+          "calls": 266,
+          "outputs": 5
+        },
+        "Wildlife-Q7": {
+          "input_sha256": "92ae9a0b4b8362ecc4a98c6249c8bd435209e036cf46d1c48c3cfd36dd33abc7",
+          "output_sha256": "632ec81f6cba2990c11cfa118f06e028e2ef868953ebe5881eaf15a8efe358ad",
+          "calls": 400,
+          "outputs": 4
+        },
+        "Wildlife-Q8": {
+          "input_sha256": "92ae9a0b4b8362ecc4a98c6249c8bd435209e036cf46d1c48c3cfd36dd33abc7",
+          "output_sha256": "80e40f06daca13f436763002ce25358f7e3b74653709c7a34080480632f2ce1a",
+          "calls": 532,
+          "outputs": 5
+        },
+        "Wildlife-Q9": {
+          "input_sha256": "92ae9a0b4b8362ecc4a98c6249c8bd435209e036cf46d1c48c3cfd36dd33abc7",
+          "output_sha256": "80e40f06daca13f436763002ce25358f7e3b74653709c7a34080480632f2ce1a",
+          "calls": 266,
+          "outputs": 5
+        },
+        "Wildlife-Q10": {
+          "input_sha256": "92ae9a0b4b8362ecc4a98c6249c8bd435209e036cf46d1c48c3cfd36dd33abc7",
+          "output_sha256": "80e40f06daca13f436763002ce25358f7e3b74653709c7a34080480632f2ce1a",
+          "calls": 200,
+          "outputs": 5
+        },
+        "MMQA-Q1": {
+          "input_sha256": "d59269075c21d0961dee74125d6e6134421c25025ae3805c622c102e6dd8d50c",
+          "output_sha256": "40c9c16081e050dbfac697c9dd147771fab00dfa5be6e0f5bf42d93c34035c83",
+          "calls": 200,
+          "outputs": 200
+        },
+        "MMQA-Q2a": {
+          "input_sha256": "d59269075c21d0961dee74125d6e6134421c25025ae3805c622c102e6dd8d50c",
+          "output_sha256": "f940e991021262b91774a18e717c64c18dc2c3482aa743ff046e1e292731fe02",
+          "calls": 2600,
+          "outputs": 800
+        },
+        "MMQA-Q2b": {
+          "input_sha256": "d59269075c21d0961dee74125d6e6134421c25025ae3805c622c102e6dd8d50c",
+          "output_sha256": "189e1197e110630e461424c5af86fde762ac9a9d90d2e7e6dd2e8edddc3cf6b0",
+          "calls": 2620,
+          "outputs": 20
+        },
+        "MMQA-Q3a": {
+          "input_sha256": "d59269075c21d0961dee74125d6e6134421c25025ae3805c622c102e6dd8d50c",
+          "output_sha256": "3d092610e1cb8a26f74937d06de0f5fcef18a0fc0a2c53249fd5e24aab0f9332",
+          "calls": 200,
+          "outputs": 102
+        },
+        "MMQA-Q3b": {
+          "input_sha256": "d59269075c21d0961dee74125d6e6134421c25025ae3805c622c102e6dd8d50c",
+          "output_sha256": "dd91b2214fff8a0f9adc2eca9f226816e641364fcf16ff367a83ef3e7c2d4114",
+          "calls": 200,
+          "outputs": 90
+        },
+        "MMQA-Q3c": {
+          "input_sha256": "d59269075c21d0961dee74125d6e6134421c25025ae3805c622c102e6dd8d50c",
+          "output_sha256": "064af222129fd1b96e1db622db5f5d1ec207670cac7ae18b46c9b4691c1b8e8e",
+          "calls": 200,
+          "outputs": 95
+        },
+        "MMQA-Q3f": {
+          "input_sha256": "d59269075c21d0961dee74125d6e6134421c25025ae3805c622c102e6dd8d50c",
+          "output_sha256": "825966b96e42cd0618ab130fd36b437d270ad32c0d9de6640f205caf3b9c453b",
+          "calls": 200,
+          "outputs": 103
+        },
+        "MMQA-Q4": {
+          "input_sha256": "d59269075c21d0961dee74125d6e6134421c25025ae3805c622c102e6dd8d50c",
+          "output_sha256": "04db8a09ab8c97995f959b08e4f528811a54ce81c926cc1a28dbd35b7bb3e3fc",
+          "calls": 200,
+          "outputs": 200
+        },
+        "MMQA-Q6a": {
+          "input_sha256": "d59269075c21d0961dee74125d6e6134421c25025ae3805c622c102e6dd8d50c",
+          "output_sha256": "78d3c1d3fdf240ec5cf7c0bbf12cf42a795cc93e67a30ca2d3b0f331a70fc76e",
+          "calls": 200,
+          "outputs": 110
+        },
+        "MMQA-Q6b": {
+          "input_sha256": "d59269075c21d0961dee74125d6e6134421c25025ae3805c622c102e6dd8d50c",
+          "output_sha256": "6bf0cf59d47bf1410fd21490984a2a538aa1d75951eb988b0de868c4fc7651c5",
+          "calls": 200,
+          "outputs": 99
+        },
+        "MMQA-Q7": {
+          "input_sha256": "d59269075c21d0961dee74125d6e6134421c25025ae3805c622c102e6dd8d50c",
+          "output_sha256": "7bb219dc3f321a47bf03f84dff938a34dd4fe8cd60030b08561971d3579017a6",
+          "calls": 10000,
+          "outputs": 4200
+        },
+        "Cars-Q1": {
+          "input_sha256": "2d094ac4e72b6a7de59abd2a236155c6bb503a7d27433f18c51f57c2dc6bbce8",
+          "output_sha256": "b3b103382506300edff87d4e210c71ba91f0b317db141b9e945278aea573f142",
+          "calls": 300,
+          "outputs": 155
+        },
+        "Cars-Q2": {
+          "input_sha256": "2d094ac4e72b6a7de59abd2a236155c6bb503a7d27433f18c51f57c2dc6bbce8",
+          "output_sha256": "2c1c2a27695aec422ad3482a27c8130724f3708e2d800ef2f5064d1d8a81bc1e",
+          "calls": 2,
+          "outputs": 1
+        },
+        "Cars-Q3": {
+          "input_sha256": "2d094ac4e72b6a7de59abd2a236155c6bb503a7d27433f18c51f57c2dc6bbce8",
+          "output_sha256": "f26d3c0cf01fb20bc2dd1aa6cb0cb1a3ac9d77ae23cfa54cc359ecd1037881e0",
+          "calls": 118,
+          "outputs": 61
+        },
+        "Cars-Q4": {
+          "input_sha256": "2d094ac4e72b6a7de59abd2a236155c6bb503a7d27433f18c51f57c2dc6bbce8",
+          "output_sha256": "25aa739a3d0a0d3f1be965e036c371dffc3e0108e470cf1edb0a615cdfd42062",
+          "calls": 300,
+          "outputs": 1
+        },
+        "Cars-Q5": {
+          "input_sha256": "2d094ac4e72b6a7de59abd2a236155c6bb503a7d27433f18c51f57c2dc6bbce8",
+          "output_sha256": "ff5e31a1d604e0ecaa8b44e846d4306136c8dc4885fe3c28b0f3dd23b93e66a5",
+          "calls": 6,
+          "outputs": 1
+        },
+        "Cars-Q6": {
+          "input_sha256": "2d094ac4e72b6a7de59abd2a236155c6bb503a7d27433f18c51f57c2dc6bbce8",
+          "output_sha256": "0f997bc62ab01bcccbb9d6e90ffc57e4722f91070713e6b9d62d55224db3b199",
+          "calls": 514,
+          "outputs": 254
+        },
+        "Cars-Q7": {
+          "input_sha256": "2d094ac4e72b6a7de59abd2a236155c6bb503a7d27433f18c51f57c2dc6bbce8",
+          "output_sha256": "0f997bc62ab01bcccbb9d6e90ffc57e4722f91070713e6b9d62d55224db3b199",
+          "calls": 514,
+          "outputs": 254
+        },
+        "Cars-Q8": {
+          "input_sha256": "2d094ac4e72b6a7de59abd2a236155c6bb503a7d27433f18c51f57c2dc6bbce8",
+          "output_sha256": "7082826d27c2eb7223ee064d90f1ef2fe9ab6570e9d882606a3bbc1dbc3a1dda",
+          "calls": 250,
+          "outputs": 126
+        },
+        "Cars-Q9": {
+          "input_sha256": "2d094ac4e72b6a7de59abd2a236155c6bb503a7d27433f18c51f57c2dc6bbce8",
+          "output_sha256": "2efe37032912047ffb54a289c8c46923296347cb1ae3eb0d8d694ab7e2a21482",
+          "calls": 7,
+          "outputs": 5
+        },
+        "Cars-Q10": {
+          "input_sha256": "2d094ac4e72b6a7de59abd2a236155c6bb503a7d27433f18c51f57c2dc6bbce8",
+          "output_sha256": "c865497d00687146e3f8d940a9aa1045bffd8fd85a88083c31a0a76f9536036c",
+          "calls": 300,
+          "outputs": 300
+        },
+        "EComm-Q1": {
+          "input_sha256": "e733324a9e0b50c72397dfaf8c0fe396ea1c04371d3dd18956cf770a4cc48e73",
+          "output_sha256": "7483c92613979662830f45e07e20fae1fd111bab4e5d42dd333bcb7d1c9029a2",
+          "calls": 199,
+          "outputs": 105
+        },
+        "EComm-Q2": {
+          "input_sha256": "e733324a9e0b50c72397dfaf8c0fe396ea1c04371d3dd18956cf770a4cc48e73",
+          "output_sha256": "de2178bfc3d0b027d190ca03c035520725c6039922ab815261ec64829e77d8f0",
+          "calls": 199,
+          "outputs": 101
+        },
+        "EComm-Q3": {
+          "input_sha256": "e733324a9e0b50c72397dfaf8c0fe396ea1c04371d3dd18956cf770a4cc48e73",
+          "output_sha256": "6a27f86ef2012be3c8e4026fb6b13e755c4ec82c72d43ae6904775f5d5becb56",
+          "calls": 199,
+          "outputs": 199
+        },
+        "EComm-Q4": {
+          "input_sha256": "e733324a9e0b50c72397dfaf8c0fe396ea1c04371d3dd18956cf770a4cc48e73",
+          "output_sha256": "ad843517a0c7306544c0f6ccb60bfbb481d09d73116263fd4cf1fe705d97cb06",
+          "calls": 199,
+          "outputs": 199
+        },
+        "EComm-Q5": {
+          "input_sha256": "e733324a9e0b50c72397dfaf8c0fe396ea1c04371d3dd18956cf770a4cc48e73",
+          "output_sha256": "a8c015c544149936c2c72f7702d9e938a734050e819b3a29f2d05510530839f3",
+          "calls": 199,
+          "outputs": 199
+        },
+        "EComm-Q6": {
+          "input_sha256": "e733324a9e0b50c72397dfaf8c0fe396ea1c04371d3dd18956cf770a4cc48e73",
+          "output_sha256": "8b6c41c4188b4ddee9ebeb12603533af8fd95c746da87daf5b34bfcddddd6a23",
+          "calls": 199,
+          "outputs": 199
+        },
+        "EComm-Q7": {
+          "input_sha256": "e733324a9e0b50c72397dfaf8c0fe396ea1c04371d3dd18956cf770a4cc48e73",
+          "output_sha256": "715a92dba44fee5ad9fc770af8f83ae0efc621b1dfc82e795af26c142df3424e",
+          "calls": 1482,
+          "outputs": 760
+        },
+        "EComm-Q8": {
+          "input_sha256": "e733324a9e0b50c72397dfaf8c0fe396ea1c04371d3dd18956cf770a4cc48e73",
+          "output_sha256": "4b3b788d161aa5506e30b32ee121497d40a6794d5cdc77c7f19e08595ca768ca",
+          "calls": 900,
+          "outputs": 360
+        },
+        "EComm-Q9": {
+          "input_sha256": "e733324a9e0b50c72397dfaf8c0fe396ea1c04371d3dd18956cf770a4cc48e73",
+          "output_sha256": "90a9d6c6b9260ef0c9f2bf665663bf8f3a76496f41d166a92c5a3ca3540ab8a8",
+          "calls": 1190,
+          "outputs": 510
+        },
+        "EComm-Q10": {
+          "input_sha256": "e733324a9e0b50c72397dfaf8c0fe396ea1c04371d3dd18956cf770a4cc48e73",
+          "output_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "calls": 60,
+          "outputs": 0
+        },
+        "EComm-Q11": {
+          "input_sha256": "e733324a9e0b50c72397dfaf8c0fe396ea1c04371d3dd18956cf770a4cc48e73",
+          "output_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "calls": 60,
+          "outputs": 0
+        },
+        "EComm-Q12": {
+          "input_sha256": "e733324a9e0b50c72397dfaf8c0fe396ea1c04371d3dd18956cf770a4cc48e73",
+          "output_sha256": "f3a6b9331946ac3f622886ea3f4ae0ea6db7ec8db59b291168173a02053e19f3",
+          "calls": 33,
+          "outputs": 33
+        },
+        "EComm-Q13": {
+          "input_sha256": "e733324a9e0b50c72397dfaf8c0fe396ea1c04371d3dd18956cf770a4cc48e73",
+          "output_sha256": "2fddca29086fdd3ac42f08666d92ce5c9dc9486a1a879399b34ed957045439ae",
+          "calls": 199,
+          "outputs": 99
+        },
+        "EComm-Q14": {
+          "input_sha256": "e733324a9e0b50c72397dfaf8c0fe396ea1c04371d3dd18956cf770a4cc48e73",
+          "output_sha256": "d5f694e798d77c79819babf81b39feee6da6fdc488d82e1168b00ebefaac743b",
+          "calls": 125,
+          "outputs": 5
+        }
+      }
+    }
+  }
+}

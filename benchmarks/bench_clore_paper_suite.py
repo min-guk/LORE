@@ -1,37 +1,10 @@
 #!/usr/bin/env python3
-"""Standalone CLORE VLDB Paper (Q1--Q7) End-to-End Benchmark & Fidelity Suite (`0` Quail Dependency).
+"""Exercise CLORE mechanisms on a synthetic corpus, optionally with real weights.
 
-Executes all seven evaluation pillars from the CLORE VLDB paper directly on `lore-kv`:
-  - Q1 (Multi-Tier E2E & Fidelity): Document-Major `QKV3` vs Columnar `QCOL2` (`bf16` / `bf16z` / `bf16zc`),
-       coalesced Range-GET count, and exact BF16 logit agreement vs cold full recompute.
-  - Q2 & Q3 (HBM Arena Pressure Sweep & Long-Doc Cliff): Sweeps `KVArena` cap down to tight HBM
-       where `O(L)` paged allocation hits `MemoryError` while `CLOREEngine` 2-layer ping-pong
-       (plus zero-`cudaMalloc` in-place `arena.kv_all` aliasing) completes in flat waves.
-  - Q4 (Mechanism Breakdown): Isolates 3-stream `LayerPrefetcher`, RG-snapped inner sub-batching
-       (`0%` RG boundary read amplification), indexed Layer-0 RoPE hoisting on multi-partner
-       CacheLine joins, and zero-GIL C/OpenMP/AVX2 `bf16zc` CPU decompression offload.
-  - Q5 (Single-Format 4-Quadrant Hybrid & `QCOL2 -> Paged` Restore): Compares `qcol_16k`,
-       `qcol_adapt` (`RG=2048, align=16`), and `qcol_doc` (`RG=1, align=16`) across 100% full scan
-       (`W1`), 10% selective filter (`W2`, `1.00x` read amp), and `T > 1` `QCOL2 -> Paged KVArena`
-       Async Wave restoration (`W3`/`W4`).
-  - Q6 (Elastic HBM, Kalypso Multi-Stage & Stretto 5-Query Stream): Evaluates `K1` (`Filter -> Join`),
-       `K2` (`Filter -> Classify -> Selective Survivor Extract T>1`), and `K4` (Stretto 5-query
-       exploratory stream) with `HBMLayerSlabCache` (`execution_mode='fast'` cross-query slab hits).
-  - Q7 (Breaking the Wire-Speed Floor & Multi-GPU Scale-Out):
-       * Q7A: Wave-1 LOOCV Pilot + Wave-2 `pilot_crc` Physical Layer Early-Exit (`rewire_group_plans`)
-       * Q7B: 100% Bit-Exact `T > 1` Columnar Decode (`Col-AR` vs `Self-Speculative Double Exit`
-              vs `TrieUniqueBranchStopper` vs `PredicateShortCircuitStopper`)
-       * Q7C: Pass-1 Zero-ETL `O(2)` Streaming Write-Through (`L + 2` fixed files) +
-              Standalone `CLORE-MG` (`RG-LPT` vs `row_hash`, Dual-Mode Join, Work-Stealing Rolling
-              Decode, Zero-P2P `Filter -> Decode` Elastic Morphing) + `CLORE-PP` (`PP-Prefill` & `PP-AR`).
+This is a smoke test. The paged capacity is simulated and logical workers
+can share one CPU or GPU. The samples here do not measure any paper workload.
 
-Usage:
-  # Fast deterministic CPU verification across all Q1--Q7 experiments:
-  /mydata/lore/.venv/bin/python benchmarks/bench_clore_paper_suite.py --smoke-cpu
-
-  # Real H100 / A100 checkpoint benchmark (uses vLLM loader + FA2/3/4 + Triton + DeepGEMM + nvCOMP):
-  /mydata/lore/.venv/bin/python benchmarks/bench_clore_paper_suite.py \
-      --model Qwen/Qwen3-8B --device cuda:0 --codec bf16z --num-docs 64 --doc-tokens 2048
+Run with --smoke-cpu or --model /path/to/qwen3 --devices cuda:0 cuda:1.
 """
 
 from __future__ import annotations
@@ -45,7 +18,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import torch
 import torch.nn as nn
 
@@ -56,7 +28,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 from lore.clore import CLOREEngine, KVArena, StandaloneCLOREPipeline
 from lore.config import LOREConfig
 from lore.core import early_exit, kv_columnar, kv_multigpu
-from lore.format import QCOL2Dataset, QKV3Store
+from lore.format import QKV3Store
 
 
 class _ToyRMSNorm(nn.Module):
@@ -133,10 +105,38 @@ def run_clore_paper_suite(
     rg_tokens: int = 128,
     decode_tokens: int = 6,
     workers_count: int = 2,
+    replicas: list[StandaloneCLOREPipeline] | None = None,
 ) -> dict[str, Any]:
-    """Run Q1--Q7 experiments end-to-end and return structured metrics + parity assertions."""
+    """Exercise components related to the paper's seven evaluation questions."""
+    if num_docs < 4 or doc_tokens < 8 or decode_tokens < 2 or rg_tokens < 1:
+        raise ValueError("Need at least 4 docs, 8 input tokens, 2 decode tokens and a positive RG size")
+    if not __debug__:
+        raise RuntimeError("This suite requires Python assertions to be enabled")
     kv_columnar.clear_hbm_slab_cache()
-    results: dict[str, Any] = {}
+    if replicas is not None:
+        if not replicas or replicas[0] is not pipeline:
+            raise ValueError("The first replica must be the base pipeline")
+        workers_count = len(replicas)
+        if any((p.model_name, len(p.layers), p.num_kv_heads, p.head_dim, p.dtype)
+               != (pipeline.model_name, len(pipeline.layers), pipeline.num_kv_heads,
+                   pipeline.head_dim, pipeline.dtype) for p in replicas):
+            raise ValueError("Replica model and KV geometry must match")
+    if workers_count <= 0:
+        raise ValueError("Expected at least one worker")
+    sources = replicas or [pipeline] * workers_count
+    devices = [p.device for p in sources]
+    physical = set(d for d in devices if d.type == "cuda")
+    results: dict[str, Any] = {
+        "kind": "synthetic",
+        "model": pipeline.model_name,
+        "codec": codec,
+        "dtype": str(pipeline.dtype),
+        "fp8_weights": bool(pipeline.engine.is_fp8),
+        "worker_devices": [str(d) for d in devices],
+        "distinct_cuda_devices": len(physical),
+        "multi_gpu": len(physical) > 1,
+        "arena_limit_is_simulated": True,
+    }
     corpus = [
         [10 + ((doc_i * 17 + pos * 7) % 180) for pos in range(doc_tokens - (doc_i % 5))]
         for doc_i in range(num_docs)
@@ -328,15 +328,16 @@ def run_clore_paper_suite(
         assert ss_out.token_ids == ar_out.token_ids, (
             f"Self-Spec must be 100% bit-exact to Col-AR: {ss_out.token_ids} vs {ar_out.token_ids}"
         )
-        # Also verify Sweep-0 first token matches full-sequence recompute across all docs
-        ref_first = [
-            int(pipeline.forward_full_sequence(dec_docs[i] + dec_sfx[i]).argmax().item())
-            for i in range(len(dec_docs))
+        # Compare every token against a full forward pass with no prefix cache.
+        # Trie labels come from the independent path, never the output under test.
+        ar_oracle = [
+            pipeline.greedy_generate_reference(doc, suffix, decode_tokens)
+            for doc, suffix in zip(dec_docs, dec_sfx)
         ]
-        assert [row[0] for row in ar_out.token_ids] == ref_first
-
-        # TrieUniqueBranchStopper: build trie from Col-AR oracle sequences
-        ar_oracle = ar_out.token_ids
+        ref_first = [row[0] for row in ar_oracle]
+        assert ar_out.token_ids == ar_oracle, (
+            f"Col-AR mismatch against full recomputation: {ar_out.token_ids} vs {ar_oracle}"
+        )
         trie_stopper = early_exit.TrieUniqueBranchStopper([list(seq) for seq in ar_oracle])
         trie_out = engine.decode(
             dec_docs, dec_sfx, max_tokens=decode_tokens, mode="ar", trie_stopper=trie_stopper
@@ -354,7 +355,8 @@ def run_clore_paper_suite(
 
         results["Q7B_bit_exact_decode_and_sql_pushdown"] = {
             "decode_tokens": decode_tokens,
-            "col_ar_sweep0_exact_vs_recompute": [row[0] for row in ar_oracle] == ref_first,
+            "col_ar_sweep0_exact_vs_recompute": [row[0] for row in ar_out.token_ids] == ref_first,
+            "col_ar_all_tokens_exact_vs_recompute": ar_out.token_ids == ar_oracle,
             "self_spec_bit_exact": ss_out.token_ids == ar_oracle,
             "trie_classify_bit_exact": trie_out.token_ids == ar_oracle,
             "predicate_short_circuit_sweeps": pred_out.waves[0].num_sweeps,
@@ -366,7 +368,7 @@ def run_clore_paper_suite(
 
         mg_docs = corpus[: min(12, num_docs)]
         workers: list[kv_multigpu.CloreGpuWorker] = []
-        for w_i in range(workers_count):
+        for w_i, source in enumerate(sources):
             w_arena = KVArena(
                 num_layers=len(pipeline.layers),
                 num_pages=max(32, (len(mg_docs) * (doc_tokens + 32)) // 16),
@@ -374,10 +376,10 @@ def run_clore_paper_suite(
                 num_kv_heads=pipeline.num_kv_heads,
                 d_head=pipeline.head_dim,
                 dtype=torch.bfloat16,
-                device=pipeline.device,
+                device=source.device,
             )
-            w_pipe = copy.copy(pipeline)
-            w_pipe.engine = copy.copy(pipeline.engine)
+            w_pipe = copy.copy(source)
+            w_pipe.engine = copy.copy(source.engine)
             w_pipe.engine.arena = w_arena
             workers.append(
                 kv_multigpu.CloreGpuWorker(
@@ -385,7 +387,7 @@ def run_clore_paper_suite(
                     torch=torch,
                     arena=w_arena,
                     pipeline=w_pipe,
-                    head_weight=pipeline.lm_head.weight.detach() if pipeline.lm_head is not None else None,
+                    head_weight=source.lm_head.weight.detach() if source.lm_head is not None else None,
                 )
             )
 
@@ -422,7 +424,7 @@ def run_clore_paper_suite(
         assert len(surv_ids) == len(mg_docs)
         assert morph_stats.p2p_kv_bytes == 0
 
-        pp_devices = [pipeline.device for _ in range(workers_count)]
+        pp_devices = devices
         pp_stages = kv_multigpu.build_pipeline_stages_from_model(
             pipeline,
             pp_devices,
@@ -465,23 +467,48 @@ def main() -> int:
         type=str,
         default="cuda:0" if torch.cuda.is_available() else "cpu",
     )
+    parser.add_argument("--loader", choices=("hf", "vllm", "auto"), default="auto")
     parser.add_argument("--quantization", type=str, default=None, help="Optional vLLM quantization (e.g. fp8)")
     parser.add_argument("--codec", type=str, default="bf16zc", choices=["bf16", "bf16zc", "bf16z"])
     parser.add_argument("--num-docs", type=int, default=24)
     parser.add_argument("--doc-tokens", type=int, default=64)
     parser.add_argument("--rg-tokens", type=int, default=128)
     parser.add_argument("--decode-tokens", type=int, default=6)
-    parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--workers", type=int, default=2,
+                        help="Logical workers on --device when --devices is absent")
+    parser.add_argument("--devices", nargs="+",
+                        help="Explicit CUDA devices for independent model replicas and PP stages")
     parser.add_argument("--out", type=str, default="")
     args = parser.parse_args()
 
-    if args.smoke_cpu or not args.model:
+    replicas = None
+    if args.devices:
+        if args.smoke_cpu or not args.model:
+            parser.error("--devices needs a real checkpoint and cannot be used with --smoke-cpu")
+        devices = [torch.device(d) for d in args.devices]
+        if (len(devices) < 2 or len(set(devices)) != len(devices)
+                or any(d.type != "cuda" or d.index is None or d.index >= torch.cuda.device_count()
+                       for d in devices)):
+            parser.error("--devices requires distinct visible CUDA devices with explicit indices")
+        replicas = []
+        for dev in devices:
+            with torch.cuda.device(dev):
+                replica = StandaloneCLOREPipeline.from_pretrained(
+                    args.model, device=str(dev), loader=args.loader, quantization=args.quantization,
+                )
+            if replica.device != dev:
+                raise RuntimeError(f"Model landed on {replica.device}, expected {dev}")
+            replicas.append(replica)
+        pipe = replicas[0]
+        eff_codec = args.codec
+    elif args.smoke_cpu or not args.model:
         pipe = build_synthetic_qwen3_pipeline(device="cpu" if args.smoke_cpu else args.device)
         eff_codec = "bf16zc" if (args.smoke_cpu and args.codec == "bf16z") else args.codec
     else:
         pipe = StandaloneCLOREPipeline.from_pretrained(
             args.model,
             device=args.device,
+            loader=args.loader,
             quantization=args.quantization,
         )
         eff_codec = args.codec
@@ -494,6 +521,7 @@ def main() -> int:
         rg_tokens=args.rg_tokens,
         decode_tokens=args.decode_tokens,
         workers_count=args.workers,
+        replicas=replicas,
     )
     rendered = json.dumps(report, indent=2)
     print(rendered)

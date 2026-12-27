@@ -38,7 +38,7 @@ def register_vllm_plugins() -> None:
 
 
 def build_lore_kv_transfer_config(
-    mode: Literal["lore", "clore", "lmcache"] = "lore",
+    mode: Literal["lore", "clore", "lmcache", "lmcache_official"] = "lore",
     *,
     kv_role: str = "kv_both",
     layerwise: bool | None = None,
@@ -48,16 +48,24 @@ def build_lore_kv_transfer_config(
 ) -> Any:
     """Build a ready-to-use vLLM V1 `KVTransferConfig` (or dict) for LORE / CLORE.
 
+    `lmcache` selects a local emulation. `lmcache_official` targets the LMCache MP server.
     Works both when `lore-kv` is installed as an entry-point plugin AND via explicit
     `kv_connector_module_path="lore.vllm.connector"`.
     """
+    if mode == "lmcache_official":
+        if layerwise is not None or layerwise_save is not None:
+            raise ValueError("LORE layer callbacks do not apply to LMCache MP")
+        from lore.vllm.official_lmcache import build_official_lmcache_kv_transfer_config
+        return build_official_lmcache_kv_transfer_config(
+            kv_role=kv_role, extra_overrides=extra_config, as_dict=as_dict,
+        )
     connector_map = {
         "lore": "LOREKVConnectorV1",
         "clore": "CLOREKVConnectorV1",
         "lmcache": "LMCacheKVConnectorV1",
     }
     if mode not in connector_map:
-        raise ValueError(f"Unsupported mode {mode!r}; expected 'lore', 'clore', or 'lmcache'")
+        raise ValueError(f"Unsupported mode {mode!r}; choose lore, clore, lmcache, or lmcache_official")
 
     extra: dict[str, Any] = dict(extra_config or {})
     if layerwise is not None:

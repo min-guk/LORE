@@ -1,6 +1,7 @@
 """Check QCOL2 against an independent, local Hugging Face Qwen3 model."""
 
 import argparse
+import hashlib
 import json
 import tempfile
 import time
@@ -37,8 +38,18 @@ def main():
     def encode(text):
         return tokenizer.encode(text, add_special_tokens=False)
 
-    docs = [encode(row["prefix"]) for row in batch]
-    suffixes = [[encode(s) for s in row["suffixes"]] for row in batch]
+    # Preserve the full prompt tokenizer boundary even if BPE merges the last
+    # document token with the first byte of one of the query suffixes.
+    docs, suffixes = [], []
+    for row in batch:
+        prefix = encode(row["prefix"])
+        prompts = [encode(row["prefix"] + s) for s in row["suffixes"]]
+        n = len(prefix)
+        for ids in prompts:
+            n = min(n, len(ids) - 1)
+            n = next((i for i in range(n) if prefix[i] != ids[i]), n)
+        docs.append(prefix[:n])
+        suffixes.append([ids[n:] for ids in prompts])
     if not docs or not all(docs) or not all(suffixes):
         parser.error("Each record must have a nonempty prefix and suffixes")
     rows = []
@@ -72,6 +83,18 @@ def main():
                                         if pipe.device.type == "cuda" else None),
             row_groups=ds.num_row_groups, **candidate.stats.as_dict(),
         )
+        report["input_sha256"] = hashlib.sha256(json.dumps(batch, sort_keys=True).encode()).hexdigest()
+        if all("query" in row for row in batch):
+            def variants(words):
+                return sorted({encode(w)[0] for w in words})
+            yes = variants(["TRUE", " TRUE", "True", " True"])
+            no = variants(["FALSE", " FALSE", "False", " False"])
+            def decisions(logits):
+                return (logits[:, yes].amax(-1) > logits[:, no].amax(-1)).tolist()
+            report.update(queries=[row["query"] for row in batch for _ in row["suffixes"]],
+                          ref_binary=decisions(ref), qcol_binary=decisions(got))
+            ok = ok and report["ref_binary"] == report["qcol_binary"]
+            report["passed"] = ok
         print(json.dumps(report, allow_nan=False))
         return 0 if ok else 1
 

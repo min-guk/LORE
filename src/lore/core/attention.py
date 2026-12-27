@@ -71,6 +71,19 @@ def batch_invariant_attention() -> bool:
         return True
 
 
+def _flash_output(result: Any, q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    # A bare Tensor also supports [0] and [1]. It cannot be merged without LSE.
+    if not isinstance(result, (list, tuple)) or len(result) < 2 or result[1] is None:
+        raise RuntimeError("FlashAttention did not return the required softmax LSE")
+    out, lse = result[:2]
+    n, heads = q.shape[:2]
+    if lse.shape != (heads, n) and lse.shape == (n, heads):
+        lse = lse.transpose(0, 1)
+    if out.shape != q.shape or lse.shape != (heads, n):
+        raise RuntimeError(f"Unexpected FlashAttention shapes {out.shape}, {lse.shape}")
+    return out, lse.float()
+
+
 def _resolve_flash_attn_varlen() -> tuple[Any | None, str | None]:
     """Lazily resolve `(flash_attn_varlen_func, backend_kind)` on CUDA."""
     global _FA_VARLEN_FN, _FA_BACKEND, _FA_PROBED
@@ -420,7 +433,7 @@ def varlen_sdpa_with_lse(
                                 out_sel = output
                             return out_sel, lse_pad.index_select(1, real_pos).float()
 
-                out_fa, lse_fa = fa_fn(
+                result = fa_fn(
                     q,
                     k,
                     v,
@@ -435,9 +448,7 @@ def varlen_sdpa_with_lse(
                     return_softmax_lse=True,
                     **extra,
                 )
-                if lse_fa.ndim == 2 and lse_fa.shape[0] == q.shape[0] and lse_fa.shape[1] == q.shape[1]:
-                    lse_fa = lse_fa.transpose(0, 1)
-                return out_fa, lse_fa.float()
+                return _flash_output(result, q)
 
             # Upstream `flash_attn` package fallback (unpaged only)
             if block_table is None and cu_k_i32 is not None:
@@ -453,9 +464,7 @@ def varlen_sdpa_with_lse(
                     causal=causal,
                     return_attn_probs=True,
                 )
-                out_fa, lse_fa = res[0], res[1]
-                if lse_fa.ndim == 2 and lse_fa.shape[0] == q.shape[0] and lse_fa.shape[1] == q.shape[1]:
-                    lse_fa = lse_fa.transpose(0, 1)
+                out_fa, lse_fa = _flash_output(res, q)
                 if output is not None:
                     output.copy_(out_fa)
                     out_fa = output

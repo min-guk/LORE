@@ -1,0 +1,81 @@
+{
+  "check": "HF versus QCOL2 full-depth top-1",
+  "passed": true,
+  "device": "cpu",
+  "checkpoint": "96b30dc13593a244a5e59e84687309f53c375cfa",
+  "torch": "2.13.0+cu130",
+  "layers": 36,
+  "activations": "torch.bfloat16",
+  "projection": "torch.bfloat16",
+  "ref_top1": [
+    8214,
+    7833,
+    8214
+  ],
+  "qcol_top1": [
+    8214,
+    7833,
+    8214
+  ],
+  "max_abs_logit_error": 0.34228515625,
+  "mean_abs_logit_error": 0.04993227869272232,
+  "materialize_s": 283.53526440123096,
+  "warm_os_cache_query_s": 194.91604436002672,
+  "query_peak_allocated_bytes": null,
+  "row_groups": 1,
+  "col_mode": "memory_efficient",
+  "window_slots": 2,
+  "macro_batches": 1,
+  "sub_batches": 1,
+  "loaded_documents": 3,
+  "cross_borrowed_documents": 0,
+  "cross_borrowed_tokens": 0,
+  "loaded_tokens": 314,
+  "loaded_bytes": 31942176,
+  "gap_bytes": 0,
+  "range_gets": 36,
+  "l0_hoisted_batches": 0,
+  "interleaved_passes": 0,
+  "cpu_decoded_layers": 36,
+  "cpu_decode_s": 0.2252,
+  "wait_layer_s": 0.1158,
+  "decode_layer_s": 0.1104,
+  "compute_s": 191.4453,
+  "pack_s": 0.0082,
+  "pingpong_MB": 2.45,
+  "staging_aliased_MB": 0.0,
+  "hbm_cache_hits": 0,
+  "hbm_cache_MB": 0.0,
+  "demoted_groups": 0,
+  "demoted_documents": 0,
+  "layer_read_s": 0.0397,
+  "slot_wait_s": 394.2501,
+  "input_sha256": "eb3ba3d28246464ea6e6751a2bcbc82477b75c20884b2124a40c6792a4d679f3",
+  "queries": [
+    "SUPPORT-1",
+    "SUPPORT-2",
+    "CUAD-5"
+  ],
+  "ref_binary": [
+    true,
+    false,
+    true
+  ],
+  "qcol_binary": [
+    true,
+    false,
+    true
+  ],
+  "worktree": "paper-parity",
+  "checkpoint_model": "Qwen/Qwen3-4B-FP8",
+  "input_selection": [
+    "first eligible row",
+    "first eligible pair",
+    "shortest document"
+  ],
+  "precision": "FP8 source dequantized to BF16 by Transformers on CPU",
+  "omp_num_threads": 3,
+  "kind": "sampled_correctness_check",
+  "model_inference": true,
+  "performance_comparison": false
+}

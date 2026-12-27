@@ -6,7 +6,7 @@ any single engine's SQL/Substrait parser, supporting Text, Image, Audio, and mul
 mixed documents (`Image + Text`, `Image + Audio`) across:
   - `materialize`: offline lossless `.qkv` (`bf16z`) and `.lmc` (LMCache) creation
   - `recompute`: stock vLLM V1 intra-query prefix caching (cleared between queries)
-  - `lmcache`: vLLM V1 + `LMCacheKVConnectorV1` (256-tok bf16 unconditional load)
+  - `lmcache`: local emulation. Use `lmcache_official` for the LMCache MP server.
   - `load_all`: vLLM V1 + `LOREKVConnectorV1` (`QUAIL_KV_PLAN=all`, `bf16z`)
   - `lore`: vLLM V1 + `LOREKVConnectorV1` (modality-aware cost-based load-or-recompute)
 """
@@ -22,7 +22,6 @@ import re
 import time
 import wave
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Callable, Literal, Sequence
 
 import duckdb
@@ -399,12 +398,15 @@ class VLLMMultimodalBackend(MultimodalBackendBase):
         s3_client: str | None = None,
         io_profile: str | None = None,
         extra_env: dict[str, str] | None = None,
+        legacy_wave_buffering: bool = False,
+        trust_remote_code: bool = False,
     ) -> None:
         from vllm import LLM
         from vllm.config import KVTransferConfig
 
         self.model_name = model_name
         self.mode: ExecutionMode = mode
+        self.legacy_wave_buffering = legacy_wave_buffering
         self.store_dir = store_dir
         self.block_size = block_size
         self.patch_factor = 32 if "Qwen3" in model_name else 28
@@ -511,7 +513,7 @@ class VLLMMultimodalBackend(MultimodalBackendBase):
             max_model_len=max_model_len,
             block_size=block_size,
             enable_prefix_caching=True,
-            trust_remote_code=True,
+            trust_remote_code=trust_remote_code,
         )
         if mm_limits:
             llm_kwargs["limit_mm_per_prompt"] = mm_limits
@@ -529,14 +531,18 @@ class VLLMMultimodalBackend(MultimodalBackendBase):
             "/dev/shm" if os.path.isdir("/dev/shm") else "/tmp",
             f"lore_vllm_wave_{os.getpid()}.hint",
         )
-        os.environ["QUAIL_KV_WAVE_HINT"] = self._wave_hint_path
+        if legacy_wave_buffering:
+            os.environ["QUAIL_KV_WAVE_HINT"] = self._wave_hint_path
+        else:
+            self._wave_hint_path = None
+            os.environ.pop("QUAIL_KV_WAVE_HINT", None)
 
         if os.environ.get("QUAIL_KV_DUMP") and mode in ("lore", "load_all") and "QUAIL_KV_PREFIX_END_TOKENS" not in os.environ:
             # Delimit reusable document prefix right at ALIGN_PAD_TEXT BEFORE spawning EngineCore
             try:
                 from transformers import AutoTokenizer
 
-                _pre_tok = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
+                _pre_tok = AutoTokenizer.from_pretrained(model_name, trust_remote_code=trust_remote_code)
                 core_pad = "--- END OF DOCUMENT CONTEXT (CACHED REFERENCE RECORD FOR ANALYTICAL QUERY) ---\n"
                 pad_ids = _pre_tok.encode(core_pad, add_special_tokens=False)
                 if pad_ids:
@@ -865,6 +871,8 @@ class VLLMMultimodalBackend(MultimodalBackendBase):
 
         if not docs:
             return []
+        if len(docs) != len(suffixes) or (partner_docs is not None and len(partner_docs) != len(docs)):
+            raise ValueError("Expected one suffix and optional partner per document")
         partners = partner_docs or [None] * len(docs)
         prompts = [
             self._render_prompt_and_mm(d, s, p)
@@ -877,6 +885,11 @@ class VLLMMultimodalBackend(MultimodalBackendBase):
             )
         sp = SamplingParams(**sp_kwargs)
         n_batch = len(prompts)
+        # Use the public API by default. The archived wave experiment below
+        # depends on the internal EngineCore client and is opt-in.
+        if not self.legacy_wave_buffering:
+            outputs = self.llm.generate(prompts, sp, use_tqdm=False)
+            return self._texts(outputs, n_batch)
         # Buffer `engine_core.add_request` across the `input_processor` loop into
         # anchor-aligned atomic waves:
         #   - Standard batches (`n_batch <= 640`, covering all non-join operators)
@@ -888,7 +901,9 @@ class VLLMMultimodalBackend(MultimodalBackendBase):
         ec = getattr(getattr(self.llm, "llm_engine", None), "engine_core", None)
         orig_add = getattr(ec, "add_request", None) if ec is not None else None
         hint_p = getattr(self, "_wave_hint_path", None)
-        if orig_add is not None and n_batch > 1:
+        if n_batch > 1 and orig_add is None:
+            raise RuntimeError("This vLLM version cannot run the legacy buffered wave experiment")
+        if n_batch > 1:
             wave_sizes: list[int] = []
             if n_batch <= 640:
                 wave_sizes.append(n_batch)
@@ -958,7 +973,13 @@ class VLLMMultimodalBackend(MultimodalBackendBase):
                 except OSError:
                     pass
             outputs = self.llm.generate(prompts, sp, use_tqdm=False)
-        return [(o.outputs[0].text if o.outputs else "").strip() for o in outputs]
+        return self._texts(outputs, n_batch)
+
+    @staticmethod
+    def _texts(outputs, expected):
+        if len(outputs) != expected or any(not o.outputs for o in outputs):
+            raise RuntimeError("Incomplete vLLM generation batch")
+        return [o.outputs[0].text.strip() for o in outputs]
 
 
 def convert_qkv_store_to_lmcache(store_dir: str, model_spec: str) -> int:

@@ -435,7 +435,6 @@ def cpu_decode_bf16zc_layer(
                 jobs_arr.ctypes.data, jobs_arr.shape[0], 1,
             )
         else:
-            k_u16 = k_dst_t.view(dtype=k_dst_t.dtype).view(np.uint16) if hasattr(k_dst_t, "numpy") else None
             # Safe torch uint8 view fallback
             import torch
             pair = np.empty((rg.lo_bytes, 2), dtype=np.uint8)

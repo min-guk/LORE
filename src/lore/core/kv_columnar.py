@@ -5431,8 +5431,8 @@ def run_columnar_loaded_stages(
                         and len(unique_anchors) >= min_split_docs
                     )
                     pil_anchors: set[int] = set()
-                    pilot_groups: list[PrefixGroup] = []
-                    wave2_groups: list[PrefixGroup] = []
+                    pilot_groups: list[ColumnarPrefixGroup] = []
+                    wave2_groups: list[ColumnarPrefixGroup] = []
 
                     if can_split_pilot:
                         n_pil_target = min(

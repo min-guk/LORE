@@ -2186,7 +2186,6 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                 n_slots,
                 max(0, int(p_hdr) - start),
             )
-            aligned = start + n_tok
 
             if h2d_ev is not None:
                 work_stream.wait_event(h2d_ev)
@@ -2557,14 +2556,14 @@ class LOREKVConnectorV1(_BaseExternalKVConnectorV1):
 
 
 class LMCacheKVConnectorV1(_BaseExternalKVConnectorV1):
-    """vLLM V1 connector using LMCache 256-token bf16 unconditional chunk loading."""
+    """Local comparison path emulating fixed-size chunks. Use lmcache_official for MP."""
 
     connector_mode = "lmcache"
 
 
 
 class CLOREKVConnectorV1(LOREKVConnectorV1):
-    """Layer-streaming vLLM V1 KVConnector activating `wait_for_layer_load` & `save_kv_layer`."""
+    """Paged restore with layer save hooks and optional external load callbacks."""
 
     connector_mode = "lore"
     default_layerwise = True

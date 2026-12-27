@@ -96,7 +96,7 @@ class CLOREEngine:
         geometry = (len(self.pipeline.layers), self.pipeline.num_kv_heads, self.pipeline.head_dim)
         if (dataset.layers, dataset.heads, dataset.dim) != geometry or self.pipeline.dtype != torch.bfloat16:
             raise ValueError("QCOL2 requires compatible layer and KV head geometry and BF16 activations")
-        if model and dataset.index.model and dataset.index.model != model and self.config.model_spec:
+        if model and dataset.index.model and dataset.index.model != model:
             raise ValueError(f"QCOL2 model mismatch: {dataset.index.model!r} vs {model!r}")
         self.dataset = dataset
 
@@ -122,12 +122,12 @@ class CLOREEngine:
 
         Packs documents into varlen FlashAttention batches and copies each layer's KV
         into host buffers as soon as layer `l` finishes (`0` `O(L)` GPU KV residency,
-        preventing single-GPU OOM on 64-layer 32B models while emitting fixed `L + 2` files).
+        emitting a fixed set of `L + 2` files).
         """
         if self.pipeline.dtype != torch.bfloat16:
             raise ValueError("QCOL2 materialization requires BF16 activations")
         expected = self.config.model_spec or self.pipeline.model_name
-        if expected and model and self.config.model_spec and model != expected:
+        if expected and model and model != expected:
             raise ValueError("Explicit model key conflicts with configured model")
         eff_model = model or expected or "default"
         eff_codec = codec or (
@@ -135,18 +135,10 @@ class CLOREEngine:
             if self.config.storage.codec in ("bf16", "bf16zc", "bf16z")
             else "bf16zc"
         )
-        eff_rg = int(row_group_tokens or self.config.clore.row_group_tokens)
+        eff_rg = int(self.config.clore.row_group_tokens if row_group_tokens is None else row_group_tokens)
 
-        unique_docs: list[list[int]] = []
-        seen: set[str] = set()
-        for doc in documents:
-            ids = [int(t) for t in doc]
-            self.pipeline.check_length(len(ids))
-            key = kv_store.key_of(ids, eff_model)
-            if key not in seen:
-                seen.add(key)
-                unique_docs.append(ids)
-
+        if batch_max_tokens < 1:
+            raise ValueError("batch_max_tokens must be positive")
         num_layers = len(self.pipeline.layers)
         kh = self.pipeline.num_kv_heads
         hd = self.pipeline.head_dim
@@ -155,7 +147,17 @@ class CLOREEngine:
         def records():
             cur_batch: list[list[int]] = []
             cur_toks = 0
-            for ids in unique_docs:
+            seen = set()
+            for doc in documents:
+                ids = [int(t) for t in doc]
+                self.pipeline.check_length(len(ids))
+                key = kv_store.key_of(ids, eff_model)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if not is_cuda and not self.pipeline.engine.is_fp8:
+                    yield ids, self.pipeline.compute_prefix_kv(ids)
+                    continue
                 if cur_batch and cur_toks + len(ids) > batch_max_tokens:
                     yield from _flush_batch(cur_batch)
                     cur_batch = []
@@ -642,7 +644,7 @@ class CLOREEngine:
         reasoning_stopper: early_exit.ReasoningEarlyStopper | None = None,
         source_override: Any = None,
     ) -> CLOREDecodeOutput:
-        """100% Bit-Exact `T > 1` Columnar Autoregressive (`mode='ar'`) and Lossless
+        """Multi-token Columnar Autoregressive (`mode='ar'`) and Lossless
         `Self-Speculative Double Early-Exit` (`mode='self_spec'`) decoding with SQL pushdown
         (`trie_stopper`, `predicate_stopper`, `reasoning_stopper`).
         """
@@ -671,15 +673,15 @@ class CLOREEngine:
         for i, (prefix, suffix) in enumerate(zip(prefixes, suffixes)):
             if not len(suffix):
                 raise ValueError("Each suffix must be nonempty")
-            self.pipeline.check_length(len(prefix) + len(suffix) + max_tokens)
+            self.pipeline.check_length(len(prefix) + len(suffix) + max_tokens - 1)
             if ds is None or not ds.has(prefix):
                 misses.append(i)
             else:
                 if len(prefix) > capacity or len(suffix) > self.config.clore.max_suffix_tokens:
                     raise ValueError("Decode row exceeds prefix or suffix capacity")
                 hits.append(i)
-        if (predicate_stopper or trie_stopper) and misses:
-            raise ValueError("Constrained decoding requires all prefixes to be materialized")
+        if (predicate_stopper or reasoning_stopper) and misses:
+            raise ValueError("Predicate and reasoning stoppers require all prefixes to be materialized")
         groups: list[list[int]] = []
         p_tokens = s_tokens = 0
         for i in hits:
@@ -739,9 +741,23 @@ class CLOREEngine:
                     for i, row in zip(group, tokens, strict=True):
                         answers[i] = row.tolist()
             for i in misses:
-                answers[i] = self.pipeline.greedy_generate_reference(
-                    prefixes[i], suffixes[i], max_tokens, stop_ids=stops
-                )
+                context = list(prefixes[i]) + list(suffixes[i])
+                for _ in range(max_tokens):
+                    allowed = trie_stopper.allowed_next_tokens(answers[i]) if trie_stopper else None
+                    if trie_stopper and not allowed:
+                        break
+                    logits = self.pipeline.forward_full_sequence(context, candidate_token_ids=allowed)
+                    prediction = int(logits.argmax().item())
+                    token = int(allowed[prediction]) if allowed else prediction
+                    if token in stops:
+                        break
+                    answers[i].append(token)
+                    if trie_stopper:
+                        rest = trie_stopper.unique_completion(answers[i])
+                        if rest is not None:
+                            answers[i].extend(t for t in rest[:max_tokens - len(answers[i])] if t not in stops)
+                            break
+                    context.append(token)
         return CLOREDecodeOutput(answers, waves, len(misses), time.perf_counter() - start)
 
     @torch.no_grad()

@@ -2156,13 +2156,6 @@ def cost_plan(
         )
         return max(0, lengths[a] - shared_of[a]) * t_dec + ovh + h2d_part
 
-    def prefill_cost(a):
-        return g_scale * incremental_prefill_seconds(lengths[a], shared_of[a]) + enc_of[a]
-
-    def load_gpu_cost(a):
-        h2d_part = (0.5 * document_bytes[a] / h2d) if h2d > 0.0 else 0.0
-        return lengths[a] * t_dec + restore_overhead_s(lengths[a]) + h2d_part
-
     def density(a):
         saved = prefill_cost(a) - load_gpu_cost(a)
         fastest = min(

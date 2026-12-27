@@ -112,10 +112,9 @@ def build_official_lmcache_kv_transfer_config(
     eager_prefetch: bool = False,
     mq_timeout: float = 120.0,
     extra_overrides: dict[str, Any] | None = None,
+    as_dict: bool = False,
 ) -> Any:
     """Return a vLLM V1 ``KVTransferConfig`` wired to official ``LMCacheMPConnector``."""
-    from vllm.config import KVTransferConfig
-
     host_url = host if "://" in host else f"grpc://{host}"
     extra: dict[str, Any] = {
         "lmcache.mp.host": host_url,
@@ -128,13 +127,17 @@ def build_official_lmcache_kv_transfer_config(
     }
     if extra_overrides:
         extra.update(extra_overrides)
-    return KVTransferConfig(
+    payload = dict(
         kv_connector="LMCacheMPConnector",
         kv_connector_module_path="lmcache.integration.vllm.lmcache_mp_connector",
         kv_role=kv_role,
         kv_connector_extra_config=extra,
         kv_load_failure_policy="fail",
     )
+    if as_dict:
+        return payload
+    from vllm.config import KVTransferConfig
+    return KVTransferConfig(**payload)
 
 
 @dataclass

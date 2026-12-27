@@ -33,7 +33,6 @@ Implements the three core pillars from `early_exit_semantic_query_report.md`:
 from __future__ import annotations
 
 import math
-import os
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -1226,6 +1225,11 @@ class TrieUniqueBranchStopper:
                     ch = self._children.setdefault(pref, [])
                     if nxt not in ch:
                         ch.append(nxt)
+
+        # torch.argmax on the dense vocabulary breaks ties by lowest token ID.
+        # Match that order even when the caller supplies labels in reverse order.
+        for children in self._children.values():
+            children.sort()
 
         self.short_circuited_docs: int = 0
         self.tokens_autocompleted: int = 0

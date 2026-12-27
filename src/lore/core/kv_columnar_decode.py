@@ -33,7 +33,6 @@ Includes systems & SQL-pushdown optimizations:
 from __future__ import annotations
 
 import math
-import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -286,29 +285,15 @@ class ColumnarDecodeStats:
         }
 
 
-# Process-global reusable pinned host pool for HostLayerSlabCache (eliminates repeated
-# multi-GB cudaHostAlloc/cudaFreeHost overhead across queries — cuts Sweep 0 by 3-4x!).
-_DECODE_PINNED_LAYER_POOL: dict[int, Any] = {}
-_DECODE_STAGE_RING_POOL: list[Any] = [None, None, None]
-
-
-def _acquire_decode_layer_buf(torch, layer: int, need_bytes: int, want_pin: bool) -> tuple[Any, bool]:
-    """Return a reusable `[>= need_bytes]` uint8 host tensor for `layer`."""
+def _acquire_decode_layer_buf(torch, need_bytes: int, want_pin: bool) -> tuple[Any, bool]:
+    """Own storage until this decode ends. PyTorch recycles released pinned blocks."""
     alloc = -(-max(need_bytes, _ALIGN4K) // _ALIGN4K) * _ALIGN4K
-    existing = _DECODE_PINNED_LAYER_POOL.get(layer)
-    if existing is not None and existing.numel() >= alloc:
-        if not want_pin or existing.is_pinned():
-            return existing, bool(existing.is_pinned())
-    # Grow by 15% headroom to prevent re-allocations across slightly larger batches
-    grow = -(-max(alloc + (alloc >> 3), 1 << 20) // _ALIGN4K) * _ALIGN4K
     try:
-        buf = torch.empty(grow, dtype=torch.uint8, pin_memory=want_pin)
-        is_pin = want_pin
+        return torch.empty(alloc, dtype=torch.uint8, pin_memory=want_pin), want_pin
     except RuntimeError:
-        buf = torch.empty(grow, dtype=torch.uint8)
-        is_pin = False
-    _DECODE_PINNED_LAYER_POOL[layer] = buf
-    return buf, is_pin
+        if not want_pin:
+            raise
+        return torch.empty(alloc, dtype=torch.uint8), False
 
 
 # ---------------------------------------------------------------- Host DRAM Layer Slab Cache
@@ -352,7 +337,7 @@ class HostLayerSlabCache:
         self._layer_rg_map: list[dict[int, RowGroupEntry]] = [{} for _ in range(num_layers)]
 
         # 3-slot pinned staging ring + H2D completion events for pageable spill / Active-RG compaction
-        self._stage_pin: list[Any] = _DECODE_STAGE_RING_POOL
+        self._stage_pin: list[Any] = [None, None, None]
         self._stage_events: list[Any] = [None, None, None]
         self._stage_cursor = 0
 
@@ -383,8 +368,11 @@ class HostLayerSlabCache:
             self.is_cuda
             and (self.pinned_used_bytes + total_compact <= self.pinned_budget_bytes)
         )
+        span_size = plan.spans[0].length if len(plan.spans) == 1 and plan.gap_bytes <= (64 << 10) else 0
+        if want_pin and self.pinned_used_bytes + span_size > self.pinned_budget_bytes:
+            span_size = 0
         buf, is_pin = _acquire_decode_layer_buf(
-            self.torch, layer, total_compact + _ALIGN4K, want_pin
+            self.torch, max(total_compact, span_size) + _ALIGN4K, want_pin
         )
 
         # Fast path: if all RGs sit inside one contiguous span with <= 64 KiB gaps,
@@ -620,6 +608,7 @@ class HostLayerSlabCache:
         for ev in self._stage_events:
             if ev is not None:
                 ev.synchronize()
+        self._stage_pin.clear()
         self._layer_bufs.clear()
         self._layer_rg_map.clear()
         self._stage_events = [None, None, None]

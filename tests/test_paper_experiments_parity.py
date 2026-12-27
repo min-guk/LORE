@@ -1,17 +1,7 @@
-"""End-to-end parity & zero-degradation verification for all LORE & CLORE VLDB paper experiments.
+"""CPU mechanism tests with Quail blocked, including library and runner imports.
 
-Verifies under `sys.modules["quail"] = None`:
-  1. Native high-throughput C/CUDA/S3 libraries (`awscrt`, `zstandard`, `nvcomp` 6.x batched ANS,
-     `kv_cpu_fast` C++/OpenMP/AVX2, `kv_codec` C++ Byte-rANS).
-  2. Hardware-parity `StandaloneAttentionEngine` (including block-128 `float8_e4m3fn` FP8 GEMMs,
-     `merge_attn_quant`, and paged `block_table` + `seqused_k` `varlen_sdpa_with_lse`) and
-     standalone `KVArena` (paged + sliding + hybrid GDN checkpoint slots).
-  3. All 7 CLORE VLDB paper evaluation sections (Q1--Q7) via `benchmarks/bench_clore_paper_suite.py`,
-     including `HBMLayerSlabCache`, `QCOL2 -> Paged KVArena`, `pilot_crc` early-exit, 100% bit-exact
-     `T > 1` `Col-AR` / `Self-Speculative` / `TrieUniqueBranchStopper` / `PredicateShortCircuitStopper`,
-     and standalone Multi-GPU `CLORE-MG` & `CLORE-PP`.
-  4. All LORE VLDB paper standalone benchmark suites (`benchmarks/bench_multidtype_kv_codec.py` across
-     all model specs & 9 dtypes, plus `benchmarks/multimodal/{sembench_all55,stretto_runner,udabench_runner}`).
+These tests use synthetic weights, synthetic inputs and logical workers.
+They exercise no GPUs, live S3 traffic or model-serving throughput.
 """
 
 from __future__ import annotations
@@ -33,7 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_native_high_speed_dependencies_loaded() -> None:
-    """Confirm zero fallback to slow Python S3/Zstd/rANS/nvCOMP paths."""
+    """Check native libraries are discoverable in the benchmark environment."""
     import awscrt
     import zstandard
 
@@ -129,7 +119,7 @@ def test_fp8_block128_pipeline_and_standalone_kvarena() -> None:
 
 
 def test_clore_vldb_paper_q1_through_q7_end_to_end() -> None:
-    """Run all 7 CLORE paper evaluation suites (Q1--Q7) standalone with zero Quail."""
+    """Exercise a synthetic example of each CLORE mechanism without Quail."""
     if str(REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT))
     from benchmarks.bench_clore_paper_suite import (
@@ -147,6 +137,9 @@ def test_clore_vldb_paper_q1_through_q7_end_to_end() -> None:
         decode_tokens=5,
         workers_count=2,
     )
+    assert report["kind"] == "synthetic"
+    assert not report["multi_gpu"]
+    assert report["Q7B_bit_exact_decode_and_sql_pushdown"]["col_ar_all_tokens_exact_vs_recompute"]
     assert report["Q1_e2e_and_fidelity"]["qcol2_file_count"] == 10  # L=8 + 2
     assert report["Q2_Q3_hbm_cliff_and_aliasing"]["paged_full_corpus_oom"] is True
     assert report["Q2_Q3_hbm_cliff_and_aliasing"]["exact_prediction_match"] is True
