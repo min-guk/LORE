@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import contextvars
 import io
 import json
 import math
@@ -1775,7 +1776,7 @@ class LayerPrefetcher:
             kv_store._ACTIVE_PREFETCHERS.add(self)
         self.threads = [
             threading.Thread(
-                target=self._run, daemon=True, name=f"kv-col-prefetch-{i}"
+                target=contextvars.copy_context().run, args=(self._run,), daemon=True, name=f"kv-col-prefetch-{i}"
             )
             for i in range(num_workers)
         ]
@@ -6156,7 +6157,7 @@ class ColumnarWriteThroughSpooler:
         self.s3_upload_s = 0.0
 
         self._worker = threading.Thread(
-            target=self._worker_loop,
+            target=contextvars.copy_context().run, args=(self._worker_loop,),
             name="clore-qcol2-wt",
             daemon=True,
         )
@@ -6352,7 +6353,7 @@ class ColumnarWriteThroughSpooler:
 
         bkt, key = self._s3_bucket_and_key(rel_fn)
         s3c = boto3.client(
-            "s3", region_name=os.environ.get("QUAIL_KV_S3_REGION") or None
+            "s3", region_name=_env("QUAIL_KV_S3_REGION") or None
         )
         with self._s3_stream_lock:
             mpu_id = self._s3_mpu_ids.get(layer_idx)
@@ -6395,7 +6396,7 @@ class ColumnarWriteThroughSpooler:
 
             bkt, key = self._s3_bucket_and_key(rel_fn)
             s3c = boto3.client(
-                "s3", region_name=os.environ.get("QUAIL_KV_S3_REGION") or None
+                "s3", region_name=_env("QUAIL_KV_S3_REGION") or None
             )
             parts = sorted(
                 self._s3_mpu_parts[layer_idx], key=lambda x: x["PartNumber"]
@@ -6407,6 +6408,20 @@ class ColumnarWriteThroughSpooler:
                 MultipartUpload={"Parts": parts},
             )
         return added
+
+    def abort(self) -> None:
+        """Release writer resources without publishing a partial manifest."""
+        self._q.put(None)
+        self._worker.join()
+        for pool in (self._enc_pool, self._s3_stream_pool):
+            if pool is not None:
+                pool.shutdown(wait=True, cancel_futures=True)
+        for fh in self._handles or ():
+            fh.close()
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(fh.name)
+        if self._owns_tmp_dir:
+            self._shutil.rmtree(self.dst_dir, ignore_errors=True)
 
     def finalize_and_upload(self) -> dict[str, Any]:
         """Drain background queue, atomically seal `QCOL2` files, and upload `O(L)` S3 objects."""

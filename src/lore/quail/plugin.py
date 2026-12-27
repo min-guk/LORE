@@ -142,3 +142,58 @@ class LOREQuailPlugin:
                 getattr(executor, "label", "quail"),
                 getattr(executor, "tokens", 0),
             )
+
+
+def install_into_quail() -> dict[str, str]:
+    """Hot-bind `lore.core.*` and `lore.vllm.connector` into an installed `quail` package.
+
+    Enables `QB-Quail` (`Quail` vs `Quail+LORE` / `Quail+CLORE`) baseline evaluations
+    inside an existing CMU Quail checkout to execute 100% through the canonical `lore-kv`
+    engine without duplicating `kv_*.py` inside Quail.
+    """
+    import importlib
+    import sys
+
+    from lore.core import (
+        early_exit,
+        kv_branch_store,
+        kv_codec,
+        kv_columnar,
+        kv_columnar_decode,
+        kv_cpu_fast,
+        kv_multigpu,
+        kv_qcol_paged,
+        kv_scatter,
+        kv_store,
+    )
+
+    mappings: dict[str, Any] = {
+        "quail.backends.quail.executor.kv_store": kv_store,
+        "quail.backends.quail.executor.kv_codec": kv_codec,
+        "quail.backends.quail.executor.kv_branch_store": kv_branch_store,
+        "quail.backends.quail.executor.kv_columnar": kv_columnar,
+        "quail.backends.quail.executor.kv_columnar_decode": kv_columnar_decode,
+        "quail.backends.quail.executor.kv_qcol_paged": kv_qcol_paged,
+        "quail.backends.quail.executor.kv_multigpu": kv_multigpu,
+        "quail.backends.quail.executor.kv_scatter": kv_scatter,
+        "quail.backends.quail.executor.kv_cpu_fast": kv_cpu_fast,
+        "quail.backends.quail.executor.early_exit": early_exit,
+    }
+    try:
+        from lore.vllm import connector as lore_vllm_conn
+
+        mappings["quail.baselines.lore_vllm_connector"] = lore_vllm_conn
+    except Exception:
+        pass
+
+    installed: dict[str, str] = {}
+    for target_mod, src_obj in mappings.items():
+        parent_name, attr_name = target_mod.rsplit(".", 1)
+        try:
+            parent_mod = importlib.import_module(parent_name)
+            setattr(parent_mod, attr_name, src_obj)
+        except Exception:
+            pass
+        sys.modules[target_mod] = src_obj
+        installed[target_mod] = src_obj.__name__
+    return installed

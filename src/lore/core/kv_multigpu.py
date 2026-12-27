@@ -38,7 +38,6 @@ from lore.core import kv_columnar, kv_store
 
 if TYPE_CHECKING:
     from lore.core.types import KVArenaLite as KVArena
-    Suffixes = Any
     MapDecoder = Any
     NoAnswers = Any
     StageExecutor = Any
@@ -46,15 +45,51 @@ if TYPE_CHECKING:
     StageRequests = Any
 
 
+@dataclass(frozen=True)
+class Suffixes:
+    """Standalone suffix sequence container compatible with `pack_columnar_batch`."""
+
+    ids: np.ndarray
+    lengths: np.ndarray
+
+    def __len__(self) -> int:
+        return int(self.lengths.shape[0])
+
+    @classmethod
+    def of(cls, sequences: Any) -> "Suffixes":
+        seqs = list(sequences)
+        if not seqs:
+            return cls(ids=np.empty(0, dtype=np.int64), lengths=np.empty(0, dtype=np.int64))
+        lens = np.array([len(s) for s in seqs], dtype=np.int64)
+        flat = np.concatenate([np.asarray(s, dtype=np.int64) for s in seqs])
+        return cls(ids=flat, lengths=lens)
+
+
+@dataclass
+class StandaloneMGStage:
+    """Quail-free stage specification for standalone `CLORE-MG` multi-GPU execution."""
+
+    suffixes: list[list[int]]
+    candidate_token_ids: list[int] | None = None
+    readout: Any = None
+    single: bool = True
+    decide: Any = None
+    label: str = "standalone-mg-stage"
+
+
 def _load_quail_stage_runtime():
-    """Lazily import Quail StageExecutor components only when running inside Quail."""
-    from lore.core.arena import KVArena
-    from lore.core.chunk import Suffixes
-    from lore.core.map_decoder import MapDecoder
-    from lore.core.operators.map import NoAnswers
-    from lore.core.stage_executor import StageExecutor
-    from lore.core.stages import Stage, StageRequests
-    return KVArena, Suffixes, MapDecoder, NoAnswers, StageExecutor, Stage, StageRequests
+    """Return Quail StageExecutor components when running inside Quail, else None."""
+    try:
+        from quail.backends.quail.executor.arena import KVArena as QKVArena  # type: ignore
+        from quail.backends.quail.executor.chunk import Suffixes as QSuffixes  # type: ignore
+        from quail.backends.quail.executor.map_decoder import MapDecoder as QMapDecoder  # type: ignore
+        from quail.backends.quail.executor.operators.map import NoAnswers as QNoAnswers  # type: ignore
+        from quail.backends.quail.executor.stage_executor import StageExecutor as QStageExecutor  # type: ignore
+        from quail.backends.quail.executor.stages import Stage as QStage, StageRequests as QStageRequests  # type: ignore
+
+        return QKVArena, QSuffixes, QMapDecoder, QNoAnswers, QStageExecutor, QStage, QStageRequests
+    except Exception:
+        return None
 
 
 def _env(name: str) -> str | None:
@@ -1138,20 +1173,99 @@ def _run_prefill_subbatch_on_worker(
     budget: int,
     force_recompute: bool = False,
     slab_cache: SharedHostSlabCache | None = None,
+    store_dir: str | None = None,
 ) -> tuple[dict[int, dict[int, Any]], float]:
-    """Run one worker's assigned documents through `StageExecutor`."""
+    """Run one worker's assigned documents through standalone `CLOREEngine` or Quail `StageExecutor`."""
     t0 = time.perf_counter()
     _reset_worker_arena(worker.arena)
     worker.pipeline.engine.arena = worker.arena
     stages = stages_builder()
+    q_rt = _load_quail_stage_runtime()
+    use_standalone = (
+        q_rt is None
+        or not stages
+        or isinstance(stages[0], (StandaloneMGStage, dict))
+    )
+    dev = worker.arena.k[0].device
+
+    if use_standalone:
+        from lore.clore.engine import CLOREEngine
+        from lore.config import LOREConfig
+
+        eff_store = store_dir or _env("QUAIL_KV_STORE")
+        cfg = LOREConfig.create(plan_mode="none" if force_recompute else "cost")
+        with _worker_cuda_device_context(worker.torch, dev), worker.torch.no_grad():
+            eng = CLOREEngine(
+                worker.pipeline,
+                dataset=None if (force_recompute or not eff_store) else eff_store,
+                config=cfg,
+                arena=worker.arena,
+            )
+            src_override = (
+                SharedCacheSourceAdapter(eng.dataset.index, eng.dataset.source, slab_cache)
+                if (slab_cache is not None and eng.dataset is not None and not force_recompute)
+                else None
+            )
+            answers: dict[int, dict[int, Any]] = {}
+            active_local_ids = list(range(len(prefixes_sub)))
+            for stage_idx, stg in enumerate(stages):
+                if not active_local_ids:
+                    answers[stage_idx] = {}
+                    continue
+                if isinstance(stg, dict):
+                    sfx_list = [list(s) for s in stg["suffixes"]]
+                    cand_ids = stg.get("candidate_token_ids")
+                    single = bool(stg.get("single", len(sfx_list) == 1))
+                    readout_cb = stg.get("readout")
+                    decide_cb = stg.get("decide")
+                else:
+                    raw_sfx = getattr(stg, "suffixes")
+                    sfx_list = [list(s) for s in (raw_sfx(0) if callable(raw_sfx) else raw_sfx)]
+                    cand_ids = getattr(stg, "candidate_token_ids", None)
+                    single = bool(getattr(stg, "single", len(sfx_list) == 1))
+                    readout_cb = getattr(stg, "readout", None)
+                    decide_cb = getattr(stg, "decide", None)
+
+                cur_prefs = [prefixes_sub[i] for i in active_local_ids]
+                out = eng.execute(
+                    cur_prefs,
+                    [sfx_list for _ in cur_prefs],
+                    candidate_token_ids=cand_ids,
+                    source_override=src_override,
+                )
+                stage_ans: dict[int, Any] = {}
+                next_active: list[int] = []
+                m_per_doc = len(sfx_list)
+                for pos_i, loc_a in enumerate(active_local_ids):
+                    sub_logits = out.logits[pos_i * m_per_doc : (pos_i + 1) * m_per_doc].detach().cpu().numpy()
+                    if callable(readout_cb):
+                        val = readout_cb(sub_logits)
+                    elif single and m_per_doc == 1:
+                        val = (
+                            float(sub_logits[0, 0] - sub_logits[0, 1])
+                            if sub_logits.shape[-1] == 2
+                            else sub_logits[0]
+                        )
+                    else:
+                        val = (
+                            (sub_logits[:, 0] - sub_logits[:, 1])
+                            if sub_logits.shape[-1] == 2
+                            else sub_logits
+                        )
+                    stage_ans[loc_a] = val
+                    if decide_cb is None or bool(decide_cb(loc_a, val)):
+                        next_active.append(loc_a)
+                answers[stage_idx] = stage_ans
+                active_local_ids = next_active
+        return answers, time.perf_counter() - t0
+
     store_ctx = (
         kv_store.disable_load_context()
         if force_recompute
         else _shared_cache_context(slab_cache)
     )
-    dev = worker.arena.k[0].device
     with _worker_cuda_device_context(worker.torch, dev), worker.torch.no_grad(), store_ctx:
-        _, _, _, _, StageExecutor, _, _ = _load_quail_stage_runtime()
+        _, _, _, _, StageExecutor, _, _ = q_rt
         ex = StageExecutor(
             worker.torch,
             worker.arena,
@@ -1254,6 +1368,7 @@ def run_multigpu_prefill(
             budget=budget,
             force_recompute=force_rec,
             slab_cache=cache if sharding != "row_hash" else None,
+            store_dir=store_dir,
         )
         return slot_index, subset, ans, elapsed
 
@@ -1343,12 +1458,27 @@ def run_multigpu_join(
             partner_counts=fanouts,
         )
 
-        _, _, _, _, _, Stage, _ = _load_quail_stage_runtime()
-        def _make_stages() -> list[Stage]:
+        q_rt_join = _load_quail_stage_runtime()
+
+        def _make_stages() -> list[Any]:
+            ro = readout_builder() if callable(readout_builder) else readout_builder
+            if q_rt_join is not None and not callable(ro) and not isinstance(ro, (list, tuple)):
+                _, _, _, _, _, Stage, _ = q_rt_join
+                return [
+                    Stage(
+                        suffixes=partner_suffixes,
+                        readout=ro,
+                        single=False,
+                        label="mg-join-anchor-shard",
+                    )
+                ]
+            cand_ids = list(ro) if isinstance(ro, (list, tuple)) else None
+            ro_fn = ro if callable(ro) else None
             return [
-                Stage(
+                StandaloneMGStage(
                     suffixes=partner_suffixes,
-                    readout=readout_builder(),
+                    candidate_token_ids=cand_ids,
+                    readout=ro_fn,
                     single=False,
                     label="mg-join-anchor-shard",
                 )
@@ -1364,6 +1494,7 @@ def run_multigpu_join(
                 _make_stages,
                 budget=budget,
                 slab_cache=cache,
+                store_dir=store_dir,
             )
             return p, subset, ans.get(0, {}), elapsed
 
@@ -1413,12 +1544,27 @@ def run_multigpu_join(
             return p, m0, m1, {}, 0.0
         sub_partners = partner_suffixes[m0:m1]
 
-        _, _, _, _, _, Stage, _ = _load_quail_stage_runtime()
-        def _make_sub_stages() -> list[Stage]:
+        q_rt_sub = _load_quail_stage_runtime()
+
+        def _make_sub_stages() -> list[Any]:
+            ro = readout_builder() if callable(readout_builder) else readout_builder
+            if q_rt_sub is not None and not callable(ro) and not isinstance(ro, (list, tuple)):
+                _, _, _, _, _, Stage, _ = q_rt_sub
+                return [
+                    Stage(
+                        suffixes=sub_partners,
+                        readout=ro,
+                        single=False,
+                        label=f"mg-join-partner-{p}",
+                    )
+                ]
+            cand_ids = list(ro) if isinstance(ro, (list, tuple)) else None
+            ro_fn = ro if callable(ro) else None
             return [
-                Stage(
+                StandaloneMGStage(
                     suffixes=sub_partners,
-                    readout=readout_builder(),
+                    candidate_token_ids=cand_ids,
+                    readout=ro_fn,
                     single=False,
                     label=f"mg-join-partner-{p}",
                 )
@@ -1430,6 +1576,7 @@ def run_multigpu_join(
             _make_sub_stages,
             budget=budget,
             slab_cache=cache,
+            store_dir=store_dir,
         )
         return p, m0, m1, ans.get(0, {}), elapsed
 
@@ -1518,8 +1665,9 @@ def _decode_chunk_on_worker(
     stop_ids: tuple[int, ...] = (),
     slab_cache: SharedHostSlabCache | None = None,
     budget: int = 2048,
+    store_dir: str | None = None,
 ) -> list[np.ndarray]:
-    """Restore `prefixes_chunk` via `QCOL2-to-Paged` (from `slab_cache`) and decode."""
+    """Restore `prefixes_chunk` (from `slab_cache`) and decode greedily."""
     if not prefixes_chunk:
         return []
     head_w = worker.head_weight
@@ -1532,7 +1680,35 @@ def _decode_chunk_on_worker(
     _reset_worker_arena(worker.arena)
     worker.pipeline.engine.arena = worker.arena
     num_batch = len(prefixes_chunk)
-    _, _, MapDecoder, NoAnswers, StageExecutor, Stage, StageRequests = _load_quail_stage_runtime()
+    dev = worker.arena.k[0].device
+    q_rt = _load_quail_stage_runtime()
+
+    if q_rt is None:
+        from lore.clore.engine import CLOREEngine
+
+        eff_store = store_dir or _env("QUAIL_KV_STORE")
+        with _worker_cuda_device_context(worker.torch, dev), worker.torch.no_grad():
+            eng = CLOREEngine(
+                worker.pipeline,
+                dataset=eff_store if eff_store else None,
+                arena=worker.arena,
+            )
+            src_override = (
+                SharedCacheSourceAdapter(eng.dataset.index, eng.dataset.source, slab_cache)
+                if (slab_cache is not None and eng.dataset is not None)
+                else None
+            )
+            dec_out = eng.decode(
+                prefixes_chunk,
+                [list(decode_suffix) for _ in range(num_batch)],
+                max_tokens=max_answer_tokens,
+                stop_ids=stop_ids,
+                mode="ar",
+                source_override=src_override,
+            )
+        return [np.asarray(toks, dtype=np.int32) for toks in dec_out.token_ids]
+
+    _, _, MapDecoder, NoAnswers, StageExecutor, Stage, StageRequests = q_rt
     decoder = MapDecoder(
         worker.torch,
         head_w,
@@ -1555,13 +1731,11 @@ def _decode_chunk_on_worker(
         answer_index=0,
         label="clore-mg-rolling-decode",
     )
-    dev = worker.arena.k[0].device
     with (
         _worker_cuda_device_context(worker.torch, dev),
         worker.torch.no_grad(),
         _shared_cache_context(slab_cache),
     ):
-        _, _, _, _, StageExecutor, _, _ = _load_quail_stage_runtime()
         ex = StageExecutor(
             worker.torch,
             worker.arena,
@@ -1640,6 +1814,7 @@ def run_multigpu_rolling_decode(
                 stop_ids=stop_ids,
                 slab_cache=cache,
                 budget=budget,
+                store_dir=store_dir,
             )
             return p_idx, sub_ids, sub_ans
 
@@ -1678,6 +1853,7 @@ def run_multigpu_rolling_decode(
                 stop_ids=stop_ids,
                 slab_cache=cache,
                 budget=budget,
+                store_dir=store_dir,
             )
             for a_id, arr in zip(claimed, ans_list):
                 results[a_id] = arr
@@ -1798,6 +1974,7 @@ def run_multigpu_filter_to_decode(
                 stop_ids=stop_ids,
                 slab_cache=cache,
                 budget=budget,
+                store_dir=store_dir,
             )
             with survivors_lock:
                 for a_id, arr in zip(claimed, ans_list):
@@ -1843,6 +2020,7 @@ def run_multigpu_filter_to_decode(
                     filter_stages_builder,
                     budget=budget,
                     slab_cache=cache,
+                    store_dir=store_dir,
                 )
                 final_stage_index = max(ans.keys(), default=0)
                 stage_map = ans.get(final_stage_index, {})
@@ -2046,22 +2224,48 @@ def _forward_one_layer_flat(
     layer_mod = stage.layers[local_layer_offset]
     engine = stage.engine
     attn = layer_mod.self_attn
+    n = hidden.shape[0]
+    qw = engine.num_q_heads * engine.head_dim
+    kw = engine.num_kv_heads * engine.head_dim
     if residual is None:
         residual = hidden.clone()
         q_in, q_scale = engine.norm_quant(hidden, layer_mod.input_layernorm)
     else:
         q_in, q_scale = engine.norm_quant(hidden, layer_mod.input_layernorm, residual)
-    qkv = engine.gemm(q_in, q_scale, attn.qkv_proj)
-    q, k = engine.qk_norm_rope(qkv, positions, attn)
-    v = qkv[:, (engine.num_q_heads + engine.num_kv_heads) * engine.head_dim :]
+
+    if hasattr(attn, "qkv_proj"):
+        qkv = engine.gemm(q_in, q_scale, attn.qkv_proj)
+        q, k = engine.qk_norm_rope(qkv, positions, attn)
+        v = qkv[:, qw + kw :]
+    else:
+        q = engine.gemm(q_in, q_scale, attn.q_proj)
+        k = engine.gemm(q_in, q_scale, attn.k_proj)
+        v = engine.gemm(q_in, q_scale, attn.v_proj).contiguous()
+        if hasattr(attn, "q_norm") and attn.q_norm is not None:
+            q = engine.rms_norm(q.reshape(-1, engine.head_dim).contiguous(), attn.q_norm).reshape(n, qw)
+        if hasattr(attn, "k_norm") and attn.k_norm is not None:
+            k = engine.rms_norm(k.reshape(-1, engine.head_dim).contiguous(), attn.k_norm).reshape(n, kw)
+        q, k = engine.apply_rope(q, k, positions, attn_mod=attn)
+
     o_in, o_scale = engine.attention_columnar(q, k, v, k_flat, v_flat, col_meta)
     hidden_out = engine.gemm(o_in, o_scale, attn.o_proj)
     g_in, g_scale = engine.norm_quant(
         hidden_out, layer_mod.post_attention_layernorm, residual
     )
-    gate_up = engine.gemm(g_in, g_scale, layer_mod.mlp.gate_up_proj)
-    d_in, d_scale = engine.activation_quant(gate_up)
-    mlp_out = engine.gemm(d_in, d_scale, layer_mod.mlp.down_proj)
+    mlp = layer_mod.mlp
+    if hasattr(mlp, "gate_up_proj") and hasattr(mlp, "down_proj"):
+        gate_up = engine.gemm(g_in, g_scale, mlp.gate_up_proj)
+        d_in, d_scale = engine.activation_quant(gate_up)
+        mlp_out = engine.gemm(d_in, d_scale, mlp.down_proj)
+    elif hasattr(mlp, "gate_proj") and hasattr(mlp, "up_proj") and hasattr(mlp, "down_proj"):
+        import torch.nn.functional as F
+
+        gate = engine.gemm(g_in, g_scale, mlp.gate_proj)
+        up = engine.gemm(g_in, g_scale, mlp.up_proj)
+        d_in, d_scale = engine.quant(F.silu(gate) * up)
+        mlp_out = engine.gemm(d_in, d_scale, mlp.down_proj)
+    else:
+        mlp_out = mlp(g_in)
     return mlp_out, residual
 
 

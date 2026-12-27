@@ -397,7 +397,8 @@ def cpu_decode_bf16zc_layer(
 
     # Fallback: Python zstandard (releases GIL inside C decompress) + SIMD/NumPy join
     import concurrent.futures
-    import zstandard
+
+    zstandard = get_zstandard_compat()
 
     def _decode_one_rg(rg_idx: int) -> None:
         rg = rg_entries[rg_idx]

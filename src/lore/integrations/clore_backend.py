@@ -7,14 +7,13 @@ from pathlib import Path
 from typing import Any
 
 from lore.clore.engine import CLOREEngine
+from lore.core.early_exit import TrieUniqueBranchStopper
 from lore.format.stores import QCOL2Dataset
 from lore.runtime.multimodal import MultimodalBackendBase, MultimodalDocument
 
 
 class CLORESemanticBackend(MultimodalBackendBase):
-    """Runs DuckDB SQL & 5-Operator Multimodal Semantic Queries directly on `CLOREEngine`
-    over a `QCOL2Dataset` (0 vLLM EngineCore process, 0 Quail, O(1) 2-layer KV footprint).
-    """
+    """Text SQL backend. Media inputs require a backend with the model's media encoders."""
 
     def __init__(
         self,
@@ -23,10 +22,15 @@ class CLORESemanticBackend(MultimodalBackendBase):
         encode_tokens: Callable[[str], list[int]],
         decode_token: Callable[[int], str] | None = None,
         choice_token_map: dict[str, int] | None = None,
+        decode_tokens: Callable[[list[int]], str] | None = None,
+        stop_ids: Sequence[int] = (),
     ) -> None:
         self.engine = engine
         self._encode = encode_tokens
-        self._decode_tok = decode_token or (lambda tid: str(tid))
+        decode_one = decode_token or str
+        self._decode_tokens = decode_tokens or (lambda ids: "".join(map(decode_one, ids)))
+        self._stop_ids = tuple(stop_ids)
+        self.model_name = engine.pipeline.model_name or "clore-text"
         self._choice_map = dict(choice_token_map or {})
         self.patch_factor = 28
         self._last_stats: dict[str, Any] = {}
@@ -34,10 +38,17 @@ class CLORESemanticBackend(MultimodalBackendBase):
     def count_text_tokens(self, text: str) -> int:
         return max(1, len(self._encode(text)))
 
+    @staticmethod
+    def _text(doc: MultimodalDocument) -> str:
+        if any(it.modality != "text" for it in doc.items):
+            raise ValueError("CLORE text backend cannot encode media. Use VLLMMultimodalBackend.")
+        return "\n".join(it.text or "" for it in doc.items)
+
     def doc_prefix_tokens(self, doc: MultimodalDocument) -> list[int]:
-        body = "\n".join(it.text or f"<{it.modality}:{it.content_hash()[:12]}>" for it in doc.items)
-        toks = self._encode(body)
-        return toks if toks else [1]
+        toks = self._encode(self._text(doc))
+        if not toks:
+            raise ValueError("Document tokenization produced an empty prefix")
+        return toks
 
     def materialize_qcol2(
         self,
@@ -68,55 +79,60 @@ class CLORESemanticBackend(MultimodalBackendBase):
         max_tokens: int = 16,
         choices: Sequence[str] | None = None,
     ) -> list[str]:
-        del max_tokens
+        if len(docs) != len(suffixes) or (partner_docs is not None and len(partner_docs) != len(docs)):
+            raise ValueError("Expected one suffix and optional partner per document")
         if not docs:
             return []
-        partners = partner_docs or [None] * len(docs)
+        partners = partner_docs if partner_docs is not None else [None] * len(docs)
+        prompts = [
+            self._encode(s if partner is None else f"{s}\nPARTNER:\n{self._text(partner)}")
+            for s, partner in zip(suffixes, partners)
+        ]
+        prefixes = [self.doc_prefix_tokens(doc) for doc in docs]
+        labels = list(choices or ())
+        sequences = [[self._choice_map[c]] if c in self._choice_map else self._encode(c) for c in labels]
+        if any(not seq for seq in sequences) or len(set(map(tuple, sequences))) != len(sequences):
+            raise ValueError("Each choice must have a distinct nonempty token sequence")
 
-        # Group consecutive requests sharing the same anchor document into a single
-        # CacheLine multi-partner entry so `CLOREEngine` reads each anchor's KV ONCE!
-        grouped_anchors: list[list[int]] = []
-        grouped_suffixes: list[list[list[int]]] = []
-        prev_doc_id: str | None = None
+        if not labels or any(len(seq) > 1 for seq in sequences):
+            trie = None
+            if labels:
+                if max(map(len, sequences)) > max_tokens:
+                    raise ValueError("max_tokens cannot truncate a choice")
+                if any(a == b[:len(a)] for a in sequences for b in sequences if len(a) < len(b)):
+                    raise ValueError("Prefix-ambiguous choices require an explicit end token")
+                trie = TrieUniqueBranchStopper(sequences)
+            decoded = self.engine.decode(prefixes, prompts, max_tokens=max_tokens,
+                                         stop_ids=() if trie else self._stop_ids, trie_stopper=trie)
+            self._last_stats = {
+                "engine": "clore_decode",
+                "wall_s": decoded.wall_s,
+                "recomputed": decoded.recomputed,
+                "waves": [wave.as_dict() for wave in decoded.waves],
+            }
+            if labels:
+                lookup = {tuple(tokens): label for label, tokens in zip(labels, sequences)}
+                return [lookup[tuple(ids)] for ids in decoded.token_ids]
+            return [self._decode_tokens(ids) for ids in decoded.token_ids]
 
-        for d, sfx, ptr in zip(docs, suffixes, partners):
-            full_sfx = sfx
-            if ptr is not None:
-                ptr_txt = "\n".join(it.text or f"<{it.modality}>" for it in ptr.items)
-                full_sfx = f"{sfx}\nPARTNER:\n{ptr_txt}"
-            sfx_ids = self._encode(full_sfx) or [2]
-            if prev_doc_id == d.doc_id and grouped_suffixes:
-                grouped_suffixes[-1].append(sfx_ids)
-            else:
-                grouped_anchors.append(self.doc_prefix_tokens(d))
-                grouped_suffixes.append([sfx_ids])
-                prev_doc_id = d.doc_id
-
-        cand_ids: list[int] | None = None
-        choice_labels: list[str] | None = None
-        if choices:
-            choice_labels = list(choices)
-            cand_ids = []
-            for ch in choice_labels:
-                if ch in self._choice_map:
-                    cand_ids.append(int(self._choice_map[ch]))
-                else:
-                    enc = self._encode(ch)
-                    cand_ids.append(int(enc[0]) if enc else 0)
-
-        res = self.engine.execute(
-            grouped_anchors,
-            grouped_suffixes,
-            candidate_token_ids=cand_ids,
+        # Group by actual prefix tokens. A repeated SQL row ID need not have identical text.
+        groups: dict[tuple[int, ...], list[int]] = {}
+        for i, prefix in enumerate(prefixes):
+            groups.setdefault(tuple(prefix), []).append(i)
+        result = self.engine.execute(
+            list(groups),
+            [[prompts[i] for i in indices] for indices in groups.values()],
+            candidate_token_ids=[seq[0] for seq in sequences],
         )
         self._last_stats = {
             "engine": "clore_2layer",
-            "wall_s": res.wall_s,
-            "loaded_anchors": res.loaded_anchors,
-            "recomputed_anchors": res.recomputed_anchors,
-            "columnar_stats": res.stats.to_dict() if hasattr(res.stats, "to_dict") else {},
+            "wall_s": result.wall_s,
+            "loaded_anchors": result.loaded_anchors,
+            "recomputed_anchors": result.recomputed_anchors,
+            "columnar_stats": result.stats.as_dict(),
         }
-
-        if choice_labels is not None:
-            return [choice_labels[idx] for idx in res.predictions]
-        return [self._decode_tok(idx) for idx in res.predictions]
+        answers = [""] * len(docs)
+        order = (i for indices in groups.values() for i in indices)
+        for i, prediction in zip(order, result.predictions, strict=True):
+            answers[i] = labels[prediction]
+        return answers

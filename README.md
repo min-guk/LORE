@@ -88,3 +88,29 @@ llm = LLM(
     kv_transfer_config=build_lore_kv_transfer_config("lore"),  # or "clore" for layerwise streaming
 )
 ```
+
+
+---
+
+## Reproducing All LORE & CLORE VLDB Paper Experiments (Zero Performance Degradation)
+
+All fused GPU/CPU/S3 hot paths (`FlashAttention-2/3/4` with batch-invariant `num_splits=1` and FA2 unpaged LSE fix, fused Triton `qk_norm_rope` / `add_rms_norm_quant` / `silu_mul_quant` / `merge_attn_quant` / `kv_row_scatter` / `broadcast_rope_qkv`, Hopper/Blackwell `DeepGEMM` FP8, `nvCOMP 6.x` batched GPU ANS, zero-GIL C++/OpenMP/AVX2 `bf16zc` & `preadv`, and `awscrt` S3-Max Range-GET cancellation) are built directly into `lore-kv`:
+
+```bash
+# 1. CLORE Paper Q1-Q7 Unified Suite (E2E tiers, HBM cliff, CacheLine Join, 4-Quadrant QCOL2->Paged,
+#    Stretto HBMLayerSlabCache, pilot_crc Early-Exit, T>1 Bit-Exact Col-AR/Self-Spec/Trie/Predicate,
+#    Pass-1 Zero-ETL Write-Through, and Standalone Multi-GPU CLORE-MG & CLORE-PP):
+/mydata/lore/.venv/bin/python benchmarks/bench_clore_paper_suite.py --smoke-cpu
+/mydata/lore/.venv/bin/python benchmarks/bench_clore_paper_suite.py --model Qwen/Qwen3-8B --device cuda:0 --codec bf16z
+
+# 2. LORE Paper Table 4 Unconflated Codec & Multi-Dtype TBP-ANS (QKV3) Suites:
+/mydata/lore/.venv/bin/python benchmarks/bench_multidtype_kv_codec.py --out /tmp/qkv3_multidtype.json
+/mydata/lore/.venv/bin/python benchmarks/bench_table4_missing_ablations.py --out /tmp/table4_ablations.json
+/mydata/lore/.venv/bin/python benchmarks/verify_h100_live_models_multidtype.py
+
+# 3. LORE & CLORE Multimodal SemBench (55 queries), Stretto & UDABench on Unmodified vLLM V1:
+bash benchmarks/multimodal/run_h100_all4.sh
+
+# 4. Optional Runtime Bridge for Native Quail (`QB-Quail`) Baseline Comparisons:
+python -c "import lore.quail; lore.quail.install_into_quail()"
+```

@@ -57,24 +57,30 @@ class StorageTierProfile:
     def batch_makespan_seconds(self, sizes: Sequence[int], *, layer_coalesced_slabs: int = 0) -> float:
         """Aggregate wall-clock I/O time to fetch `sizes` across `self.connections`."""
         total_b = sum(max(0, int(s)) for s in sizes)
+        if layer_coalesced_slabs:
+            requests = 0
+        elif self.connections <= 1:
+            requests = len(sizes)
+        else:
+            requests = sum(self.chunks(s) for s in sizes)
+        return self.makespan(total_b, requests, layer_coalesced_slabs)
+
+    def chunks(self, size: int) -> int:
+        if self.connections <= 1:
+            return 1
+        return max(1, math.ceil(size / max(1, self.chunk_bytes))) if size > 0 else 0
+
+    def makespan(self, total_b: int, requests: int, slabs: int = 0) -> float:
+        """Compute tier time from sufficient statistics for a prefix of the ROI order."""
         if total_b <= 0:
             return 0.0
-        if layer_coalesced_slabs > 0:
-            # CLORE QCOL2 coalesces all selected Row Groups per layer into `L` large Range-GETs!
-            per_slab = total_b / float(layer_coalesced_slabs)
-            reqs_per_slab = max(1, math.ceil(per_slab / max(1, self.chunk_bytes)))
-            total_reqs = layer_coalesced_slabs * reqs_per_slab
-            waves = math.ceil(total_reqs / max(1, self.connections))
-            eff_bps = min(self.agg_bps, max(1, self.connections) * self.conn_bps)
-            return waves * self.alpha_s + total_b / max(1.0, eff_bps)
-
-        if self.connections <= 1:
-            return len(sizes) * self.alpha_s + total_b / max(1.0, self.agg_bps)
-        total_chunks = sum(
-            max(1, math.ceil(max(1, int(s)) / max(1, self.chunk_bytes))) for s in sizes if s > 0
-        )
-        waves = math.ceil(total_chunks / max(1, self.connections))
-        eff_bps = min(self.agg_bps, self.connections * self.conn_bps)
+        if slabs > 0:
+            per_slab = total_b / float(slabs)
+            requests = slabs * max(1, math.ceil(per_slab / max(1, self.chunk_bytes)))
+        elif self.connections <= 1:
+            return requests * self.alpha_s + total_b / max(1.0, self.agg_bps)
+        waves = math.ceil(requests / max(1, self.connections))
+        eff_bps = min(self.agg_bps, max(1, self.connections) * self.conn_bps)
         return waves * self.alpha_s + total_b / max(1.0, eff_bps)
 
     @classmethod
@@ -370,7 +376,9 @@ class LOREPlanner:
         )
 
     def _tier(self, name: str) -> StorageTierProfile:
-        return self.tiers.get(name) or next(iter(self.tiers.values()))
+        if name not in self.tiers:
+            raise ValueError(f"No storage profile configured for {name!r}")
+        return self.tiers[name]
 
     def plan_materialization(
         self,
@@ -458,7 +466,9 @@ class LOREPlanner:
         """
         n = len(docs)
         hw = self.hardware
-        avail_hbm_b = max(256 << 20, int(hw.available_kv_hbm_gb * (1 << 30)))
+        if hw.available_kv_hbm_gb <= 0 or layer_slab_gb <= 0:
+            raise ValueError("KV HBM and per-layer slab budgets must be positive")
+        avail_hbm_b = int(hw.available_kv_hbm_gb * (1 << 30))
 
         if n == 0:
             return BatchExecutionPlan(
@@ -498,7 +508,7 @@ class LOREPlanner:
         corpus_raw_b = sum(d.prefix_tokens * hw.raw_kv_bytes_per_token for d in docs)
         paged_waves = max(1, math.ceil(corpus_raw_b / max(1, int(avail_hbm_b * 0.88))))
         two_layer_raw_b = corpus_raw_b * (2.0 / max(2, hw.num_layers))
-        slab_cap_b = max(128 << 20, int(layer_slab_gb * 2 * (1 << 30)))
+        slab_cap_b = max(1, min(avail_hbm_b, 2 * int(layer_slab_gb * (1 << 30))))
         clore_waves = max(1, math.ceil(two_layer_raw_b / slab_cap_b))
 
         # Load-all baseline (LMCache / unconditional fetch of all stored docs)
@@ -540,26 +550,24 @@ class LOREPlanner:
         best_k = 0
         best_lore_s = t_recompute_all
         cur_gpu = t_recompute_all
-        cur_sizes_by_tier: dict[str, list[int]] = {}
-        cur_h2d_bytes = 0
-
+        # Each tier's elapsed time is monotone as documents are admitted.
+        # Only the tier of the new document can increase the maximum.
+        totals: dict[str, int] = {}
+        requests: dict[str, int] = {}
+        cur_h2d_bytes = loaded_raw_b = 0
+        io_k = max_alpha = 0.0
         for step_k, (_, idx) in enumerate(elig, start=1):
-            cur_gpu -= (p_costs[idx] - g_paged[idx])
+            cur_gpu -= p_costs[idx] - g_paged[idx]
             cur_h2d_bytes += sizes[idx]
-            cur_sizes_by_tier.setdefault(docs[idx].tier, []).append(sizes[idx])
-            io_k = max(
-                self._tier(t_name).batch_makespan_seconds(sz_list)
-                for t_name, sz_list in cur_sizes_by_tier.items()
-            )
-            loaded_raw_b = sum(
-                docs[elig[m][1]].prefix_tokens * hw.raw_kv_bytes_per_token for m in range(step_k)
-            )
+            name = docs[idx].tier
+            tier = self._tier(name)
+            totals[name] = totals.get(name, 0) + sizes[idx]
+            requests[name] = requests.get(name, 0) + tier.chunks(sizes[idx])
+            io_k = max(io_k, tier.makespan(totals[name], requests[name]))
+            max_alpha = max(max_alpha, tier.alpha_s)
+            loaded_raw_b += docs[idx].prefix_tokens * hw.raw_kv_bytes_per_token
             waves_k = max(1, math.ceil(loaded_raw_b / max(1, int(avail_hbm_b * 0.88))))
-            barrier_k = (
-                (waves_k - 1) * max((self._tier(t).alpha_s * 1.5 for t in cur_sizes_by_tier), default=0.0)
-                if waves_k > 1
-                else 0.0
-            )
+            barrier_k = (waves_k - 1) * (max_alpha * 1.5)
             cand_s = max(io_k + barrier_k, cur_gpu + 0.5 * (cur_h2d_bytes / max(1.0, hw.pcie_h2d_bps)))
             if cand_s < best_lore_s - 1e-6:
                 best_lore_s = cand_s
@@ -576,7 +584,8 @@ class LOREPlanner:
         if has_qcol2 and any(stored_mask):
             g_clore = [hw.clore_restore_gpu_seconds(d.prefix_tokens) for d in docs]
             for i, d in enumerate(docs):
-                if not stored_mask[i]:
+                layer_bytes = d.prefix_tokens * 2 * hw.num_kv_heads * hw.head_dim * hw.elem_bytes
+                if not stored_mask[i] or 2 * layer_bytes > slab_cap_b:
                     continue
                 net_c = p_costs[i] - g_clore[i]
                 if net_c <= 0.0:
@@ -588,16 +597,13 @@ class LOREPlanner:
 
             best_clore_s = t_recompute_all
             cur_gpu_c = t_recompute_all
-            cur_c_by_tier: dict[str, list[int]] = {}
+            totals.clear()
+            io_c = 0.0
             for step_c, (_, idx) in enumerate(elig_clore, start=1):
-                cur_gpu_c -= (p_costs[idx] - g_clore[idx])
-                cur_c_by_tier.setdefault(docs[idx].tier, []).append(sizes[idx])
-                io_c = max(
-                    self._tier(t_name).batch_makespan_seconds(
-                        sz_list, layer_coalesced_slabs=hw.num_layers
-                    )
-                    for t_name, sz_list in cur_c_by_tier.items()
-                )
+                cur_gpu_c -= p_costs[idx] - g_clore[idx]
+                name = docs[idx].tier
+                totals[name] = totals.get(name, 0) + sizes[idx]
+                io_c = max(io_c, self._tier(name).makespan(totals[name], 0, hw.num_layers))
                 decode_pen = (
                     max(0, output_decode_tokens - 1) * 0.15 * io_c
                     if output_decode_tokens > 1

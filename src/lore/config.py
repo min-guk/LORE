@@ -82,6 +82,7 @@ class CLOREConfig:
     policy: ColumnarPolicy = "auto"
     execution_mode: ColumnarExecMode = "auto"
     layer_slab_gb: float = 2.0
+    hbm_cache_gb: float = 0.0
     row_group_tokens: int = 16384
     prefetch_layers: int | None = None
     max_suffix_tokens: int = 16384
@@ -109,6 +110,7 @@ class LOREConfig:
         columnar: ColumnarPolicy = "auto",
         columnar_exec_mode: ColumnarExecMode = "auto",
         layer_slab_gb: float = 2.0,
+        hbm_cache_gb: float = 0.0,
         row_group_tokens: int = 16384,
         early_exit_mode: EarlyExitPolicy = "off",
         early_exit_alpha: float = 0.02,
@@ -132,6 +134,7 @@ class LOREConfig:
                 policy=columnar,
                 execution_mode=columnar_exec_mode,
                 layer_slab_gb=layer_slab_gb,
+                hbm_cache_gb=hbm_cache_gb,
                 row_group_tokens=row_group_tokens,
             ),
             early_exit=EarlyExitConfig(
@@ -180,6 +183,8 @@ class LOREConfig:
             env["LORE_KV_STATS"] = self.storage.stats_jsonl_path
         if self.clore.prefetch_layers is not None:
             env["LORE_KV_COL_PREFETCH_LAYERS"] = str(self.clore.prefetch_layers)
+        if self.clore.hbm_cache_gb > 0:
+            env["LORE_KV_COL_HBM_CACHE_GB"] = str(self.clore.hbm_cache_gb)
         if self.model_spec:
             env["LORE_VLLM_MODEL_SPEC"] = self.model_spec
         return env

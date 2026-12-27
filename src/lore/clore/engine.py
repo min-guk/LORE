@@ -1,20 +1,11 @@
-"""`lore.clore.engine`: True Standalone `CLOREEngine` over `QCOL2Dataset` (0 Quail, 0 vLLM fork).
-
-Drives the full H100/A100-validated `lore.core.kv_columnar` execution stack directly:
-  - Row-Group-aligned `ColumnarPrefixGroup` partitioning (`0%` RG boundary read amplification)
-  - Multi-threaded `LayerPrefetcher` (`O_DIRECT`, S3 `awscrt` Range-GETs, Tiered SSD+S3,
-    GIL-free C/OpenMP+SIMD `bf16zc` CPU decode)
-  - O(1) 2-layer `FlatPingPongPool` (`window_slots = 2`, decoupled H2D/Decode/Compute streams)
-  - Universal Layer-0 shared-template & token-dedup RoPE hoisting (`pack_columnar_batch`)
-  - Exact LSE Split-Attention & 1-to-many CacheLine Multi-Partner Semantic Joins
-  - Wave-1 LOOCV Pilot Calibration + Wave-2 `LTT`/`CRC` Statistical Early-Exit Stream Compaction
-    with dynamic `LayerPrefetcher.rewire_group_plans` storage byte skipping!
+"""Standalone streaming execution, `T > 1` bit-exact columnar decode, `HBMLayerSlabCache`,
+and `QCOL2 -> Paged KVArena` restoration over materialized `QCOL2` prefixes.
 """
 
 from __future__ import annotations
 
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -22,10 +13,12 @@ from typing import Any
 import numpy as np
 import torch
 
+from lore.clore.arena import KVArena
 from lore.clore.pipeline import StandaloneCLOREPipeline
 from lore.config import EarlyExitPolicy, LOREConfig
-from lore.core import early_exit, kv_columnar, kv_store
+from lore.core import early_exit, kv_columnar, kv_columnar_decode, kv_qcol_paged, kv_store
 from lore.format.stores import QCOL2Dataset
+from lore.planner import BatchExecutionPlan
 
 
 @dataclass(frozen=True)
@@ -58,15 +51,25 @@ class CLOREBatchOutput:
 
     logits: torch.Tensor                  # [total_queries, vocab_or_candidates]
     predictions: list[int]                # argmax index per query
-    stats: kv_columnar.ColumnarRunStats   # exact I/O, layer decode, L0 hoist, and early-exit metrics
+    stats: kv_columnar.ColumnarRunStats   # exact I/O, layer decode, L0 hoist, HBM cache, and early-exit metrics
     wall_s: float
     recomputed_anchors: int = 0
     loaded_anchors: int = 0
     early_exit_calibration: dict[int, dict[str, Any]] = field(default_factory=dict)
 
 
+@dataclass
+class CLOREDecodeOutput:
+    """Generated tokens in input order and telemetry for each QCOL2 wave."""
+
+    token_ids: list[list[int]]
+    waves: list[kv_columnar_decode.ColumnarDecodeStats]
+    recomputed: int
+    wall_s: float
+
+
 class CLOREEngine:
-    """Standalone O(1) 2-Layer Columnar Execution Engine."""
+    """Standalone O(1) 2-Layer Columnar Execution & Bit-Exact Decode Engine."""
 
     def __init__(
         self,
@@ -74,36 +77,59 @@ class CLOREEngine:
         dataset: QCOL2Dataset | str | Path | None = None,
         *,
         config: LOREConfig | None = None,
+        arena: KVArena | None = None,
     ) -> None:
         self.pipeline = pipeline
         self.config = config or LOREConfig.create()
-        if isinstance(dataset, (str, Path)):
-            self.dataset: QCOL2Dataset | None = QCOL2Dataset.open(
-                dataset, model=self.config.model_spec, dtype=pipeline.dtype
-            )
-        else:
-            self.dataset = dataset
+        self.arena = arena
+        if arena is not None:
+            self.pipeline.engine.arena = arena
+        self.dataset: QCOL2Dataset | None = None
+        if dataset is not None:
+            self.bind_dataset(dataset)
 
     def bind_dataset(self, dataset: QCOL2Dataset | str | Path) -> None:
+        model = self.config.model_spec or self.pipeline.model_name
         if isinstance(dataset, (str, Path)):
-            self.dataset = QCOL2Dataset.open(
-                dataset, model=self.config.model_spec, dtype=self.pipeline.dtype
-            )
-        else:
-            self.dataset = dataset
+            with self.config.activate():
+                dataset = QCOL2Dataset.open(dataset, model=model, dtype=self.pipeline.dtype)
+        geometry = (len(self.pipeline.layers), self.pipeline.num_kv_heads, self.pipeline.head_dim)
+        if (dataset.layers, dataset.heads, dataset.dim) != geometry or self.pipeline.dtype != torch.bfloat16:
+            raise ValueError("QCOL2 requires compatible layer and KV head geometry and BF16 activations")
+        if model and dataset.index.model and dataset.index.model != model and self.config.model_spec:
+            raise ValueError(f"QCOL2 model mismatch: {dataset.index.model!r} vs {model!r}")
+        self.dataset = dataset
+
+    def _prefix_capacity(self) -> int:
+        per_token = 2 * self.pipeline.num_kv_heads * self.pipeline.head_dim * 2
+        capacity = int(self.config.clore.layer_slab_gb * (1 << 30)) // per_token
+        if capacity <= 0:
+            raise ValueError("layer_slab_gb is too small for one prefix token")
+        return capacity
 
     @torch.no_grad()
     def materialize(
         self,
-        documents: Sequence[Sequence[int]],
+        documents: Iterable[Sequence[int]],
         dst_dir: str | Path,
         *,
         model: str | None = None,
         codec: str | None = None,
         row_group_tokens: int | None = None,
+        batch_max_tokens: int = 16384,
     ) -> QCOL2Dataset:
-        """Compute prefix KV for `documents` and spool directly into a `QCOL2Dataset`."""
-        eff_model = model or self.config.model_spec or "default"
+        """Pass-1 Zero-ETL streaming write-through into `QCOL2Dataset`.
+
+        Packs documents into varlen FlashAttention batches and copies each layer's KV
+        into host buffers as soon as layer `l` finishes (`0` `O(L)` GPU KV residency,
+        preventing single-GPU OOM on 64-layer 32B models while emitting fixed `L + 2` files).
+        """
+        if self.pipeline.dtype != torch.bfloat16:
+            raise ValueError("QCOL2 materialization requires BF16 activations")
+        expected = self.config.model_spec or self.pipeline.model_name
+        if expected and model and self.config.model_spec and model != expected:
+            raise ValueError("Explicit model key conflicts with configured model")
+        eff_model = model or expected or "default"
         eff_codec = codec or (
             self.config.storage.codec
             if self.config.storage.codec in ("bf16", "bf16zc", "bf16z")
@@ -111,19 +137,60 @@ class CLOREEngine:
         )
         eff_rg = int(row_group_tokens or self.config.clore.row_group_tokens)
 
-        records: list[tuple[Sequence[int], torch.Tensor]] = []
-        seen: set[tuple[int, ...]] = set()
-        for doc_ids in documents:
-            tup = tuple(int(t) for t in doc_ids)
-            if tup in seen:
-                continue
-            seen.add(tup)
-            kv = self.pipeline.compute_prefix_kv(tup)
-            records.append((tup, kv))
+        unique_docs: list[list[int]] = []
+        seen: set[str] = set()
+        for doc in documents:
+            ids = [int(t) for t in doc]
+            self.pipeline.check_length(len(ids))
+            key = kv_store.key_of(ids, eff_model)
+            if key not in seen:
+                seen.add(key)
+                unique_docs.append(ids)
+
+        num_layers = len(self.pipeline.layers)
+        kh = self.pipeline.num_kv_heads
+        hd = self.pipeline.head_dim
+        is_cuda = self.pipeline.device.type == "cuda"
+
+        def records():
+            cur_batch: list[list[int]] = []
+            cur_toks = 0
+            for ids in unique_docs:
+                if cur_batch and cur_toks + len(ids) > batch_max_tokens:
+                    yield from _flush_batch(cur_batch)
+                    cur_batch = []
+                    cur_toks = 0
+                cur_batch.append(ids)
+                cur_toks += len(ids)
+            if cur_batch:
+                yield from _flush_batch(cur_batch)
+
+        def _flush_batch(batch_docs: list[list[int]]):
+            host_kvs = [
+                torch.empty(
+                    (num_layers, 2, len(d), kh, hd),
+                    dtype=torch.bfloat16,
+                    device="cpu",
+                    pin_memory=is_cuda,
+                )
+                for d in batch_docs
+            ]
+
+            def _on_layer(l_idx: int, k3: torch.Tensor, v3: torch.Tensor, cu: list[int]) -> None:
+                for d_i in range(len(batch_docs)):
+                    s0, s1 = cu[d_i], cu[d_i + 1]
+                    host_kvs[d_i][l_idx, 0].copy_(k3[s0:s1].to(torch.bfloat16), non_blocking=is_cuda)
+                    host_kvs[d_i][l_idx, 1].copy_(v3[s0:s1].to(torch.bfloat16), non_blocking=is_cuda)
+
+            self.pipeline.compute_prefix_kv_batch(batch_docs, on_layer_kv=_on_layer)
+            if is_cuda:
+                torch.cuda.synchronize(self.pipeline.device)
+            for ids, h_kv in zip(batch_docs, host_kvs):
+                yield ids, h_kv
 
         ds = QCOL2Dataset.write(
             dst_dir,
-            records,
+            records(),
             model=eff_model,
             codec=eff_codec,
             row_group_tokens=eff_rg,
@@ -146,18 +213,45 @@ class CLOREEngine:
         early_exit_checkpoints: Sequence[int] | None = None,
         pilot_docs: int | None = None,
         tau_default: float = 2.0,
+        plan: BatchExecutionPlan | None = None,
+        execution_mode: str | None = None,
+        hbm_cache_gb: float | None = None,
+        source_override: Any = None,
     ) -> CLOREBatchOutput:
-        """Execute a batch of single-suffix or multi-partner (CacheLine Join) queries over `QCOL2Dataset`.
+        """Execute single-suffix or multi-partner (CacheLine Join) queries over `QCOL2Dataset`.
 
-        Unstored anchors (not present in `self.dataset`) automatically run exact full-sequence
-        recompute, while stored anchors stream through the O(1) 2-layer `FlatPingPongPool` +
-        `LayerPrefetcher` + Layer-0 RoPE hoisting + optional `LTT`/`CRC` statistical early-exit.
+        Supports:
+          - `execution_mode='memory_efficient'` (strict O(1) 2-layer ping-pong)
+          - `execution_mode='fast'` / `'auto'` (`HBMLayerSlabCache` inter-stage & cross-query
+            compressed Row-Group slab caching in HBM for Kalypso & Stretto multi-query streams,
+            plus zero-`cudaMalloc` in-place `arena.kv_all` backing slab aliasing when `self.arena`
+            is attached and empty)
+          - Wave-1 Pilot + Wave-2 `LTT`/`CRC` physical S3 Range-Cancel layer early-exit.
         """
         t_start = time.perf_counter()
         if len(anchor_prefixes) != len(suffixes_per_anchor):
             raise ValueError("anchor_prefixes and suffixes_per_anchor must have equal length")
 
-        # Map each `(anchor_i, partner_m)` to a flat output slot `0 .. total_queries - 1`
+        if frame_ids_per_anchor is not None and len(frame_ids_per_anchor) != len(anchor_prefixes):
+            raise ValueError("Expected one frame per anchor")
+        allowed = None
+        if plan is not None:
+            if plan.recommended_engine == "paged_lore":
+                raise ValueError("A paged plan requires the paged backend")
+            allowed = set(plan.load_indices)
+            if (
+                sorted(plan.load_indices + plan.recompute_indices) != list(range(len(anchor_prefixes)))
+                or len(plan.decisions) != len(anchor_prefixes)
+                or any(
+                    d.index != i
+                    or d.prefix_tokens != len(anchor_prefixes[i])
+                    or (d.action == "load") != (i in allowed)
+                    for i, d in enumerate(plan.decisions)
+                )
+            ):
+                raise ValueError("Plan does not match anchor order, lengths or actions")
+
+        capacity = self._prefix_capacity()
         anchor_query_offsets: list[int] = []
         total_queries = 0
         for sfx_group in suffixes_per_anchor:
@@ -187,23 +281,57 @@ class CLOREEngine:
                     if frame_ids_per_anchor is not None and len(frame_ids_per_anchor[a_idx]) > 0
                     else np.empty(0, dtype=np.int64)
                 )
-                if self.dataset is not None and self.dataset.has(p_ids):
-                    d_idx = self.dataset.doc_index(p_ids)
-                    p_tok = self.dataset.doc_tokens(p_ids)
+                for sfx in sfx_group:
+                    if not len(sfx):
+                        raise ValueError("A suffix must contain at least one token")
+                    self.pipeline.check_length(len(p_ids) + len(frame_arr) + len(sfx))
+                d_idx = None
+                if (
+                    self.dataset is not None
+                    and self.config.planner.mode != "none"
+                    and (allowed is None or a_idx in allowed)
+                ):
+                    d_idx = self.dataset.index.key_to_doc.get(self.dataset.key_of(p_ids))
+                if d_idx is not None:
+                    p_tok = int(self.dataset.index.tokens[d_idx])
+                    if p_tok > capacity:
+                        raise ValueError(
+                            f"Anchor {a_idx} has {p_tok} tokens, exceeding slab capacity {capacity}"
+                        )
+                    cap = self.config.clore.max_suffix_tokens - len(frame_arr)
+                    start = used = 0
+                    for end, suffix in enumerate(sfx_group):
+                        if len(suffix) > cap:
+                            raise ValueError("Frame and one suffix exceed max_suffix_tokens")
+                        if used + len(suffix) > cap:
+                            doc_specs.append(
+                                kv_columnar.ColumnarDocSpec(
+                                    anchor=a_idx,
+                                    doc_idx=d_idx,
+                                    prefix_tokens=p_tok,
+                                    frame_ids=frame_arr,
+                                    suffixes=PackedSuffixes.of(sfx_group[start:end]),
+                                    partner_start=start,
+                                    partner_end=end,
+                                )
+                            )
+                            start, used = end, 0
+                        used += len(suffix)
                     doc_specs.append(
                         kv_columnar.ColumnarDocSpec(
                             anchor=a_idx,
                             doc_idx=d_idx,
                             prefix_tokens=p_tok,
                             frame_ids=frame_arr,
-                            suffixes=PackedSuffixes.of(sfx_group),
-                            partner_start=0,
+                            suffixes=PackedSuffixes.of(sfx_group[start:]),
+                            partner_start=start,
                             partner_end=len(sfx_group),
                         )
                     )
                     loaded_anchors += 1
                 else:
-                    # Seamless hybrid fallback for unstored documents
+                    if allowed is not None and a_idx in allowed:
+                        raise ValueError(f"Planned load unavailable for anchor {a_idx}")
                     recomputed_anchors += 1
                     q_base = anchor_query_offsets[a_idx]
                     f_list = frame_arr.tolist()
@@ -218,19 +346,27 @@ class CLOREEngine:
 
             if doc_specs and self.dataset is not None:
                 index = self.dataset.index
+                active_source = source_override if source_override is not None else index.source
                 dev = self.pipeline.device
-                slab_bytes = max(8 << 20, int(self.config.clore.layer_slab_gb * (1 << 30)))
-                bytes_per_tok = max(1, 2 * index.heads * index.dim * 2)
-                max_prefix_tokens = max(
-                    max(sp.prefix_tokens for sp in doc_specs),
-                    slab_bytes // bytes_per_tok,
-                )
-                max_suffix_tokens = max(
-                    256,
-                    int(self.config.clore.max_suffix_tokens or 16384),
+                max_prefix_tokens = capacity
+                max_suffix_tokens = self.config.clore.max_suffix_tokens
+                eff_col_mode = (execution_mode or self.config.clore.execution_mode).strip().lower()
+                eff_hbm_gb = (
+                    float(hbm_cache_gb)
+                    if hbm_cache_gb is not None
+                    else float(self.config.clore.hbm_cache_gb)
                 )
 
                 eff_ee_mode = (early_exit_mode or self.config.early_exit.mode).strip().lower()
+                if eff_ee_mode == "auto":
+                    eff_ee_mode = plan.early_exit_mode if plan is not None else "off"
+                if eff_ee_mode not in ("off", "logit_lens", "pilot_ltt", "pilot_crc"):
+                    raise ValueError(f"Unsupported early exit mode {eff_ee_mode!r}")
+                if eff_ee_mode != "off" and (
+                    candidate_token_ids is None or len(candidate_token_ids) < 2
+                ):
+                    raise ValueError("Early exit requires at least two candidate labels")
+                stats.early_exit_requested_mode = early_exit_mode or self.config.early_exit.mode
                 eff_alpha = float(
                     early_exit_alpha if early_exit_alpha is not None else self.config.early_exit.alpha
                 )
@@ -250,10 +386,6 @@ class CLOREEngine:
                     )
                 )
 
-                # Partition into RG-aligned Prefix Groups (`0%` RG boundary read amplification).
-                # If `pilot_ltt` / `pilot_crc` is requested on a single-wave batch with enough
-                # documents (`len(doc_specs) > eff_pilot`), split off a pilot group first so
-                # Wave 2 benefits from calibrated LTT/CRC early-exit pruning!
                 groups = kv_columnar.partition_prefix_groups(
                     doc_specs,
                     max_prefix_tokens=max_prefix_tokens,
@@ -287,17 +419,42 @@ class CLOREEngine:
                     )
 
                 max_group_toks = max(g.total_prefix_tokens for g in groups)
-                # Strict O(1) 2-layer ping-pong pool (`window_slots=2`)!
+                hbm_cache = None
+                if eff_col_mode in ("fast", "auto") and eff_hbm_gb > 0:
+                    hbm_cache = kv_columnar.ensure_hbm_slab_cache(
+                        torch,
+                        index,
+                        dev,
+                        int(eff_hbm_gb * (1 << 30)),
+                    )
+
+                arena_alias = None
+                alias_full = False
+                if (
+                    self.arena is not None
+                    and self.arena.kv_all is not None
+                    and not self.arena.accounting.owned
+                ):
+                    arena_alias = self.arena.kv_all
+                    alias_full = hbm_cache is None
+
                 pool = kv_columnar.FlatPingPongPool(
                     torch,
-                    max_prefix_tokens=max(16, max_group_toks),
+                    max_prefix_tokens=max_group_toks,
                     heads=index.heads,
                     dim=index.dim,
                     dtype=torch.bfloat16,
                     device=dev,
+                    arena_alias=arena_alias,
+                    alias_full_arena=alias_full,
                     piece_bytes=index.piece_bytes,
                     num_slots=2,
+                    hbm_cache=hbm_cache,
                 )
+
+                stats.pingpong_bytes = pool.bytes_allocated
+                stats.window_slots = pool.num_slots
+                stats.col_mode = eff_col_mode if hbm_cache is not None else "memory_efficient"
 
                 controller: early_exit.ColumnarEarlyExitController | None = None
                 if eff_ee_mode in ("logit_lens", "pilot_ltt", "pilot_crc") and index.layers >= 4:
@@ -313,6 +470,7 @@ class CLOREEngine:
                     )
 
                 for g_idx, grp in enumerate(groups):
+                    pack_start = time.perf_counter()
                     packed_sbs = [
                         kv_columnar.pack_columnar_batch(
                             torch,
@@ -325,6 +483,7 @@ class CLOREEngine:
                         for k_i, sub_specs in enumerate(grp.sub_batches)
                     ]
 
+                    stats.pack_s += time.perf_counter() - pack_start
                     is_pilot_wave = (
                         controller is not None
                         and eff_ee_mode in ("pilot_ltt", "pilot_crc")
@@ -336,10 +495,11 @@ class CLOREEngine:
                         {} if is_pilot_wave else None
                     )
                     capture_layers = (
-                        list(controller.checkpoints) if (is_pilot_wave and controller is not None) else None
+                        list(controller.checkpoints)
+                        if (is_pilot_wave and controller is not None)
+                        else None
                     )
 
-                    # Build per-layer read plans for this group and run through `LayerPrefetcher`
                     is_s3 = index.root.startswith("s3://")
                     rm = kv_store.read_model(index.root)
                     rate_bps = kv_store.planned_bps(rm)
@@ -357,6 +517,7 @@ class CLOREEngine:
                             gap_bytes,
                             doc_prefix_limits=grp.doc_prefix_limits or None,
                             step_id=l_i,
+                            hbm_cache=hbm_cache,
                         )
                         for l_i in range(index.layers)
                     ]
@@ -366,6 +527,8 @@ class CLOREEngine:
                         grp.total_prefix_tokens * 2 * index.heads * index.dim * 2,
                         sum(sb.num_tokens for sb in packed_sbs),
                     )
+                    if controller is not None and controller.is_calibrated:
+                        stats.early_exit_mode = controller.mode
                     ee_pause = (
                         {
                             int(ck) + 1
@@ -378,7 +541,7 @@ class CLOREEngine:
                     prefetcher = kv_columnar.LayerPrefetcher(
                         torch,
                         plans,
-                        index.source,
+                        active_source,
                         pinned=pool.is_cuda,
                         is_s3=is_s3,
                         has_interleave=False,
@@ -419,7 +582,6 @@ class CLOREEngine:
                     finally:
                         prefetcher.close()
 
-                    # Calibrate LTT/CRC controller right after Wave-1 Pilot finishes!
                     if is_pilot_wave and controller is not None and pilot_capture:
                         pilot_final_np = torch.cat(normed_list, dim=0).detach().float().cpu().numpy()
                         ckpt_np = {
@@ -428,10 +590,10 @@ class CLOREEngine:
                             if arrs
                         }
                         ee_cal_summary = controller.calibrate_from_pilot(ckpt_np, pilot_final_np)
+                        stats.early_exit_pilot_docs = len(grp.doc_indices)
                         stats.early_exit_mode = controller.mode
                         stats.early_exit_thresholds = dict(controller.thresholds)
 
-                    # Project each sub-batch's RMS-normed final hidden states back to original query slots!
                     for sb, normed_sb in zip(packed_sbs, normed_list):
                         sb_logits = self.pipeline.readout_logits(
                             normed_sb, candidate_token_ids=candidate_token_ids
@@ -444,14 +606,266 @@ class CLOREEngine:
                                 out_logits_by_qid[q_base + m_off] = sb_logits[row_cur + m_off]
                             row_cur += n_ans
 
+                if hbm_cache is not None:
+                    stats.hbm_cache_hits = hbm_cache.hits
+                    stats.hbm_cache_bytes = hbm_cache.used_bytes
+
         ordered_logits = torch.stack([out_logits_by_qid[i] for i in range(total_queries)], dim=0)
         preds = ordered_logits.argmax(dim=-1).tolist()
         return CLOREBatchOutput(
             logits=ordered_logits,
             predictions=[int(p) for p in preds],
             stats=stats,
-            wall_s=round(time.perf_counter() - t_start, 4),
+            wall_s=time.perf_counter() - t_start,
             recomputed_anchors=recomputed_anchors,
             loaded_anchors=loaded_anchors,
             early_exit_calibration=ee_cal_summary,
         )
+
+    @torch.no_grad()
+    def decode(
+        self,
+        prefixes: Sequence[Sequence[int]],
+        suffixes: Sequence[Sequence[int]],
+        *,
+        max_tokens: int = 16,
+        stop_ids: Sequence[int] = (),
+        mode: str = "ar",
+        window: int = 4,
+        pin_layers_hbm: int | None = 0,
+        straggler_promote: bool = False,
+        subvocab_mode: str = "off",
+        self_spec_layers: int | None = None,
+        self_spec_conf: float | None = None,
+        trie_stopper: early_exit.TrieUniqueBranchStopper | None = None,
+        predicate_stopper: early_exit.PredicateShortCircuitStopper | None = None,
+        reasoning_stopper: early_exit.ReasoningEarlyStopper | None = None,
+        source_override: Any = None,
+    ) -> CLOREDecodeOutput:
+        """100% Bit-Exact `T > 1` Columnar Autoregressive (`mode='ar'`) and Lossless
+        `Self-Speculative Double Early-Exit` (`mode='self_spec'`) decoding with SQL pushdown
+        (`trie_stopper`, `predicate_stopper`, `reasoning_stopper`).
+        """
+        start = time.perf_counter()
+        if len(prefixes) != len(suffixes) or max_tokens < 1 or window < 1:
+            raise ValueError("Expected paired inputs, positive max_tokens and window")
+        if mode not in {"ar", "self_spec"}:
+            raise ValueError("Expected ar or self_spec")
+        if mode == "self_spec" and trie_stopper is not None:
+            raise ValueError("Trie constraints require ar mode")
+        head = self.pipeline.lm_head
+        if (
+            head is None
+            or getattr(head, "bias", None) is not None
+            or not hasattr(head, "weight")
+            or head.weight.dtype != self.pipeline.dtype
+        ):
+            raise ValueError("Decode requires a dense, bias-free language modeling head")
+        stops = set(map(int, stop_ids))
+        capacity = self._prefix_capacity()
+        answers: list[list[int]] = [[] for _ in prefixes]
+        waves: list[kv_columnar_decode.ColumnarDecodeStats] = []
+        hits: list[int] = []
+        misses: list[int] = []
+        ds = self.dataset if self.config.planner.mode != "none" else None
+        for i, (prefix, suffix) in enumerate(zip(prefixes, suffixes)):
+            if not len(suffix):
+                raise ValueError("Each suffix must be nonempty")
+            self.pipeline.check_length(len(prefix) + len(suffix) + max_tokens)
+            if ds is None or not ds.has(prefix):
+                misses.append(i)
+            else:
+                if len(prefix) > capacity or len(suffix) > self.config.clore.max_suffix_tokens:
+                    raise ValueError("Decode row exceeds prefix or suffix capacity")
+                hits.append(i)
+        if (predicate_stopper or trie_stopper) and misses:
+            raise ValueError("Constrained decoding requires all prefixes to be materialized")
+        groups: list[list[int]] = []
+        p_tokens = s_tokens = 0
+        for i in hits:
+            if (
+                not groups
+                or p_tokens + len(prefixes[i]) > capacity
+                or s_tokens + len(suffixes[i]) > self.config.clore.max_suffix_tokens
+            ):
+                groups.append([])
+                p_tokens = s_tokens = 0
+            groups[-1].append(i)
+            p_tokens += len(prefixes[i])
+            s_tokens += len(suffixes[i])
+        if predicate_stopper is not None and len(groups) > 1:
+            raise ValueError("Predicate stopper indices require one wave")
+
+        with self.config.activate():
+            if hits:
+                assert ds is not None
+                active_source = source_override if source_override is not None else ds.source
+                pool = kv_columnar.FlatPingPongPool(
+                    torch,
+                    max(sum(len(prefixes[i]) for i in group) for group in groups),
+                    ds.heads,
+                    ds.dim,
+                    torch.bfloat16,
+                    self.pipeline.device,
+                    piece_bytes=ds.index.piece_bytes,
+                    num_slots=2,
+                )
+                for group in groups:
+                    tokens, stats = kv_columnar_decode.execute_columnar_decode_batch(
+                        torch,
+                        self.pipeline,
+                        ds.index,
+                        active_source,
+                        pool,
+                        doc_indices=[ds.doc_index(prefixes[i]) for i in group],
+                        doc_prefix_limits=[len(prefixes[i]) for i in group],
+                        doc_prefixes=[prefixes[i] for i in group],
+                        suffix_ids_list=[np.asarray(suffixes[i], dtype=np.int64) for i in group],
+                        max_answer_tokens=[max_tokens] * len(group),
+                        stop_ids=stops,
+                        head_weight=head.weight,
+                        mode=mode,
+                        window=window,
+                        pin_layers_hbm=pin_layers_hbm,
+                        straggler_promote=straggler_promote,
+                        subvocab_mode=subvocab_mode,
+                        self_spec_layers=self_spec_layers,
+                        self_spec_conf=self_spec_conf,
+                        trie_stopper=trie_stopper,
+                        predicate_stopper=predicate_stopper,
+                        reasoning_stopper=reasoning_stopper,
+                    )
+                    waves.append(stats)
+                    for i, row in zip(group, tokens, strict=True):
+                        answers[i] = row.tolist()
+            for i in misses:
+                answers[i] = self.pipeline.greedy_generate_reference(
+                    prefixes[i], suffixes[i], max_tokens, stop_ids=stops
+                )
+        return CLOREDecodeOutput(answers, waves, len(misses), time.perf_counter() - start)
+
+    @torch.no_grad()
+    def restore_to_paged_arena(
+        self,
+        arena: KVArena,
+        prefixes: Sequence[Sequence[int]],
+        *,
+        capacity_extra: int = 0,
+        source_override: Any = None,
+    ) -> tuple[list[str], kv_qcol_paged.QcolPagedStats]:
+        """Single-format `QCOL2 -> Paged KVArena` Async Wave direct restoration
+        (Quadrants `W3`/`W4` & Kalypso Two-Phase `Columnar Filter -> Survivor Paged Decode`).
+
+        Streams `L` layers through `LayerPrefetcher` + `PagedLayerRestorePool` directly
+        into `arena.layer_kv(layer)` with zero intermediate `.qkv` conversion.
+        """
+        if self.dataset is None:
+            raise RuntimeError("No QCOL2Dataset bound to CLOREEngine")
+        t0 = time.perf_counter()
+        index = self.dataset.index
+        active_source = source_override if source_override is not None else index.source
+        keys: list[str] = []
+        doc_idxs: list[int] = []
+        doc_lims: list[int] = []
+        row_parts: list[torch.Tensor] = []
+
+        with self.config.activate():
+            for pref in prefixes:
+                khex = self.dataset.key_of(pref)
+                d_idx = index.doc_index(khex)
+                p_len = int(index.tokens[d_idx])
+                if not arena.is_resident(khex):
+                    ok = arena.reserve(khex, p_len, capacity_tokens=p_len + int(capacity_extra))
+                    if not ok:
+                        raise MemoryError(
+                            f"KVArena ({arena.free_pages}/{arena.num_pages} free pages) "
+                            f"cannot fit document {khex} ({p_len} tokens)"
+                        )
+                keys.append(khex)
+                doc_idxs.append(d_idx)
+                doc_lims.append(p_len)
+                row_parts.append(arena.capacity_rows(khex)[:p_len])
+
+            stats = kv_qcol_paged.QcolPagedStats(mode="async")
+            if not doc_idxs:
+                return keys, stats
+
+            rows_cpu = torch.cat(row_parts, dim=0)
+            is_cuda = arena.device.type == "cuda"
+            rows_d = rows_cpu.to(arena.device, non_blocking=is_cuda) if is_cuda else rows_cpu
+            restore_pool = kv_qcol_paged.PagedLayerRestorePool(
+                torch,
+                index.heads,
+                index.dim,
+                arena.dtype,
+                arena.device,
+                piece_bytes=index.piece_bytes,
+            )
+            if is_cuda and restore_pool.restore_stream is not None:
+                restore_pool.sync_inputs_from_current_stream()
+                rows_d.record_stream(restore_pool.restore_stream)
+
+            is_s3 = index.root.startswith("s3://")
+            rm = kv_store.read_model(index.root)
+            rate_bps = kv_store.planned_bps(rm)
+            gap_bytes = kv_columnar.columnar_coalesce_gap_bytes(
+                is_s3=is_s3,
+                rate_bps=rate_bps,
+                alpha_s=rm.get("alpha_s", 0.0),
+                per_conn_bps=rm.get("conn_Bps"),
+            )
+            plans = [
+                kv_columnar.build_layer_read_plan(
+                    index,
+                    l_i,
+                    doc_idxs,
+                    gap_bytes,
+                    doc_prefix_limits=doc_lims,
+                    step_id=l_i,
+                )
+                for l_i in range(index.layers)
+            ]
+            pf = kv_columnar.make_layer_prefetcher(
+                torch,
+                plans,
+                active_source,
+                pinned=is_cuda,
+                is_s3=is_s3,
+                has_interleave=False,
+                codec_id=index.codec_id,
+                piece_bytes=index.piece_bytes,
+                heads=index.heads,
+                dim=index.dim,
+                cpu_decode=False,
+                alpha_s=rm.get("alpha_s", 0.0),
+            )
+            try:
+                for layer_i, plan in enumerate(plans):
+                    host_slot, host_buf, plan_out, _ = pf.take_layer_ex(plan.step_id)
+                    k_layer, v_layer = arena.layer_kv(layer_i)
+                    h2d_ev, pcie_b = restore_pool.scatter_layer_into_arena(
+                        host_buf,
+                        plan_out,
+                        index.codec_id,
+                        layer_i & 1,
+                        rows_d,
+                        k_layer,
+                        v_layer,
+                        host_slot=host_slot,
+                    )
+                    pf.release_layer(host_slot, h2d_ev)
+                    pf.poll_reap()
+                    stats.total_read_bytes += plan_out.total_read_bytes
+                    stats.total_payload_bytes += plan_out.total_payload_bytes
+                    stats.pcie_bytes += pcie_b
+                    stats.io_requests += len(plan_out.spans)
+                restore_pool.finish_wave()
+            finally:
+                pf.close()
+
+            stats.waves = 1
+            stats.restored_docs = len(doc_idxs)
+            stats.restored_tokens = sum(doc_lims)
+            stats.useful_bytes = sum(int(index.doc_bytes[d]) for d in doc_idxs)
+            stats.total_restore_s = time.perf_counter() - t0
+            return keys, stats

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from lore.clore.engine import CLOREBatchOutput, CLOREEngine, PackedSuffixes
+from lore.clore.arena import KVArena, PageArena
+from lore.clore.engine import CLOREBatchOutput, CLOREDecodeOutput, CLOREEngine, PackedSuffixes
 from lore.clore.pipeline import (
     StandaloneAttentionEngine,
     StandaloneCLOREPipeline,
@@ -14,8 +15,11 @@ from lore.clore.pipeline import (
 
 __all__ = [
     "CLOREBatchOutput",
+    "CLOREDecodeOutput",
     "CLOREEngine",
+    "KVArena",
     "PackedSuffixes",
+    "PageArena",
     "StandaloneAttentionEngine",
     "StandaloneCLOREPipeline",
     "apply_neox_rope_flat",

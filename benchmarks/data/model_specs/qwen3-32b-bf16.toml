@@ -1,0 +1,22 @@
+# Qwen3-32B bf16 (local HF cache snapshot) for HBM-pressure experiments on 80GB H100.
+name = "qwen3-32b-bf16"
+params = 31_206_298_624
+layers = 64
+hidden = 5120
+num_q_heads = 64
+num_kv_heads = 8
+d_head = 128
+ffn_width = 51_200
+w_bytes = 2.0
+hf_name = "Qwen/Qwen3-32B"
+revision = "9216db5781bf21249d130ec9da846c4624c16137"
+kv_bytes = 2.0
+w_mem_bytes = 65_524_246_528
+vocab = 151_936
+tied_head = false
+weight_precision = "bf16"
+attention_precision = "bf16"
+vllm_reserve_bytes = 6_442_450_944
+turn_prefix = "<|im_start|>system\nYou are an expert at text analysis<|im_end|>\n<|im_start|>user\n"
+turn_suffix = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+prompt_format = "qwen3-chat-text-analysis-v1"

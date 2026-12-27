@@ -11,8 +11,9 @@ without requiring any `StageExecutor`, `KVArena`, or global environment variable
 
 from __future__ import annotations
 
+import contextlib
 import os
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,9 @@ import torch
 
 from lore.config import CodecName, LOREConfig
 from lore.core import kv_columnar, kv_store
+
+
+MediaSpans = Sequence[tuple[str, int, int, str]]
 
 
 class QKV3Store:
@@ -45,20 +49,20 @@ class QKV3Store:
     def salted_model(self) -> str:
         return kv_store.salted_model_id(self.model, self.dtype)
 
-    def key_of(self, token_ids: Sequence[int]) -> str:
-        return kv_store.key_of(list(token_ids), self.salted_model)
+    def key_of(self, token_ids: Sequence[int], *, mm_spans: MediaSpans = ()) -> str:
+        return kv_store.key_of(kv_store.mm_augmented_token_ids(token_ids, mm_spans), self.salted_model)
 
-    def filename_of(self, token_ids: Sequence[int]) -> str:
-        return f"{self.key_of(token_ids)}.qkv"
+    def filename_of(self, token_ids: Sequence[int], *, mm_spans: MediaSpans = ()) -> str:
+        return f"{self.key_of(token_ids, mm_spans=mm_spans)}.qkv"
 
-    def exists(self, token_ids: Sequence[int]) -> bool:
-        fname = self.filename_of(token_ids)
+    def exists(self, token_ids: Sequence[int], *, mm_spans: MediaSpans = ()) -> bool:
+        fname = self.filename_of(token_ids, mm_spans=mm_spans)
         if not self.root_dir.startswith("s3://"):
             return (Path(self.root_dir) / fname).is_file()
         return bool(self._source is not None and self._source.exists(fname))
 
-    def size(self, token_ids: Sequence[int]) -> int:
-        fname = self.filename_of(token_ids)
+    def size(self, token_ids: Sequence[int], *, mm_spans: MediaSpans = ()) -> int:
+        fname = self.filename_of(token_ids, mm_spans=mm_spans)
         if not self.root_dir.startswith("s3://"):
             p = Path(self.root_dir) / fname
             return p.stat().st_size if p.is_file() else 0
@@ -79,6 +83,8 @@ class QKV3Store:
             raise ValueError(
                 f"Expected 5D [L, 2, P, H_kv, D] KV tensor, got shape {tuple(kv_tensor.shape)}"
             )
+        if kv_tensor.shape[2] != len(token_ids) or kv_tensor.dtype != self.dtype:
+            raise ValueError("KV token count or dtype does not match the key")
         fname, nbytes = kv_store.dump_kv_tensor(
             torch,
             kv_tensor,
@@ -96,9 +102,10 @@ class QKV3Store:
         token_ids: Sequence[int],
         *,
         device: str | torch.device = "cpu",
+        mm_spans: MediaSpans = (),
     ) -> torch.Tensor | None:
         """Load and decode `[L, 2, P, H_kv, D]` KV tensor for `token_ids`, or None if absent."""
-        fname = self.filename_of(token_ids)
+        fname = self.filename_of(token_ids, mm_spans=mm_spans)
         if not self.root_dir.startswith("s3://"):
             p = Path(self.root_dir) / fname
             if not p.is_file():
@@ -115,7 +122,7 @@ class QKV3Store:
             return None
         out = kv_store.decode_qkv_file_bytes(torch, blob, device=device)
         if isinstance(out, list):
-            return out[0][1]
+            raise ValueError("Multi-group QKV3 requires kv_store.decode_qkv_file_bytes")
         return out
 
     def to_qcol2(
@@ -170,13 +177,15 @@ class QCOL2Dataset:
         idx = kv_columnar.open_columnar_index(root)
         if idx is None:
             raise FileNotFoundError(f"No valid QCOL1/QCOL2 manifest found at {root!r}")
+        if model and idx.model and idx.model != kv_store.salted_model_id(model, dtype):
+            raise ValueError(f"Model mismatch for QCOL2 store: {idx.model!r} vs {model!r}")
         return cls(idx, raw_model_name=model, dtype=dtype)
 
     @classmethod
     def write(
         cls,
         dst_dir: str | Path,
-        records: Sequence[tuple[Sequence[int], torch.Tensor]],
+        records: Iterable[tuple[Sequence[int], torch.Tensor]],
         *,
         model: str = "default",
         codec: str = "bf16zc",
@@ -186,51 +195,57 @@ class QCOL2Dataset:
         """Directly write `[(token_ids, kv_tensor [L, 2, P, H_kv, D]), ...]` into a `QCOL2` dataset
         in one pass (`0` intermediate `.qkv` files) via `ColumnarWriteThroughSpooler`.
         """
-        if not records:
-            raise ValueError("records must be non-empty to build a QCOL2Dataset")
+        if codec not in ("bf16", "bf16z", "bf16zc") or row_group_tokens <= 0:
+            raise ValueError("QCOL2 requires bf16, bf16z or bf16zc and a positive row group size")
         dst = str(dst_dir)
-        first_kv = records[0][1]
-        if first_kv.ndim != 5 or first_kv.shape[1] != 2:
-            raise ValueError(
-                f"Expected 5D [L, 2, P, H_kv, D] KV tensors, got {tuple(first_kv.shape)}"
-            )
-        layers, _, _, heads, dim = (int(x) for x in first_kv.shape)
-        dt = first_kv.dtype
-        salted = kv_store.salted_model_id(model, dt)
-        local_dir, s3_url, target_id = kv_store._resolve_dump_targets(dst)
-        if local_dir:
-            os.makedirs(local_dir, exist_ok=True)
-
-        ctx = config.activate() if config is not None else kv_columnar.contextlib.nullcontext()
+        ctx = config.activate() if config is not None else contextlib.nullcontext()
         with ctx:
-            spooler = kv_columnar.ColumnarWriteThroughSpooler(
-                torch,
-                target_id=f"{target_id}:{id(records)}",
-                local_dir=local_dir,
-                s3_url=s3_url,
-                model=salted,
-                codec=codec,
-                layers=layers,
-                heads=heads,
-                dim=dim,
-                rg_tokens=int(row_group_tokens),
-            )
-            for tok_ids, kv in records:
-                p_tok = int(kv.shape[2])
-                if p_tok != len(tok_ids):
-                    raise ValueError(
-                        f"Token count mismatch: len(token_ids)={len(tok_ids)} vs kv.shape[2]={p_tok}"
-                    )
-                stem = kv_store.key_of(list(tok_ids), salted)
-                raw_b = layers * 2 * p_tok * heads * dim * int(kv.element_size())
-                wait_s = spooler.try_claim(stem, raw_b)
-                if wait_s < 0.0:
-                    continue
-                host_kv = kv.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
-                spooler.enqueue(stem, p_tok, host_kv, None, raw_b)
-            spooler.finalize_and_upload()
-
-        return cls.open(local_dir or dst, model=model, dtype=dt)
+            local_dir, s3_url, target_id = kv_store._resolve_dump_targets(dst)
+            if local_dir:
+                os.makedirs(local_dir, exist_ok=True)
+                # Skipping existing keys while replacing the layer files loses the old rows.
+                if (Path(local_dir) / kv_columnar.MANIFEST_FILE).exists():
+                    raise FileExistsError(f"QCOL2 dataset already exists at {local_dir}")
+            spooler = None
+            salted = kv_store.salted_model_id(model, torch.bfloat16)
+            try:
+                for tok_ids, kv in records:
+                    if kv.ndim != 5 or kv.shape[1] != 2 or kv.dtype != torch.bfloat16:
+                        raise ValueError("QCOL2 requires BF16 [layers, 2, tokens, heads, dim]")
+                    p_tok = len(tok_ids)
+                    if p_tok == 0 or kv.shape[2] != p_tok:
+                        raise ValueError("KV token count must match the nonempty prefix")
+                    if spooler is None:
+                        layers, _, _, heads, dim = kv.shape
+                        spooler = kv_columnar.ColumnarWriteThroughSpooler(
+                            torch, target_id=f"{target_id}:{id(records)}",
+                            local_dir=local_dir, s3_url=s3_url, model=salted, codec=codec,
+                            layers=layers, heads=heads, dim=dim, rg_tokens=row_group_tokens,
+                        )
+                    if kv.shape != (layers, 2, p_tok, heads, dim):
+                        raise ValueError("Inconsistent QCOL2 layer or head geometry")
+                    stem = kv_store.key_of(list(tok_ids), salted)
+                    raw_bytes = kv.numel() * kv.element_size()
+                    if spooler.try_claim(stem, raw_bytes) >= 0:
+                        # Keep the source live only until the async D2H copy has been issued.
+                        event = None
+                        if kv.is_cuda:
+                            host = torch.empty(kv.shape, dtype=kv.dtype, pin_memory=True)
+                            host.copy_(kv.detach(), non_blocking=True)
+                            event = torch.cuda.current_stream(kv.device).record_event()
+                        else:
+                            host = kv.detach().cpu().contiguous()
+                        spooler.enqueue(stem, p_tok, host, event, raw_bytes)
+                        del host
+                    del kv
+                if spooler is None:
+                    raise ValueError("records must be non-empty to build a QCOL2Dataset")
+                spooler.finalize_and_upload()
+            except BaseException:
+                if spooler is not None:
+                    spooler.abort()
+                raise
+            return cls.open(local_dir or dst, model=model)
 
     @property
     def salted_model(self) -> str:
@@ -309,6 +324,7 @@ class QCOL2Dataset:
             "num_row_groups": self.num_row_groups,
             "total_tokens": tot_tok,
             "stored_bytes": tot_stored,
+            "aligned_layer_bytes": int(((self.index.offsets[:, :, 1] + 4095) // 4096 * 4096).sum()),
             "raw_bytes": tot_raw,
             "compression_ratio": round(tot_raw / max(1, tot_stored), 3),
         }

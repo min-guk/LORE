@@ -98,15 +98,19 @@ def verify_outputs(
     (when boolean/binary decisions are detected) plus zero missing/extra row IDs unless decisions
     themselves represent surviving SQL filter/join row sets.
     """
-    ref_map = dict(reference.items() if isinstance(reference, Mapping) else reference)
-    cand_map = dict(candidate.items() if isinstance(candidate, Mapping) else candidate)
+    if not 0 <= min_agreement <= 1 or not 0 <= min_positive_f1 <= 1:
+        raise ValueError("Agreement and positive F1 thresholds must be in [0, 1]")
+    ref_map = dict(reference)
+    cand_map = dict(candidate)
+    if len(ref_map) != len(reference) or len(cand_map) != len(candidate):
+        raise ValueError("Duplicate row IDs make output comparison ambiguous")
 
     ref_keys = list(ref_map.keys())
     cand_key_set = set(cand_map.keys())
     ref_key_set = set(ref_keys)
 
-    missing = [str(k) for k in ref_keys if k not in cand_key_set]
-    extra = [str(k) for k in cand_map.keys() if k not in ref_key_set]
+    missing = [k for k in ref_keys if k not in cand_key_set]
+    extra = [k for k in cand_map.keys() if k not in ref_key_set]
     common = [k for k in ref_keys if k in cand_key_set]
 
     flips: list[FlippedDecision] = []
@@ -114,7 +118,7 @@ def verify_outputs(
     pos_set = set(positive_labels)
 
     # Detect whether values are binary/boolean judgments for positive-pair F1 auditing
-    all_vals = [ref_map[k] for k in common] + [cand_map[k] for k in common]
+    all_vals = list(ref_map.values()) + list(cand_map.values())
     is_binary = bool(all_vals) and all(
         isinstance(v, bool)
         or v in (0, 1)
@@ -170,8 +174,8 @@ def verify_outputs(
         total_reference_rows=len(ref_map),
         total_candidate_rows=len(cand_map),
         matched_row_ids=len(common),
-        missing_row_ids=missing,
-        extra_row_ids=extra,
+        missing_row_ids=list(map(str, missing)),
+        extra_row_ids=list(map(str, extra)),
         agreement_rate=round(agreement, 6),
         positive_precision=round(prec, 6) if prec is not None else None,
         positive_recall=round(rec, 6) if rec is not None else None,

@@ -10,12 +10,12 @@ from pathlib import Path
 import lore
 from lore.audit import explain_batch_plan, verify_outputs
 from lore.planner import DocumentCostSpec, HardwareProfile, LOREPlanner, StorageTierProfile
-from lore.sglang.hicache import build_sglang_hicache_args
 from lore.vllm.plugin import build_lore_kv_transfer_config
 
 
 def _cmd_info(_args: argparse.Namespace) -> int:
     import torch
+    from lore.sglang.hicache import build_sglang_hicache_args
 
     info = {
         "package": "lore-kv",
@@ -96,9 +96,17 @@ def _cmd_explain(args: argparse.Namespace) -> int:
     return 0
 
 
+def _read_report(path: str):
+    def unique(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError(f"Duplicate JSON key in {path}")
+        return dict(pairs)
+    return json.loads(Path(path).read_text(), object_pairs_hook=unique)
+
+
 def _cmd_verify(args: argparse.Namespace) -> int:
-    ref_raw = json.loads(Path(args.reference).read_text())
-    cand_raw = json.loads(Path(args.candidate).read_text())
+    ref_raw = _read_report(args.reference)
+    cand_raw = _read_report(args.candidate)
     report = verify_outputs(
         ref_raw,
         cand_raw,
@@ -192,17 +200,21 @@ def _cmd_demo(_args: argparse.Namespace) -> int:
         engine = CLOREEngine(pipe)
         ds = engine.materialize(corpus, td, codec="bf16zc", row_group_tokens=64)
         clore_out = engine.execute(corpus, queries, candidate_token_ids=[1, 2])
-        ref_preds = {
-            f"doc_{i}": int(pipe.forward_full_sequence(corpus[i] + queries[i][0], candidate_token_ids=[1, 2]).argmax().item()) == 0
-            for i in range(8)
-        }
+        ref_logits = torch.stack([
+            pipe.forward_full_sequence(doc + suffix[0], candidate_token_ids=[1, 2])
+            for doc, suffix in zip(corpus, queries)
+        ])
+        max_error = (ref_logits - clore_out.logits).abs().max().item()
+        ref_preds = {f"doc_{i}": pred == 0 for i, pred in enumerate(ref_logits.argmax(-1).tolist())}
         cand_preds = {f"doc_{i}": (clore_out.predictions[i] == 0) for i in range(8)}
         print(f"  • QCOL2 stored={ds.summary()['stored_bytes']} B ({ds.summary()['compression_ratio']}x), "
-              f"2-layer CLORE max logit diff vs full recompute verified!")
+              f"max absolute logit difference vs recompute={max_error:.6f}")
 
         print("\n[3/4] Output Equivalence Audit (`lore verify`):")
-        report = verify_outputs(ref_preds, cand_preds)
+        report = verify_outputs(ref_preds, cand_preds, min_agreement=1.0, min_positive_f1=1.0)
         print(report.format_text())
+        if not report.passed or not torch.isfinite(clore_out.logits).all():
+            return 1
 
         print("\n[4/4] DuckDB SQL (`LORESQLSession`) wired directly to `CLOREEngine`:")
         clore_backend = CLORESemanticBackend(
@@ -244,15 +256,29 @@ def main(argv: list[str] | None = None) -> int:
     p_ver.add_argument("--min-f1", type=float, default=0.98)
     p_ver.add_argument("--json", action="store_true")
 
+    p_cmp = sub.add_parser("compare", help="Compare matched, repeated inference measurements")
+    p_cmp.add_argument("reference")
+    p_cmp.add_argument("candidate")
+
     args = parser.parse_args(argv)
+    if args.cmd in {"compare", "verify"}:
+        from lore.audit.parity import compare_runs
+
+        try:
+            if args.cmd == "verify":
+                return _cmd_verify(args)
+            comparison = compare_runs(_read_report(args.reference), _read_report(args.candidate))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            print(f"Invalid input: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(comparison, indent=2, allow_nan=False))
+        return 0 if comparison["passed"] else 1
     if args.cmd == "codecs":
         return _cmd_codecs(args)
     if args.cmd == "demo":
         return _cmd_demo(args)
     if args.cmd == "explain":
         return _cmd_explain(args)
-    if args.cmd == "verify":
-        return _cmd_verify(args)
     return _cmd_info(args)
 
 

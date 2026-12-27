@@ -471,21 +471,26 @@ def get_nvcomp_ans_api() -> dict[str, Any] | None:
     with _NVCOMP_LOCK:
         if _LIBNVCOMP_API is not None:
             return _LIBNVCOMP_API
-        env_lib = os.environ.get("QUAIL_NVCOMP_LIB", "").strip()
+        env_lib = (
+            os.environ.get("LORE_NVCOMP_LIB", "").strip()
+            or os.environ.get("QUAIL_NVCOMP_LIB", "").strip()
+        )
         candidates: list[Path] = []
         if env_lib:
             candidates.append(Path(env_lib))
-        candidates.extend([
-            Path(sys.prefix) / "lib/python3.12/site-packages/nvidia/libnvcomp/lib64/libnvcomp.so.6",
-            Path(sys.prefix) / "lib/python3.11/site-packages/nvidia/libnvcomp/lib64/libnvcomp.so.6",
-            Path(sys.prefix) / "lib/python3.10/site-packages/nvidia/libnvcomp/lib64/libnvcomp.so.6",
-        ])
-        uv_glob = sorted(
-            Path.home().glob(".cache/uv/archive-v0/*/nvidia/libnvcomp/lib64/libnvcomp.so.6"),
-            key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
-            reverse=True,
-        )
-        candidates.extend(uv_glob)
+        for base_p in (Path(sys.prefix), Path(sys.base_prefix)):
+            for pyver in ("python3.12", "python3.11", "python3.10", "python3.13"):
+                for sub in ("lib64/libnvcomp.so.6", "lib/libnvcomp.so.6", "lib64/libnvcomp.so", "lib/libnvcomp.so"):
+                    candidates.append(base_p / "lib" / pyver / "site-packages/nvidia/libnvcomp" / sub)
+                    candidates.append(base_p / "lib" / pyver / "site-packages/nvidia/nvcomp" / sub)
+        for cache_root in (Path.home() / ".cache/uv/archive-v0", Path("/mydata/uv-cache/archive-v0")):
+            if cache_root.exists():
+                uv_glob = sorted(
+                    cache_root.glob("*/nvidia/*nvcomp*/lib*/libnvcomp.so*"),
+                    key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+                    reverse=True,
+                )
+                candidates.extend(uv_glob)
         lib_path = next((str(p) for p in candidates if p.is_file()), "libnvcomp.so.6")
         try:
             lib = C.CDLL(lib_path)
