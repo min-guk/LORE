@@ -34,6 +34,17 @@ def tokenize(rows, tokenizer):
 
     groups = []
     for row in rows:
+        if row.get("prompt_format") == "quail-qwen3":
+            # Quail's LoweredPrompt and the corpus encode these pieces
+            # separately. Joining the strings can change boundary token IDs.
+            doc = [i for part in row["prefix_parts"] for i in ids(part)]
+            tails = [[i for part in parts for i in ids(part)] for parts in row["suffix_parts"]]
+            if not doc or not tails or not all(tails):
+                raise ValueError("Incomplete Quail prompt")
+            groups.append((doc, tails))
+            continue
+        if row.get("prompt_format", "raw") != "raw":
+            raise ValueError("Unknown prompt format")
         doc = ids(row["prefix"])
         prompts = [ids(row["prefix"] + tail) for tail in row["suffixes"]]
         if not prompts:
@@ -204,6 +215,7 @@ def main():
     for f in a.input:
         rows = json.loads(f.read_text())
         query, = {r["query"] for r in rows}
+        prompt_format, = {r.get("prompt_format", "raw") for r in rows}
         if not query or Path(query).name != query or query in (".", ".."):
             raise ValueError("Invalid query directory")
         groups = tokenize(rows, tok)
@@ -211,7 +223,8 @@ def main():
         root = a.store / query
         if a.mode == "build" and root.exists():
             raise FileExistsError(f"Choose a new store for {query}")
-        case = dict(query=query, documents=len(groups), calls=sum(len(t) for _, t in groups),
+        case = dict(query=query, prompt_format=prompt_format,
+                    documents=len(groups), calls=sum(len(t) for _, t in groups),
                     prefix_tokens=sum(len(d) for d, _ in groups),
                     suffix_tokens=sum(len(t) for _, g in groups for t in g),
                     longest_prompt=max(len(d)+len(t) for d, g in groups for t in g),

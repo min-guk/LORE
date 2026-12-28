@@ -1,0 +1,62 @@
+{
+  "kind": "hf_full_prompt",
+  "revision": "1cfa9a7208912126459214e8b04321603b3df60c",
+  "answer_ids": [
+    2514,
+    3007,
+    3557,
+    4049,
+    7833,
+    8214,
+    20611,
+    30351
+  ],
+  "positive_indices": [
+    0,
+    1,
+    5,
+    6
+  ],
+  "cases": [
+    {
+      "query": "SUPPORT-1",
+      "input_sha256": "e4f490238e838983a75ed908b3564b4a9d73cb5b5842f08062ff781d9b99e919",
+      "calls": 900,
+      "hf_output_sha256": "069e16dcd40f62431a59ccf698ef69e2eb9451c13ace0cc7b19ca7c6acb4e974",
+      "standalone_output_sha256": "5e79c202aa8b536db479f4735e3a9a0f5cb0ff8702b76195ad864c7a8e1448ae",
+      "hf_positive": 75,
+      "standalone_positive": 73,
+      "disagreement": 2,
+      "agreement": 0.9977777777777778,
+      "max_abs_hf_margin_on_disagreement": 1.125
+    },
+    {
+      "query": "SUPPORT-2",
+      "input_sha256": "d6ae6186587a231708b237ced256759b0f57effc24a4de21cc2870048d9f1745",
+      "calls": 772,
+      "hf_output_sha256": "1a859d28cf99b9fea67240cc6eca5d495dfd199469b133ad33fb560f6f040748",
+      "standalone_output_sha256": "d2b497432f4edf4a19cb30dc8f2a44f22fbc30fba2757f2f15223756521a0136",
+      "hf_positive": 125,
+      "standalone_positive": 114,
+      "disagreement": 13,
+      "agreement": 0.9831606217616581,
+      "max_abs_hf_margin_on_disagreement": 1.0
+    },
+    {
+      "query": "CUAD-5",
+      "input_sha256": "c5be22bfd71c7cda250ca1670b49b3fbf0274b420be5d5360fc6256dfbc09323",
+      "calls": 45,
+      "hf_output_sha256": "d04362a8aedb1e58f47f12852d6141e076d323bac2d27f859ecda13e65ba3395",
+      "standalone_output_sha256": "18696742b159ccdecdce90a7cabd47f63a3a11d2ff879607748494d175220dc9",
+      "hf_positive": 4,
+      "standalone_positive": 3,
+      "disagreement": 1,
+      "agreement": 0.9777777777777777,
+      "max_abs_hf_margin_on_disagreement": 0.125
+    }
+  ],
+  "gpu": "NVIDIA RTX A5000",
+  "model_dtype": "torch.bfloat16",
+  "torch": "2.13.0+cu130",
+  "exact_decisions": false
+}

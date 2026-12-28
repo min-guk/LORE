@@ -70,7 +70,10 @@ def compare(ref, cand, queries):
     conditions = _check_conditions(ref, cand, queries)
     results = []
     for a, b in zip(ref["cases"], cand["cases"], strict=True):
-        row = {}
+        fmt = a.get("prompt_format", "raw")
+        if fmt != b.get("prompt_format", "raw") or fmt not in {"raw", "quail-qwen3"}:
+            raise ValueError("Missing or mismatched prompt format")
+        row = {"prompt_format": fmt}
         for k in ("query", "documents", "calls", "batches", "prefix_tokens", "suffix_tokens",
                   "longest_prompt", "store_bytes", "input_sha256", "manifest_sha256", "store_signature"):
             if (a[k] != b[k] or not a[k] or (k not in {"query", "store_signature"}
@@ -96,20 +99,52 @@ def compare(ref, cand, queries):
     return dict(conditions=conditions, cases=results, passed=all(r["passed"] for r in results))
 
 
+def compare_orders(ref, cand, cand_first, ref_last, queries):
+    """Pool equal-sized AB and BA runs and retain failures in either individual order."""
+    ab = compare(ref, cand, queries)
+    ba = compare(ref_last, cand_first, queries)
+    if ab["conditions"] != ba["conditions"]:
+        raise ValueError("Different conditions between execution orders")
+
+    def combine(x, y):
+        cases = []
+        for old, new in zip(x["cases"], y["cases"], strict=True):
+            for k in ("prompt_format", "input_sha256", "manifest_sha256", "store_signature",
+                      "calls", "batches", "documents", "prefix_tokens", "suffix_tokens",
+                      "store_bytes", "longest_prompt", "decisions"):
+                if old.get(k) != new.get(k):
+                    raise ValueError(f"{old['query']}: {k} changed between orders")
+            if old["runs"] == new["runs"]:
+                raise ValueError("Identical samples cannot serve as an independent second run")
+            cases.append(dict(old, runs=old["runs"] + new["runs"]))
+        return dict(x, cases=cases, repeat=x["repeat"] + y["repeat"])
+
+    pooled = compare(combine(ref, ref_last), combine(cand, cand_first), queries)
+    pooled["pooled_passed"] = pooled["passed"]
+    pooled["passed"] &= ab["passed"] and ba["passed"]
+    pooled["orders"] = {"reference_first": ab, "standalone_first": ba}
+    return pooled
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("reference", type=Path)
     p.add_argument("standalone", type=Path)
+    p.add_argument("--reverse", nargs=2, type=Path, metavar=("STANDALONE", "REFERENCE"),
+                   help="Include a second pair measured in reverse order")
     p.add_argument("--queries", nargs="+", required=True)
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()
-    data = compare(json.loads(args.reference.read_text()), json.loads(args.standalone.read_text()),
-                   args.queries)
+    reports = [json.loads(path.read_text()) for path in
+               (args.reference, args.standalone, *(args.reverse or []))]
+    data = (compare_orders if args.reverse else compare)(*reports, queries=args.queries)
     with args.out.open("x") as stream:
         json.dump(data, stream, indent=2, allow_nan=False)
         stream.write("\n")
     for row in data["cases"]:
         print(row["query"], f"{row['median_change_pct']:+.2f}%", row["checks"])
+    if args.reverse:
+        print("Order-specific checks", {k: v["passed"] for k, v in data["orders"].items()})
     return 0 if data["passed"] else 1
 
 

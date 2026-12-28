@@ -2,7 +2,7 @@
 
 LORE plans reuse of transformer KV states across a batch. The standalone CLORE executor reads layer-major QCOL2 prefixes and combines them with suffix attention. The planner, tensor stores and text executor can be used without installing Quail, vLLM or SGLang.
 
-**Validation status.** This branch includes CPU regression tests, a local Hugging Face checkpoint check and workload replays. The H100 and A100 paper runs have no matched standalone performance results yet. See [the experiment matrix and reproduction guide](docs/paper-parity.ko.md) and [the archive inventory](docs/validation/inventory.json).
+**Validation status.** [The A5000 report](docs/a5000.ko.md) compares Quail and standalone QCOL2 inference on three QUAIL-B queries, including a separate check against labeled rows and Hugging Face recomputation. The H100 and A100 paper runs still need matched standalone measurements. See [the experiment matrix and reproduction guide](docs/paper-parity.ko.md) and [the archive inventory](docs/validation/inventory.json).
 
 ## Getting started
 
