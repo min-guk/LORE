@@ -1,0 +1,87 @@
+{
+  "kind": "synthetic",
+  "model": "Qwen/Qwen3-8B",
+  "codec": "bf16z",
+  "dtype": "torch.bfloat16",
+  "fp8_weights": false,
+  "worker_devices": [
+    "cuda:0",
+    "cuda:1"
+  ],
+  "distinct_cuda_devices": 2,
+  "multi_gpu": true,
+  "arena_limit_is_simulated": true,
+  "Q1_e2e_and_fidelity": {
+    "num_docs": 24,
+    "materialize_s": 1.1633,
+    "qcol2_file_count": 38,
+    "expected_l_plus_2_files": 38,
+    "range_gets": 36,
+    "max_logit_diff_vs_recompute": 0.0625,
+    "wall_s": 2.4358
+  },
+  "Q2_Q3_hbm_cliff_and_aliasing": {
+    "tight_arena_pages": 8,
+    "paged_full_corpus_oom": true,
+    "clore_2layer_succeeded": true,
+    "clore_window_slots": 2,
+    "clore_pingpong_bytes": 12206080,
+    "exact_prediction_match": true
+  },
+  "Q4_mechanisms_join_and_hoist": {
+    "join_pairs": 64,
+    "l0_hoisted_batches": 1,
+    "max_join_logit_diff": 0.0625,
+    "wall_s": 0.0974
+  },
+  "Q5_hybrid_4quadrant_and_paged_restore": {
+    "selective_docs": 3,
+    "coarse_rg_decoded_tokens": 377,
+    "per_doc_qcol_decoded_tokens": 188,
+    "selective_decode_amp_reduction": 2.005,
+    "qcol_to_paged_restored_docs": 3,
+    "qcol_to_paged_tokens": 188
+  },
+  "Q6_stretto_5query_hbm_slab_cache": {
+    "cumulative_hbm_slab_hits_q1_to_q5": [
+      0,
+      432,
+      864,
+      1296,
+      1728
+    ],
+    "loaded_bytes_q1_to_q5": [
+      154010384,
+      0,
+      0,
+      0,
+      0
+    ],
+    "logits_equal_to_uncached": true
+  },
+  "Q7A_pilot_crc_layer_early_exit": {
+    "pilot_docs": 8,
+    "exited_queries": 9,
+    "saved_doc_layers": 324,
+    "saved_storage_bytes": 3161792
+  },
+  "Q7B_bit_exact_decode_and_sql_pushdown": {
+    "decode_tokens": 6,
+    "col_ar_sweep0_exact_vs_recompute": true,
+    "col_ar_all_tokens_exact_vs_recompute": true,
+    "self_spec_bit_exact": true,
+    "trie_classify_bit_exact": true,
+    "predicate_short_circuit_sweeps": 2,
+    "full_ar_sweeps": 6
+  },
+  "Q7C_standalone_multigpu_mg_and_pp": {
+    "workers": 2,
+    "mg_rg_lpt_read_amplification": 1.0,
+    "mg_p2p_kv_bytes": 0,
+    "filter_to_decode_survivors": 12,
+    "filter_to_decode_p2p_kv_bytes": 0,
+    "pp_prefill_docs": 4,
+    "pp_ar_decode_bit_exact": true,
+    "pp_p2p_kv_bytes": 0
+  }
+}

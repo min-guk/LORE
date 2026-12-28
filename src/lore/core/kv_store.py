@@ -6649,6 +6649,8 @@ class QcolRollingDocSource:
 # with ANS-class GPU speed, letting one stored format offload decode to idle CPU
 # cores whenever GPU compute saturates.
 _NVCOMP = {}
+_NVCOMP_LOCK = threading.Lock()
+_NVCOMP_ALLOC_SET = False
 PIECE_BYTES = (
     256 << 20
 )  # nvCOMP encodes the high-byte plane in pieces of this many bytes
@@ -6658,33 +6660,48 @@ class _TorchBuffer:
     """nvCOMP device memory from torch's caching allocator (stream-ordered frees)."""
 
     def __init__(self, torch, nbytes):
-        self.tensor = torch.empty(max(nbytes, 1), dtype=torch.uint8, device="cuda")
+        dev = torch.device("cuda", torch.cuda.current_device())
+        self.tensor = torch.empty(max(nbytes, 1), dtype=torch.uint8, device=dev)
         self.ptr = self.tensor.data_ptr()
 
 
 def _nvcomp_codec(torch):
-    """An nvCOMP codec on torch's current CUDA stream, with torch-owned memory."""
+    """An nvCOMP codec on torch's current CUDA device & stream, with torch-owned memory."""
     import nvidia.nvcomp as nv
 
     algorithm = lore_env("QUAIL_KV_ZALGO", "ANS")
-    stream = torch.cuda.current_stream().cuda_stream
-    if not _NVCOMP:
-        import atexit
+    dev_idx = int(torch.cuda.current_device())
+    stream = torch.cuda.current_stream(dev_idx).cuda_stream
+    key = (algorithm, dev_idx, stream)
+    hit = _NVCOMP.get(key)
+    if hit is not None:
+        return nv, hit
+    with _NVCOMP_LOCK:
+        global _NVCOMP_ALLOC_SET
+        if not _NVCOMP_ALLOC_SET:
+            import atexit
 
-        nv.set_device_allocator(lambda nbytes, _stream: _TorchBuffer(torch, nbytes))
+            nv.set_device_allocator(lambda nbytes, _stream: _TorchBuffer(torch, nbytes))
+            _NVCOMP_ALLOC_SET = True
 
-        def _cleanup_nvcomp() -> None:
-            _NVCOMP.clear()
-            _DECOMPRESS_CONFIGS.clear()
-            try:
-                nv.set_device_allocator(None)
-            except Exception:
-                pass
+            def _cleanup_nvcomp() -> None:
+                global _NVCOMP_ALLOC_SET
+                with _NVCOMP_LOCK:
+                    _NVCOMP.clear()
+                    _DECOMPRESS_CONFIGS.clear()
+                    _DECOMPRESS_BATCH_CONFIGS.clear()
+                    _NVCOMP_ALLOC_SET = False
+                    try:
+                        nv.set_device_allocator(None)
+                    except Exception:
+                        pass
 
-        atexit.register(_cleanup_nvcomp)
-    if (algorithm, stream) not in _NVCOMP:
-        _NVCOMP[(algorithm, stream)] = nv.Codec(algorithm=algorithm, cuda_stream=stream)
-    return nv, _NVCOMP[(algorithm, stream)]
+            atexit.register(_cleanup_nvcomp)
+        codec = _NVCOMP.get(key)
+        if codec is None:
+            codec = nv.Codec(algorithm=algorithm, cuda_stream=stream)
+            _NVCOMP[key] = codec
+        return nv, codec
 
 
 _DECOMPRESS_CONFIGS = {}
@@ -6708,24 +6725,30 @@ def sync_free() -> bool:
 def _decompress_config(codec, size):
     """A header-free DecompressConfig for pieces of `size` uncompressed bytes."""
     key = (id(codec), size)
-    if key not in _DECOMPRESS_CONFIGS:
-        _DECOMPRESS_CONFIGS[key] = codec.decompression_config(
-            codec.compression_config(size))
-    return _DECOMPRESS_CONFIGS[key]
+    hit = _DECOMPRESS_CONFIGS.get(key)
+    if hit is not None:
+        return hit
+    with _NVCOMP_LOCK:
+        hit = _DECOMPRESS_CONFIGS.get(key)
+        if hit is None:
+            hit = codec.decompression_config(codec.compression_config(size))
+            _DECOMPRESS_CONFIGS[key] = hit
+        return hit
 
 
 def _decompress_config_batch(codec, sizes):
     """A header-free Batched DecompressConfig for a list of uncompressed piece sizes."""
     key = (id(codec), tuple(sizes))
-    hit = _DECOMPRESS_BATCH_CONFIGS.get(key)
-    if hit is not None:
-        _DECOMPRESS_BATCH_CONFIGS.move_to_end(key)
-        return hit
-    cfg = codec.decompression_config(codec.compression_config(list(sizes)))
-    _DECOMPRESS_BATCH_CONFIGS[key] = cfg
-    while len(_DECOMPRESS_BATCH_CONFIGS) > 256:
-        _DECOMPRESS_BATCH_CONFIGS.popitem(last=False)
-    return cfg
+    with _NVCOMP_LOCK:
+        hit = _DECOMPRESS_BATCH_CONFIGS.get(key)
+        if hit is not None:
+            _DECOMPRESS_BATCH_CONFIGS.move_to_end(key)
+            return hit
+        cfg = codec.decompression_config(codec.compression_config(list(sizes)))
+        _DECOMPRESS_BATCH_CONFIGS[key] = cfg
+        while len(_DECOMPRESS_BATCH_CONFIGS) > 256:
+            _DECOMPRESS_BATCH_CONFIGS.popitem(last=False)
+        return cfg
 
 
 def _pad16(n):

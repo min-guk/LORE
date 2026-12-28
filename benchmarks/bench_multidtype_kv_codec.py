@@ -522,7 +522,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--stats-json",
-        default="/users/Minguk/VLDB-Paper-KVReuse/data/bf16_exact_29b_stats.json",
+        default=str(Path(__file__).resolve().parent / "data/bf16_exact_29b_stats.json"),
     )
     parser.add_argument(
         "--models-dir",

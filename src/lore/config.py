@@ -146,6 +146,9 @@ class LOREConfig:
 
     def to_env_overrides(self) -> dict[str, str]:
         """Project typed settings onto internal scoped `LORE_KV_*` keys (no `os.environ` mutation)."""
+        cached = getattr(self, "_env_cache", None)
+        if cached is not None:
+            return cached
         env: dict[str, str] = {
             "LORE_KV_CODEC": self.storage.codec,
             "LORE_KV_PLAN": self.planner.mode,
@@ -187,6 +190,7 @@ class LOREConfig:
             env["LORE_KV_COL_HBM_CACHE_GB"] = str(self.clore.hbm_cache_gb)
         if self.model_spec:
             env["LORE_VLLM_MODEL_SPEC"] = self.model_spec
+        object.__setattr__(self, "_env_cache", env)
         return env
 
     @contextlib.contextmanager

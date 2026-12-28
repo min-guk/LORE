@@ -172,7 +172,7 @@ def capture_real_qwen35_gdn(dev: torch.device) -> torch.Tensor:
     snap = resolve_local_hf_snapshot("Qwen/Qwen3.5-4B")
     if snap is not None:
         from transformers import AutoModelForCausalLM, AutoTokenizer
-        from bench.verify_h100_live_models_multidtype import extract_cache_tensors
+        from benchmarks.verify_h100_live_models_multidtype import extract_cache_tensors
 
         tok = AutoTokenizer.from_pretrained(snap, local_files_only=True)
         mdl = AutoModelForCausalLM.from_pretrained(

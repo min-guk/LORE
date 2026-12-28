@@ -164,6 +164,11 @@ class QCOL2Dataset:
         self.source = index.source
         self._raw_model = raw_model_name
         self._dtype = dtype
+        self._salted_model = (
+            str(index.model)
+            if index.model
+            else kv_store.salted_model_id(raw_model_name or "default", dtype)
+        )
 
     @classmethod
     def open(
@@ -249,9 +254,7 @@ class QCOL2Dataset:
 
     @property
     def salted_model(self) -> str:
-        if self.index.model:
-            return str(self.index.model)
-        return kv_store.salted_model_id(self._raw_model or "default", self._dtype)
+        return self._salted_model
 
     @property
     def num_documents(self) -> int:
@@ -278,14 +281,25 @@ class QCOL2Dataset:
         return str(self.index.codec)
 
     def key_of(self, token_ids: Sequence[int]) -> str:
-        k_salted = kv_store.key_of(list(token_ids), self.salted_model)
-        if self.index.has_key(k_salted):
+        toks = token_ids if isinstance(token_ids, list) else list(token_ids)
+        k_salted = kv_store.key_of(toks, self._salted_model)
+        if k_salted in self.index.key_to_doc:
             return k_salted
         if self._raw_model is not None:
-            k_raw = kv_store.key_of(list(token_ids), self._raw_model)
-            if self.index.has_key(k_raw):
+            k_raw = kv_store.key_of(toks, self._raw_model)
+            if k_raw in self.index.key_to_doc:
                 return k_raw
         return k_salted
+
+    def lookup_doc_index(self, token_ids: Sequence[int]) -> int | None:
+        toks = token_ids if isinstance(token_ids, list) else list(token_ids)
+        key_to_doc = self.index.key_to_doc
+        d_idx = key_to_doc.get(kv_store.key_of(toks, self._salted_model))
+        if d_idx is not None:
+            return d_idx
+        if self._raw_model is not None:
+            return key_to_doc.get(kv_store.key_of(toks, self._raw_model))
+        return None
 
     def has(self, token_ids: Sequence[int]) -> bool:
         return bool(self.index.has_key(self.key_of(token_ids)))

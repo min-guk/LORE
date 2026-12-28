@@ -1,0 +1,828 @@
+{
+  "conditions": {
+    "kind": "qcol2_stage",
+    "revision": "1cfa9a7208912126459214e8b04321603b3df60c",
+    "gpu": "NVIDIA RTX A5000",
+    "cuda": "13.0",
+    "torch": "2.13.0+cu130",
+    "vllm": "0.29.0",
+    "loader": "vllm",
+    "codec": "bf16",
+    "row_group": 4096,
+    "suffix_budget": 12288,
+    "batch_invariant": "1",
+    "answer_ids": [
+      2514,
+      3007,
+      3557,
+      4049,
+      7833,
+      8214,
+      20611,
+      30351
+    ],
+    "positive_indices": [
+      0,
+      1,
+      5,
+      6
+    ],
+    "warmup": 1,
+    "repeat": 6,
+    "driver_sha256": "9fb02bdb8d9bbc8afc6834267257c89b1cc36878dec0699d944cf4bed47c995f",
+    "config_sha256": "8ba006f74fecfaaeb392872a60f4a480e7ec9860153d2e1b769ec81f9a147f8a",
+    "hbm_period_ms": 10,
+    "storage_device": 241,
+    "device_sha256": "41e4a7e67d2812574df7d000e7385517bf081dc70c5c5fbcec36ae09a49f061e"
+  },
+  "cases": [
+    {
+      "prompt_format": "quail-qwen3",
+      "query": "SUPPORT-1",
+      "documents": 787,
+      "calls": 900,
+      "batches": 6,
+      "prefix_tokens": 34219,
+      "suffix_tokens": 68400,
+      "longest_prompt": 163,
+      "store_bytes": 5045865020,
+      "input_sha256": "e4f490238e838983a75ed908b3564b4a9d73cb5b5842f08062ff781d9b99e919",
+      "manifest_sha256": "78933a1d065ba9234d50f9332ec48c2349537779e46d5f30668eea9c15973a7e",
+      "store_signature": "e1f9f3cb482c6b0f5aa8334ce3691dce74cd5e129ff34aeffd4228d080bcdf70",
+      "reference": {
+        "seconds": [
+          6.9072511391714215,
+          6.974754944443703,
+          7.0075021116063,
+          6.923073058947921,
+          6.965349211357534,
+          7.044673787429929
+        ],
+        "median_s": 6.970052077900618,
+        "p95_s": 7.044673787429929,
+        "peak_allocated_bytes": 9381279232,
+        "peak_device_bytes": 10939465728,
+        "device_samples": [
+          682,
+          687,
+          694,
+          683,
+          689,
+          697
+        ],
+        "positives": 73,
+        "output_sha256": "5e79c202aa8b536db479f4735e3a9a0f5cb0ff8702b76195ad864c7a8e1448ae",
+        "logits_sha256": [
+          "f0d6635bfd15e92231c55815a7ff8703e2f3b255d670d0f84d0301ee423ee16e"
+        ],
+        "loaded_bytes": [
+          9714401280
+        ]
+      },
+      "standalone": {
+        "seconds": [
+          6.911134157329798,
+          6.968790407292545,
+          7.0118772415444255,
+          6.913372812792659,
+          6.959129822440445,
+          7.035720854066312
+        ],
+        "median_s": 6.963960114866495,
+        "p95_s": 7.035720854066312,
+        "peak_allocated_bytes": 9192056320,
+        "peak_device_bytes": 10681516032,
+        "device_samples": [
+          684,
+          690,
+          691,
+          682,
+          687,
+          693
+        ],
+        "positives": 73,
+        "output_sha256": "5e79c202aa8b536db479f4735e3a9a0f5cb0ff8702b76195ad864c7a8e1448ae",
+        "logits_sha256": [
+          "f0d6635bfd15e92231c55815a7ff8703e2f3b255d670d0f84d0301ee423ee16e"
+        ],
+        "loaded_bytes": [
+          9714401280
+        ]
+      },
+      "checks": {
+        "decisions_equal": true,
+        "logits_equal": true,
+        "reads_equal": true,
+        "median_no_slower": true,
+        "p95_no_slower": true,
+        "peak_allocation_no_larger": true,
+        "peak_device_no_larger": true
+      },
+      "passed": true,
+      "flips": 0,
+      "median_change_pct": -0.08740197298436891
+    },
+    {
+      "prompt_format": "quail-qwen3",
+      "query": "SUPPORT-2",
+      "documents": 741,
+      "calls": 772,
+      "batches": 8,
+      "prefix_tokens": 89182,
+      "suffix_tokens": 91125,
+      "longest_prompt": 592,
+      "store_bytes": 13150501338,
+      "input_sha256": "d6ae6186587a231708b237ced256759b0f57effc24a4de21cc2870048d9f1745",
+      "manifest_sha256": "3f82e5225202cb15d7d32ef137635af46591a76a758093a041db8c840b57a64b",
+      "store_signature": "fabc95511ffd310c7c5e41f43d50611ddda07099f2eacd82b1dfd8ba72963a05",
+      "reference": {
+        "seconds": [
+          9.536802165210247,
+          9.607307936996222,
+          9.681743712164462,
+          9.586616052314639,
+          9.656521372497082,
+          9.716030460782349
+        ],
+        "median_s": 9.631914654746652,
+        "p95_s": 9.716030460782349,
+        "peak_allocated_bytes": 9541879296,
+        "peak_device_bytes": 11191123968,
+        "device_samples": [
+          940,
+          951,
+          958,
+          949,
+          952,
+          962
+        ],
+        "positives": 114,
+        "output_sha256": "d2b497432f4edf4a19cb30dc8f2a44f22fbc30fba2757f2f15223756521a0136",
+        "logits_sha256": [
+          "f34fab7b5d4f7c6fd4fa9b0b9321999b66ef6348362d684685f5db51411ea5b3"
+        ],
+        "loaded_bytes": [
+          20977090560
+        ]
+      },
+      "standalone": {
+        "seconds": [
+          9.531841202639043,
+          9.609541778452694,
+          9.678910477086902,
+          9.576006374321878,
+          9.632065780460835,
+          9.685583779588342
+        ],
+        "median_s": 9.620803779456764,
+        "p95_s": 9.685583779588342,
+        "peak_allocated_bytes": 9352011264,
+        "peak_device_bytes": 10933174272,
+        "device_samples": [
+          941,
+          947,
+          956,
+          947,
+          953,
+          958
+        ],
+        "positives": 114,
+        "output_sha256": "d2b497432f4edf4a19cb30dc8f2a44f22fbc30fba2757f2f15223756521a0136",
+        "logits_sha256": [
+          "f34fab7b5d4f7c6fd4fa9b0b9321999b66ef6348362d684685f5db51411ea5b3"
+        ],
+        "loaded_bytes": [
+          20977090560
+        ]
+      },
+      "checks": {
+        "decisions_equal": true,
+        "logits_equal": true,
+        "reads_equal": true,
+        "median_no_slower": true,
+        "p95_no_slower": true,
+        "peak_allocation_no_larger": true,
+        "peak_device_no_larger": true
+      },
+      "passed": true,
+      "flips": 0,
+      "median_change_pct": -0.11535479380947455
+    },
+    {
+      "prompt_format": "quail-qwen3",
+      "query": "CUAD-5",
+      "documents": 45,
+      "calls": 45,
+      "batches": 3,
+      "prefix_tokens": 333361,
+      "suffix_tokens": 2115,
+      "longest_prompt": 23699,
+      "store_bytes": 49156131631,
+      "input_sha256": "c5be22bfd71c7cda250ca1670b49b3fbf0274b420be5d5360fc6256dfbc09323",
+      "manifest_sha256": "2dfa8e74a845b35522991dc137aa980e7a83adaf3f1b4cb1b3739251ce4a3398",
+      "store_signature": "57e2dfee8d56ff84454d03dfa3a39bb9b4ee882ef0bafb4dafadc2664b1b67c0",
+      "reference": {
+        "seconds": [
+          2.356891481205821,
+          2.3034569937735796,
+          2.287294901907444,
+          2.362355406396091,
+          2.3897677771747112,
+          2.3789950627833605
+        ],
+        "median_s": 2.359623443800956,
+        "p95_s": 2.3897677771747112,
+        "peak_allocated_bytes": 10496606720,
+        "peak_device_bytes": 14768865280,
+        "device_samples": [
+          230,
+          224,
+          221,
+          230,
+          237,
+          232
+        ],
+        "positives": 3,
+        "output_sha256": "18696742b159ccdecdce90a7cabd47f63a3a11d2ff879607748494d175220dc9",
+        "logits_sha256": [
+          "d50aa50054c36580330778f3c9e7fc16e52e9720a079109ae8bbf87568272fc3"
+        ],
+        "loaded_bytes": [
+          49156079616
+        ]
+      },
+      "standalone": {
+        "seconds": [
+          2.1276957439258695,
+          2.1242619417607784,
+          2.1153892083093524,
+          2.1253923010081053,
+          2.1236581578850746,
+          2.115998555906117
+        ],
+        "median_s": 2.1239600498229265,
+        "p95_s": 2.1276957439258695,
+        "peak_allocated_bytes": 10484334080,
+        "peak_device_bytes": 14001307648,
+        "device_samples": [
+          205,
+          206,
+          205,
+          208,
+          208,
+          203
+        ],
+        "positives": 3,
+        "output_sha256": "18696742b159ccdecdce90a7cabd47f63a3a11d2ff879607748494d175220dc9",
+        "logits_sha256": [
+          "d50aa50054c36580330778f3c9e7fc16e52e9720a079109ae8bbf87568272fc3"
+        ],
+        "loaded_bytes": [
+          49156079616
+        ]
+      },
+      "checks": {
+        "decisions_equal": true,
+        "logits_equal": true,
+        "reads_equal": true,
+        "median_no_slower": true,
+        "p95_no_slower": true,
+        "peak_allocation_no_larger": true,
+        "peak_device_no_larger": true
+      },
+      "passed": true,
+      "flips": 0,
+      "median_change_pct": -9.987330588579656
+    }
+  ],
+  "passed": false,
+  "pooled_passed": true,
+  "orders": {
+    "reference_first": {
+      "conditions": {
+        "kind": "qcol2_stage",
+        "revision": "1cfa9a7208912126459214e8b04321603b3df60c",
+        "gpu": "NVIDIA RTX A5000",
+        "cuda": "13.0",
+        "torch": "2.13.0+cu130",
+        "vllm": "0.29.0",
+        "loader": "vllm",
+        "codec": "bf16",
+        "row_group": 4096,
+        "suffix_budget": 12288,
+        "batch_invariant": "1",
+        "answer_ids": [
+          2514,
+          3007,
+          3557,
+          4049,
+          7833,
+          8214,
+          20611,
+          30351
+        ],
+        "positive_indices": [
+          0,
+          1,
+          5,
+          6
+        ],
+        "warmup": 1,
+        "repeat": 3,
+        "driver_sha256": "9fb02bdb8d9bbc8afc6834267257c89b1cc36878dec0699d944cf4bed47c995f",
+        "config_sha256": "8ba006f74fecfaaeb392872a60f4a480e7ec9860153d2e1b769ec81f9a147f8a",
+        "hbm_period_ms": 10,
+        "storage_device": 241,
+        "device_sha256": "41e4a7e67d2812574df7d000e7385517bf081dc70c5c5fbcec36ae09a49f061e"
+      },
+      "cases": [
+        {
+          "prompt_format": "quail-qwen3",
+          "query": "SUPPORT-1",
+          "documents": 787,
+          "calls": 900,
+          "batches": 6,
+          "prefix_tokens": 34219,
+          "suffix_tokens": 68400,
+          "longest_prompt": 163,
+          "store_bytes": 5045865020,
+          "input_sha256": "e4f490238e838983a75ed908b3564b4a9d73cb5b5842f08062ff781d9b99e919",
+          "manifest_sha256": "78933a1d065ba9234d50f9332ec48c2349537779e46d5f30668eea9c15973a7e",
+          "store_signature": "e1f9f3cb482c6b0f5aa8334ce3691dce74cd5e129ff34aeffd4228d080bcdf70",
+          "reference": {
+            "seconds": [
+              6.9072511391714215,
+              6.974754944443703,
+              7.0075021116063
+            ],
+            "median_s": 6.974754944443703,
+            "p95_s": 7.0075021116063,
+            "peak_allocated_bytes": 9381279232,
+            "peak_device_bytes": 10939465728,
+            "device_samples": [
+              682,
+              687,
+              694
+            ],
+            "positives": 73,
+            "output_sha256": "5e79c202aa8b536db479f4735e3a9a0f5cb0ff8702b76195ad864c7a8e1448ae",
+            "logits_sha256": [
+              "f0d6635bfd15e92231c55815a7ff8703e2f3b255d670d0f84d0301ee423ee16e"
+            ],
+            "loaded_bytes": [
+              9714401280
+            ]
+          },
+          "standalone": {
+            "seconds": [
+              6.911134157329798,
+              6.968790407292545,
+              7.0118772415444255
+            ],
+            "median_s": 6.968790407292545,
+            "p95_s": 7.0118772415444255,
+            "peak_allocated_bytes": 9192056320,
+            "peak_device_bytes": 10681516032,
+            "device_samples": [
+              684,
+              690,
+              691
+            ],
+            "positives": 73,
+            "output_sha256": "5e79c202aa8b536db479f4735e3a9a0f5cb0ff8702b76195ad864c7a8e1448ae",
+            "logits_sha256": [
+              "f0d6635bfd15e92231c55815a7ff8703e2f3b255d670d0f84d0301ee423ee16e"
+            ],
+            "loaded_bytes": [
+              9714401280
+            ]
+          },
+          "checks": {
+            "decisions_equal": true,
+            "logits_equal": true,
+            "reads_equal": true,
+            "median_no_slower": true,
+            "p95_no_slower": false,
+            "peak_allocation_no_larger": true,
+            "peak_device_no_larger": true
+          },
+          "passed": false,
+          "flips": 0,
+          "median_change_pct": -0.08551608190778826
+        },
+        {
+          "prompt_format": "quail-qwen3",
+          "query": "SUPPORT-2",
+          "documents": 741,
+          "calls": 772,
+          "batches": 8,
+          "prefix_tokens": 89182,
+          "suffix_tokens": 91125,
+          "longest_prompt": 592,
+          "store_bytes": 13150501338,
+          "input_sha256": "d6ae6186587a231708b237ced256759b0f57effc24a4de21cc2870048d9f1745",
+          "manifest_sha256": "3f82e5225202cb15d7d32ef137635af46591a76a758093a041db8c840b57a64b",
+          "store_signature": "fabc95511ffd310c7c5e41f43d50611ddda07099f2eacd82b1dfd8ba72963a05",
+          "reference": {
+            "seconds": [
+              9.536802165210247,
+              9.607307936996222,
+              9.681743712164462
+            ],
+            "median_s": 9.607307936996222,
+            "p95_s": 9.681743712164462,
+            "peak_allocated_bytes": 9541879296,
+            "peak_device_bytes": 11191123968,
+            "device_samples": [
+              940,
+              951,
+              958
+            ],
+            "positives": 114,
+            "output_sha256": "d2b497432f4edf4a19cb30dc8f2a44f22fbc30fba2757f2f15223756521a0136",
+            "logits_sha256": [
+              "f34fab7b5d4f7c6fd4fa9b0b9321999b66ef6348362d684685f5db51411ea5b3"
+            ],
+            "loaded_bytes": [
+              20977090560
+            ]
+          },
+          "standalone": {
+            "seconds": [
+              9.531841202639043,
+              9.609541778452694,
+              9.678910477086902
+            ],
+            "median_s": 9.609541778452694,
+            "p95_s": 9.678910477086902,
+            "peak_allocated_bytes": 9352011264,
+            "peak_device_bytes": 10933174272,
+            "device_samples": [
+              941,
+              947,
+              956
+            ],
+            "positives": 114,
+            "output_sha256": "d2b497432f4edf4a19cb30dc8f2a44f22fbc30fba2757f2f15223756521a0136",
+            "logits_sha256": [
+              "f34fab7b5d4f7c6fd4fa9b0b9321999b66ef6348362d684685f5db51411ea5b3"
+            ],
+            "loaded_bytes": [
+              20977090560
+            ]
+          },
+          "checks": {
+            "decisions_equal": true,
+            "logits_equal": true,
+            "reads_equal": true,
+            "median_no_slower": false,
+            "p95_no_slower": true,
+            "peak_allocation_no_larger": true,
+            "peak_device_no_larger": true
+          },
+          "passed": false,
+          "flips": 0,
+          "median_change_pct": 0.023251481800334872
+        },
+        {
+          "prompt_format": "quail-qwen3",
+          "query": "CUAD-5",
+          "documents": 45,
+          "calls": 45,
+          "batches": 3,
+          "prefix_tokens": 333361,
+          "suffix_tokens": 2115,
+          "longest_prompt": 23699,
+          "store_bytes": 49156131631,
+          "input_sha256": "c5be22bfd71c7cda250ca1670b49b3fbf0274b420be5d5360fc6256dfbc09323",
+          "manifest_sha256": "2dfa8e74a845b35522991dc137aa980e7a83adaf3f1b4cb1b3739251ce4a3398",
+          "store_signature": "57e2dfee8d56ff84454d03dfa3a39bb9b4ee882ef0bafb4dafadc2664b1b67c0",
+          "reference": {
+            "seconds": [
+              2.356891481205821,
+              2.3034569937735796,
+              2.287294901907444
+            ],
+            "median_s": 2.3034569937735796,
+            "p95_s": 2.356891481205821,
+            "peak_allocated_bytes": 10496606720,
+            "peak_device_bytes": 14768865280,
+            "device_samples": [
+              230,
+              224,
+              221
+            ],
+            "positives": 3,
+            "output_sha256": "18696742b159ccdecdce90a7cabd47f63a3a11d2ff879607748494d175220dc9",
+            "logits_sha256": [
+              "d50aa50054c36580330778f3c9e7fc16e52e9720a079109ae8bbf87568272fc3"
+            ],
+            "loaded_bytes": [
+              49156079616
+            ]
+          },
+          "standalone": {
+            "seconds": [
+              2.1276957439258695,
+              2.1242619417607784,
+              2.1153892083093524
+            ],
+            "median_s": 2.1242619417607784,
+            "p95_s": 2.1276957439258695,
+            "peak_allocated_bytes": 10484334080,
+            "peak_device_bytes": 14001307648,
+            "device_samples": [
+              205,
+              206,
+              205
+            ],
+            "positives": 3,
+            "output_sha256": "18696742b159ccdecdce90a7cabd47f63a3a11d2ff879607748494d175220dc9",
+            "logits_sha256": [
+              "d50aa50054c36580330778f3c9e7fc16e52e9720a079109ae8bbf87568272fc3"
+            ],
+            "loaded_bytes": [
+              49156079616
+            ]
+          },
+          "checks": {
+            "decisions_equal": true,
+            "logits_equal": true,
+            "reads_equal": true,
+            "median_no_slower": true,
+            "p95_no_slower": true,
+            "peak_allocation_no_larger": true,
+            "peak_device_no_larger": true
+          },
+          "passed": true,
+          "flips": 0,
+          "median_change_pct": -7.779396467881927
+        }
+      ],
+      "passed": false
+    },
+    "standalone_first": {
+      "conditions": {
+        "kind": "qcol2_stage",
+        "revision": "1cfa9a7208912126459214e8b04321603b3df60c",
+        "gpu": "NVIDIA RTX A5000",
+        "cuda": "13.0",
+        "torch": "2.13.0+cu130",
+        "vllm": "0.29.0",
+        "loader": "vllm",
+        "codec": "bf16",
+        "row_group": 4096,
+        "suffix_budget": 12288,
+        "batch_invariant": "1",
+        "answer_ids": [
+          2514,
+          3007,
+          3557,
+          4049,
+          7833,
+          8214,
+          20611,
+          30351
+        ],
+        "positive_indices": [
+          0,
+          1,
+          5,
+          6
+        ],
+        "warmup": 1,
+        "repeat": 3,
+        "driver_sha256": "9fb02bdb8d9bbc8afc6834267257c89b1cc36878dec0699d944cf4bed47c995f",
+        "config_sha256": "8ba006f74fecfaaeb392872a60f4a480e7ec9860153d2e1b769ec81f9a147f8a",
+        "hbm_period_ms": 10,
+        "storage_device": 241,
+        "device_sha256": "41e4a7e67d2812574df7d000e7385517bf081dc70c5c5fbcec36ae09a49f061e"
+      },
+      "cases": [
+        {
+          "prompt_format": "quail-qwen3",
+          "query": "SUPPORT-1",
+          "documents": 787,
+          "calls": 900,
+          "batches": 6,
+          "prefix_tokens": 34219,
+          "suffix_tokens": 68400,
+          "longest_prompt": 163,
+          "store_bytes": 5045865020,
+          "input_sha256": "e4f490238e838983a75ed908b3564b4a9d73cb5b5842f08062ff781d9b99e919",
+          "manifest_sha256": "78933a1d065ba9234d50f9332ec48c2349537779e46d5f30668eea9c15973a7e",
+          "store_signature": "e1f9f3cb482c6b0f5aa8334ce3691dce74cd5e129ff34aeffd4228d080bcdf70",
+          "reference": {
+            "seconds": [
+              6.923073058947921,
+              6.965349211357534,
+              7.044673787429929
+            ],
+            "median_s": 6.965349211357534,
+            "p95_s": 7.044673787429929,
+            "peak_allocated_bytes": 9381279232,
+            "peak_device_bytes": 10939465728,
+            "device_samples": [
+              683,
+              689,
+              697
+            ],
+            "positives": 73,
+            "output_sha256": "5e79c202aa8b536db479f4735e3a9a0f5cb0ff8702b76195ad864c7a8e1448ae",
+            "logits_sha256": [
+              "f0d6635bfd15e92231c55815a7ff8703e2f3b255d670d0f84d0301ee423ee16e"
+            ],
+            "loaded_bytes": [
+              9714401280
+            ]
+          },
+          "standalone": {
+            "seconds": [
+              6.913372812792659,
+              6.959129822440445,
+              7.035720854066312
+            ],
+            "median_s": 6.959129822440445,
+            "p95_s": 7.035720854066312,
+            "peak_allocated_bytes": 9192056320,
+            "peak_device_bytes": 10681516032,
+            "device_samples": [
+              682,
+              687,
+              693
+            ],
+            "positives": 73,
+            "output_sha256": "5e79c202aa8b536db479f4735e3a9a0f5cb0ff8702b76195ad864c7a8e1448ae",
+            "logits_sha256": [
+              "f0d6635bfd15e92231c55815a7ff8703e2f3b255d670d0f84d0301ee423ee16e"
+            ],
+            "loaded_bytes": [
+              9714401280
+            ]
+          },
+          "checks": {
+            "decisions_equal": true,
+            "logits_equal": true,
+            "reads_equal": true,
+            "median_no_slower": true,
+            "p95_no_slower": true,
+            "peak_allocation_no_larger": true,
+            "peak_device_no_larger": true
+          },
+          "passed": true,
+          "flips": 0,
+          "median_change_pct": -0.08929041069394295
+        },
+        {
+          "prompt_format": "quail-qwen3",
+          "query": "SUPPORT-2",
+          "documents": 741,
+          "calls": 772,
+          "batches": 8,
+          "prefix_tokens": 89182,
+          "suffix_tokens": 91125,
+          "longest_prompt": 592,
+          "store_bytes": 13150501338,
+          "input_sha256": "d6ae6186587a231708b237ced256759b0f57effc24a4de21cc2870048d9f1745",
+          "manifest_sha256": "3f82e5225202cb15d7d32ef137635af46591a76a758093a041db8c840b57a64b",
+          "store_signature": "fabc95511ffd310c7c5e41f43d50611ddda07099f2eacd82b1dfd8ba72963a05",
+          "reference": {
+            "seconds": [
+              9.586616052314639,
+              9.656521372497082,
+              9.716030460782349
+            ],
+            "median_s": 9.656521372497082,
+            "p95_s": 9.716030460782349,
+            "peak_allocated_bytes": 9541879296,
+            "peak_device_bytes": 11191123968,
+            "device_samples": [
+              949,
+              952,
+              962
+            ],
+            "positives": 114,
+            "output_sha256": "d2b497432f4edf4a19cb30dc8f2a44f22fbc30fba2757f2f15223756521a0136",
+            "logits_sha256": [
+              "f34fab7b5d4f7c6fd4fa9b0b9321999b66ef6348362d684685f5db51411ea5b3"
+            ],
+            "loaded_bytes": [
+              20977090560
+            ]
+          },
+          "standalone": {
+            "seconds": [
+              9.576006374321878,
+              9.632065780460835,
+              9.685583779588342
+            ],
+            "median_s": 9.632065780460835,
+            "p95_s": 9.685583779588342,
+            "peak_allocated_bytes": 9352011264,
+            "peak_device_bytes": 10933174272,
+            "device_samples": [
+              947,
+              953,
+              958
+            ],
+            "positives": 114,
+            "output_sha256": "d2b497432f4edf4a19cb30dc8f2a44f22fbc30fba2757f2f15223756521a0136",
+            "logits_sha256": [
+              "f34fab7b5d4f7c6fd4fa9b0b9321999b66ef6348362d684685f5db51411ea5b3"
+            ],
+            "loaded_bytes": [
+              20977090560
+            ]
+          },
+          "checks": {
+            "decisions_equal": true,
+            "logits_equal": true,
+            "reads_equal": true,
+            "median_no_slower": true,
+            "p95_no_slower": true,
+            "peak_allocation_no_larger": true,
+            "peak_device_no_larger": true
+          },
+          "passed": true,
+          "flips": 0,
+          "median_change_pct": -0.25325467725779705
+        },
+        {
+          "prompt_format": "quail-qwen3",
+          "query": "CUAD-5",
+          "documents": 45,
+          "calls": 45,
+          "batches": 3,
+          "prefix_tokens": 333361,
+          "suffix_tokens": 2115,
+          "longest_prompt": 23699,
+          "store_bytes": 49156131631,
+          "input_sha256": "c5be22bfd71c7cda250ca1670b49b3fbf0274b420be5d5360fc6256dfbc09323",
+          "manifest_sha256": "2dfa8e74a845b35522991dc137aa980e7a83adaf3f1b4cb1b3739251ce4a3398",
+          "store_signature": "57e2dfee8d56ff84454d03dfa3a39bb9b4ee882ef0bafb4dafadc2664b1b67c0",
+          "reference": {
+            "seconds": [
+              2.362355406396091,
+              2.3897677771747112,
+              2.3789950627833605
+            ],
+            "median_s": 2.3789950627833605,
+            "p95_s": 2.3897677771747112,
+            "peak_allocated_bytes": 10496606720,
+            "peak_device_bytes": 14768865280,
+            "device_samples": [
+              230,
+              237,
+              232
+            ],
+            "positives": 3,
+            "output_sha256": "18696742b159ccdecdce90a7cabd47f63a3a11d2ff879607748494d175220dc9",
+            "logits_sha256": [
+              "d50aa50054c36580330778f3c9e7fc16e52e9720a079109ae8bbf87568272fc3"
+            ],
+            "loaded_bytes": [
+              49156079616
+            ]
+          },
+          "standalone": {
+            "seconds": [
+              2.1253923010081053,
+              2.1236581578850746,
+              2.115998555906117
+            ],
+            "median_s": 2.1236581578850746,
+            "p95_s": 2.1253923010081053,
+            "peak_allocated_bytes": 10484334080,
+            "peak_device_bytes": 14001307648,
+            "device_samples": [
+              208,
+              208,
+              203
+            ],
+            "positives": 3,
+            "output_sha256": "18696742b159ccdecdce90a7cabd47f63a3a11d2ff879607748494d175220dc9",
+            "logits_sha256": [
+              "d50aa50054c36580330778f3c9e7fc16e52e9720a079109ae8bbf87568272fc3"
+            ],
+            "loaded_bytes": [
+              49156079616
+            ]
+          },
+          "checks": {
+            "decisions_equal": true,
+            "logits_equal": true,
+            "reads_equal": true,
+            "median_no_slower": true,
+            "p95_no_slower": true,
+            "peak_allocation_no_larger": true,
+            "peak_device_no_larger": true
+          },
+          "passed": true,
+          "flips": 0,
+          "median_change_pct": -10.732973300060088
+        }
+      ],
+      "passed": true
+    }
+  }
+}

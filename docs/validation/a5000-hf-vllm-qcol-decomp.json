@@ -1,0 +1,35 @@
+{
+  "gpu": "NVIDIA RTX A5000",
+  "cases": [
+    {
+      "query": "SUPPORT-1",
+      "calls": 900,
+      "qcol_vs_hf_sdpa_flips": 2,
+      "vllm_full_no_cache_vs_hf_sdpa_flips": 1,
+      "qcol_vs_vllm_full_no_cache_flips": 1,
+      "overlap_qcol_hf_with_vllm_hf": 1,
+      "max_abs_vllm_margin_on_qcol_vs_vllm_flip": 0.25,
+      "max_abs_hf_margin_on_vllm_vs_hf_flip": 0.125
+    },
+    {
+      "query": "SUPPORT-2",
+      "calls": 772,
+      "qcol_vs_hf_sdpa_flips": 13,
+      "vllm_full_no_cache_vs_hf_sdpa_flips": 16,
+      "qcol_vs_vllm_full_no_cache_flips": 15,
+      "overlap_qcol_hf_with_vllm_hf": 7,
+      "max_abs_vllm_margin_on_qcol_vs_vllm_flip": 0.75,
+      "max_abs_hf_margin_on_vllm_vs_hf_flip": 0.5
+    },
+    {
+      "query": "CUAD-5",
+      "calls": 45,
+      "qcol_vs_hf_sdpa_flips": 1,
+      "vllm_full_no_cache_vs_hf_sdpa_flips": 0,
+      "qcol_vs_vllm_full_no_cache_flips": 1,
+      "overlap_qcol_hf_with_vllm_hf": 0,
+      "max_abs_vllm_margin_on_qcol_vs_vllm_flip": 1.25,
+      "max_abs_hf_margin_on_vllm_vs_hf_flip": 0.0
+    }
+  ]
+}

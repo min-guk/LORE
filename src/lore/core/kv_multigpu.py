@@ -2128,11 +2128,22 @@ def partition_layers_across_stages(
     return ranges
 
 
-def _layer_dtype(layer_mod: Any) -> Any:
-    """Return parameter dtype for either an `nn.Module` or `SimpleNamespace` layer."""
+def _layer_dtype(layer_mod: Any, torch_mod: Any = None) -> Any:
+    """Return KV / activation floating-point dtype for a transformer layer (`bfloat16` for FP8 weights)."""
+    norm = getattr(layer_mod, "input_layernorm", None)
+    if norm is not None and hasattr(norm, "weight"):
+        dt = norm.weight.dtype
+        if getattr(dt, "itemsize", 2) >= 2:
+            return dt
     if hasattr(layer_mod, "parameters"):
-        return next(layer_mod.parameters()).dtype
-    return layer_mod.self_attn.qkv_proj.weight.dtype
+        dt = next(layer_mod.parameters()).dtype
+    else:
+        dt = layer_mod.self_attn.qkv_proj.weight.dtype
+    if getattr(dt, "itemsize", 2) == 1:
+        if torch_mod is None:
+            import torch as torch_mod
+        return torch_mod.bfloat16
+    return dt
 
 
 def _layer_device(layer_mod: Any) -> Any:
@@ -2147,8 +2158,9 @@ def build_pipeline_stages_from_model(
     devices: list[Any],
     *,
     head_weight: Any = None,
+    replicas: list[Any] | None = None,
 ) -> list[ClorePipelineStage]:
-    """Build `G` `ClorePipelineStage` objects from a loaded `Qwen3Pipeline`."""
+    """Build `G` `ClorePipelineStage` objects from a loaded `Qwen3Pipeline` (or per-device `replicas`)."""
     import copy
 
     total_layers = len(base_pipeline.layers)
@@ -2157,16 +2169,23 @@ def build_pipeline_stages_from_model(
     for stage_i, (l0, l1) in enumerate(layer_ranges):
         dev = devices[stage_i]
         dev_str = str(dev)
+        src_pipe = (
+            replicas[stage_i]
+            if (replicas is not None and stage_i < len(replicas) and str(replicas[stage_i].device) == dev_str)
+            else base_pipeline
+        )
         stage_layers = []
-        for layer_mod in base_pipeline.layers[l0:l1]:
+        for layer_mod in src_pipe.layers[l0:l1]:
             if hasattr(layer_mod, "to") and str(_layer_device(layer_mod)) != dev_str:
                 cloned = copy.deepcopy(layer_mod).to(dev)
                 stage_layers.append(cloned)
             else:
                 stage_layers.append(layer_mod)
 
-        eng = copy.copy(base_pipeline.engine)
-        if hasattr(eng, "rotary") and hasattr(eng.rotary, "cos_sin_cache"):
+        eng = copy.copy(src_pipe.engine)
+        if getattr(eng, "cos_sin_cache", None) is not None and str(eng.cos_sin_cache.device) != dev_str:
+            eng.cos_sin_cache = eng.cos_sin_cache.to(dev)
+        if hasattr(eng, "rotary") and eng.rotary is not None and hasattr(eng.rotary, "cos_sin_cache"):
             cs = eng.rotary.cos_sin_cache
             if str(cs.device) != dev_str:
                 from types import SimpleNamespace
@@ -2175,18 +2194,20 @@ def build_pipeline_stages_from_model(
 
         emb = None
         if stage_i == 0:
-            emb = base_pipeline.embed
+            emb = src_pipe.embed
             if hasattr(emb, "to") and str(next(emb.parameters()).device) != dev_str:
                 emb = copy.deepcopy(emb).to(dev)
 
         fnorm = None
         h_weight = None
         if stage_i == len(layer_ranges) - 1:
-            fnorm = base_pipeline.final_norm
+            fnorm = src_pipe.final_norm
             if hasattr(fnorm, "to") and str(next(fnorm.parameters()).device) != dev_str:
                 fnorm = copy.deepcopy(fnorm).to(dev)
             raw_head = head_weight
-            if raw_head is None and hasattr(base_pipeline, "lm_head"):
+            if hasattr(src_pipe, "lm_head") and src_pipe.lm_head is not None and hasattr(src_pipe.lm_head, "weight"):
+                raw_head = src_pipe.lm_head.weight.detach()
+            elif raw_head is None and hasattr(base_pipeline, "lm_head") and base_pipeline.lm_head is not None:
                 raw_head = base_pipeline.lm_head.weight.detach()
             if raw_head is not None:
                 h_weight = (
@@ -2219,33 +2240,78 @@ def _forward_one_layer_flat(
     k_flat: Any,
     v_flat: Any,
     col_meta: dict[str, Any],
+    *,
+    hoist_template_ids: Any = None,
+    hoist_num_docs: int = 0,
+    hoist_row_to_base: Any = None,
 ) -> tuple[Any, Any]:
     """Execute one transformer layer against flat `(k_flat, v_flat)` prefix KV."""
     layer_mod = stage.layers[local_layer_offset]
     engine = stage.engine
     attn = layer_mod.self_attn
-    n = hidden.shape[0]
     qw = engine.num_q_heads * engine.head_dim
     kw = engine.num_kv_heads * engine.head_dim
-    if residual is None:
-        residual = hidden.clone()
-        q_in, q_scale = engine.norm_quant(hidden, layer_mod.input_layernorm)
-    else:
-        q_in, q_scale = engine.norm_quant(hidden, layer_mod.input_layernorm, residual)
 
-    if hasattr(attn, "qkv_proj"):
-        qkv = engine.gemm(q_in, q_scale, attn.qkv_proj)
-        q, k = engine.qk_norm_rope(qkv, positions, attn)
-        v = qkv[:, qw + kw :]
-    else:
-        q = engine.gemm(q_in, q_scale, attn.q_proj)
-        k = engine.gemm(q_in, q_scale, attn.k_proj)
-        v = engine.gemm(q_in, q_scale, attn.v_proj).contiguous()
+    if (
+        residual is None
+        and hoist_template_ids is not None
+        and stage.embed is not None
+        and hasattr(engine, "broadcast_rope_qkv")
+    ):
+        s_len = int(hoist_template_ids.shape[0])
+        base_hidden = stage.embed(hoist_template_ids)
+        q_in, q_scale = engine.norm_quant(base_hidden, layer_mod.input_layernorm)
+        if hasattr(attn, "qkv_proj"):
+            base_qkv = engine.gemm(q_in, q_scale, attn.qkv_proj)
+            base_q, base_k, base_v = base_qkv.split([qw, kw, kw], dim=-1)
+        else:
+            base_q = engine.gemm(q_in, q_scale, attn.q_proj)
+            base_k = engine.gemm(q_in, q_scale, attn.k_proj)
+            base_v = engine.gemm(q_in, q_scale, attn.v_proj)
         if hasattr(attn, "q_norm") and attn.q_norm is not None:
-            q = engine.rms_norm(q.reshape(-1, engine.head_dim).contiguous(), attn.q_norm).reshape(n, qw)
+            base_q = engine.rms_norm(
+                base_q.reshape(-1, engine.head_dim).contiguous(), attn.q_norm
+            ).reshape(s_len, qw)
         if hasattr(attn, "k_norm") and attn.k_norm is not None:
-            k = engine.rms_norm(k.reshape(-1, engine.head_dim).contiguous(), attn.k_norm).reshape(n, kw)
-        q, k = engine.apply_rope(q, k, positions, attn_mod=attn)
+            base_k = engine.rms_norm(
+                base_k.reshape(-1, engine.head_dim).contiguous(), attn.k_norm
+            ).reshape(s_len, kw)
+        base_v = base_v.contiguous()
+        q, k, v = engine.broadcast_rope_qkv(
+            base_q, base_k, base_v, positions, row_to_base=hoist_row_to_base
+        )
+        if hoist_row_to_base is not None:
+            residual = base_hidden.index_select(
+                0, hoist_row_to_base.to(device=base_hidden.device, dtype=torch_mod.int64)
+            )
+        else:
+            residual = (
+                base_hidden.unsqueeze(0)
+                .expand(hoist_num_docs, s_len, -1)
+                .reshape(hoist_num_docs * s_len, -1)
+                .contiguous()
+            )
+    else:
+        n = hidden.shape[0]
+        if residual is None:
+            residual = hidden.clone()
+            q_in, q_scale = engine.norm_quant(hidden, layer_mod.input_layernorm)
+        else:
+            q_in, q_scale = engine.norm_quant(hidden, layer_mod.input_layernorm, residual)
+
+        if hasattr(attn, "qkv_proj"):
+            qkv = engine.gemm(q_in, q_scale, attn.qkv_proj)
+            q, k = engine.qk_norm_rope(qkv, positions, attn)
+            v = qkv[:, qw + kw :]
+        else:
+            q = engine.gemm(q_in, q_scale, attn.q_proj)
+            k = engine.gemm(q_in, q_scale, attn.k_proj)
+            v = engine.gemm(q_in, q_scale, attn.v_proj).contiguous()
+            if hasattr(attn, "q_norm") and attn.q_norm is not None:
+                q = engine.rms_norm(q.reshape(-1, engine.head_dim).contiguous(), attn.q_norm).reshape(n, qw)
+            if hasattr(attn, "k_norm") and attn.k_norm is not None:
+                k = engine.rms_norm(k.reshape(-1, engine.head_dim).contiguous(), attn.k_norm).reshape(n, kw)
+            q, k = engine.apply_rope(q, k, positions, attn_mod=attn)
 
     o_in, o_scale = engine.attention_columnar(q, k, v, k_flat, v_flat, col_meta)
     hidden_out = engine.gemm(o_in, o_scale, attn.o_proj)
@@ -2463,78 +2529,92 @@ class ClorePipelineParallelEngine:
             stage_queues[0].put((m_i, None, None))
         stage_queues[0].put(None)
 
+        abort_ev = threading.Event()
+
         def _run_pp_stage(st_index: int) -> None:
             nonlocal p2p_act_bytes
             st = self.stages[st_index]
             pool = pools[st_index]
             t_st = time.perf_counter()
-            with _worker_cuda_device_context(self.torch, st.device), self.torch.no_grad():
-                while True:
-                    item = stage_queues[st_index].get()
-                    if item is None:
-                        if st_index + 1 < gpus:
-                            stage_queues[st_index + 1].put(None)
-                        break
-                    m_index, hidden, residual = item
-                    mb = batches[m_index]
-                    if st_index == 0:
-                        hidden = st.embed(mb.input_ids.to(st.device))
-                        residual = None
-                    else:
-                        moved_b = 0
-                        if str(hidden.device) != str(st.device):
-                            moved_b += int(hidden.numel() * hidden.element_size())
-                            hidden = hidden.to(st.device, non_blocking=True)
-                        if residual is not None and str(residual.device) != str(st.device):
-                            moved_b += int(residual.numel() * residual.element_size())
-                            residual = residual.to(st.device, non_blocking=True)
-                        if moved_b > 0:
-                            with p2p_lock:
-                                p2p_act_bytes += moved_b
-                    positions = mb.positions.to(st.device)
-                    col_meta = _move_col_meta(mb.col_meta, st.device)
+            sent_eof = False
+            try:
+                with _worker_cuda_device_context(self.torch, st.device), self.torch.no_grad():
+                    while not abort_ev.is_set():
+                        try:
+                            item = stage_queues[st_index].get(timeout=0.05)
+                        except queue.Empty:
+                            continue
+                        if item is None:
+                            if st_index + 1 < gpus:
+                                stage_queues[st_index + 1].put(None)
+                                sent_eof = True
+                            break
+                        m_index, hidden, residual = item
+                        mb = batches[m_index]
+                        if st_index == 0:
+                            hidden = st.embed(mb.input_ids.to(st.device))
+                            residual = None
+                        else:
+                            moved_b = 0
+                            if str(hidden.device) != str(st.device):
+                                moved_b += int(hidden.numel() * hidden.element_size())
+                                hidden = hidden.to(st.device, non_blocking=True)
+                            if residual is not None and str(residual.device) != str(st.device):
+                                moved_b += int(residual.numel() * residual.element_size())
+                                residual = residual.to(st.device, non_blocking=True)
+                            if moved_b > 0:
+                                with p2p_lock:
+                                    p2p_act_bytes += moved_b
+                        positions = mb.positions.to(st.device)
+                        col_meta = _move_col_meta(mb.col_meta, st.device)
 
-                    for loc_l in range(st.num_stage_layers):
-                        glob_l = st.layer_start + loc_l
-                        slot = loc_l & 1
-                        k_flat, v_flat = self._decode_stage_layer_flat(
-                            st, glob_l, mb.doc_indices, pool, slot
-                        )
-                        hidden, residual = _forward_one_layer_flat(
-                            self.torch,
-                            st,
-                            loc_l,
-                            hidden,
-                            residual,
-                            positions,
-                            k_flat,
-                            v_flat,
-                            col_meta,
-                        )
-                        pool.mark_compute_done(slot)
+                        for loc_l in range(st.num_stage_layers):
+                            glob_l = st.layer_start + loc_l
+                            slot = loc_l & 1
+                            k_flat, v_flat = self._decode_stage_layer_flat(
+                                st, glob_l, mb.doc_indices, pool, slot
+                            )
+                            hidden, residual = _forward_one_layer_flat(
+                                self.torch,
+                                st,
+                                loc_l,
+                                hidden,
+                                residual,
+                                positions,
+                                k_flat,
+                                v_flat,
+                                col_meta,
+                            )
+                            pool.mark_compute_done(slot)
 
-                    if st_index == gpus - 1:
-                        final_index = mb.final_indices.to(st.device)
-                        last_h = hidden.index_select(0, final_index)
-                        last_r = residual.index_select(0, final_index)
-                        normed, _ = st.engine.fused_add_rms_norm(
-                            last_h, last_r, st.final_norm
-                        )
-                        local_outs: dict[int, Any] = {}
-                        cursor_row = 0
-                        for spec in mb.docs:
-                            span = spec.partner_end - spec.partner_start
-                            local_outs[spec.anchor] = normed[
-                                cursor_row : cursor_row + span
-                            ].cpu()
-                            cursor_row += span
-                        with out_lock:
-                            outputs_by_anchor.update(local_outs)
-                    else:
-                        if str(st.device).startswith("cuda") and hasattr(self.torch.cuda, "current_stream"):
-                            self.torch.cuda.current_stream(st.device).synchronize()
-                        stage_queues[st_index + 1].put((m_index, hidden, residual))
-            stage_times[st_index] = time.perf_counter() - t_st
+                        if st_index == gpus - 1:
+                            final_index = mb.final_indices.to(st.device)
+                            last_h = hidden.index_select(0, final_index)
+                            last_r = residual.index_select(0, final_index)
+                            normed, _ = st.engine.fused_add_rms_norm(
+                                last_h, last_r, st.final_norm
+                            )
+                            local_outs: dict[int, Any] = {}
+                            cursor_row = 0
+                            for spec in mb.docs:
+                                span = spec.partner_end - spec.partner_start
+                                local_outs[spec.anchor] = normed[
+                                    cursor_row : cursor_row + span
+                                ].cpu()
+                                cursor_row += span
+                            with out_lock:
+                                outputs_by_anchor.update(local_outs)
+                        else:
+                            if str(st.device).startswith("cuda") and hasattr(self.torch.cuda, "current_stream"):
+                                self.torch.cuda.current_stream(st.device).synchronize()
+                            stage_queues[st_index + 1].put((m_index, hidden, residual))
+            except BaseException:
+                abort_ev.set()
+                raise
+            finally:
+                if not sent_eof and st_index + 1 < gpus:
+                    stage_queues[st_index + 1].put(None)
+                stage_times[st_index] = time.perf_counter() - t_st
 
         if gpus == 1:
             _run_pp_stage(0)
@@ -2676,12 +2756,16 @@ class ClorePipelineParallelEngine:
                         mb = kv_columnar.pack_columnar_batch(
                             self.torch, full_specs, 0, self.stages[0].device
                         )
-                        hidden = self.stages[0].embed(mb.input_ids)
+                        hidden = (
+                            None
+                            if mb.shared_template_ids is not None
+                            else self.stages[0].embed(mb.input_ids)
+                        )
                     residual = None
                     for st_index, st in enumerate(self.stages):
                         t_s = time.perf_counter()
                         with _worker_cuda_device_context(self.torch, st.device):
-                            if str(hidden.device) != str(st.device):
+                            if hidden is not None and str(hidden.device) != str(st.device):
                                 p2p_act_bytes += int(hidden.numel() * hidden.element_size())
                                 hidden = hidden.to(st.device, non_blocking=True)
                             if residual is not None and str(residual.device) != str(
@@ -2695,6 +2779,11 @@ class ClorePipelineParallelEngine:
                             c_meta = _move_col_meta(mb.col_meta, st.device)
                             for loc_l in range(st.num_stage_layers):
                                 kf, vf = pinned_kv[st_index][loc_l]
+                                use_l0_hoist = (
+                                    st_index == 0
+                                    and loc_l == 0
+                                    and mb.shared_template_ids is not None
+                                )
                                 hidden, residual = _forward_one_layer_flat(
                                     self.torch,
                                     st,
@@ -2705,6 +2794,17 @@ class ClorePipelineParallelEngine:
                                     kf,
                                     vf,
                                     c_meta,
+                                    hoist_template_ids=(
+                                        mb.shared_template_ids.to(st.device)
+                                        if use_l0_hoist
+                                        else None
+                                    ),
+                                    hoist_num_docs=mb.num_docs if use_l0_hoist else 0,
+                                    hoist_row_to_base=(
+                                        mb.shared_row_to_base.to(st.device)
+                                        if (use_l0_hoist and mb.shared_row_to_base is not None)
+                                        else None
+                                    ),
                                 )
                         stage_times[st_index] += time.perf_counter() - t_s
 

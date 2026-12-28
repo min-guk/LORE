@@ -6,7 +6,10 @@
 
 ## 직접 확인한 범위
 
-[RTX A5000 추가 실험](a5000.ko.md)에서 Qwen3-4B BF16으로 세 쿼리의 QCOL2 복원과 추론을 측정했다. CUDA 검사, ID 단위 정답 채점, Hugging Face 재계산 및 GPU 두 장에서의 결과를 구분했다. 아래 CPU 기록은 이 검사와 별개다.
+- [RTX A5000 QCOL2 실측 및 오버헤드 제거 재검증](a5000.ko.md): Qwen3-4B BF16으로 `SUPPORT-1`, `SUPPORT-2`, `CUAD-5` 1,717건의 QCOL2 복원과 추론을 측정했다. 호스트·리드아웃 오버헤드 제거 후 6회 합산 기준(`pooled_passed: true`) 세 쿼리 모두 원본 대비 실행 시간(`-0.09%`, `-0.12%`, `-9.99%`)과 피크 메모리가 감소했고 로짓 해시는 100% 일치했다(단일 순서 3회 최댓값·중앙값 수 ms 지터로 인해 무관용 `passed`는 `false` 유지). HF `sdpa`와의 16건 차이도 커널 스택 및 배치 GEMM/분할 LSE BF16 반올림 요인으로 분해했다.
+- [2×NVIDIA H100 PCIe 80GB 코덱·다중 GPU·순정 vLLM V1 검증](h100.ko.md): Quail 미설치 격리 환경(`quail_loaded: false`)에서 46개 CUDA 회귀 테스트 통과, LORE Table 4 GPU `nvCOMP` ANS + 융합 1-Pass Paged 복원(`597.7 GB/s` QUAIL-B, `560.0 GB/s` SemBench, `703.0 GB/s` `fp32` GDN), 두 장의 H100 위 실제 `Qwen3-8B`(`bf16z`, `bf16zc`) 및 `Qwen3-4B-FP8`(vLLM + FA3 + Hopper DeepGEMM) Q1~Q7(`CLORE-MG`, `CLORE-PP`, `pilot_crc`, `HBMLayerSlabCache` 포함) 통과, 그리고 순정 `vLLM 0.33.0` + `LOREKVConnectorV1`·`CLOREKVConnectorV1` 종단간 저장·교차 질의 복원 토큰 100% 일치를 확인했다.
+
+아래 CPU 기록은 위 두 GPU 검사와 별개다.
 
 | 검증 | 결과 | 해석 한계 |
 |---|---|---|

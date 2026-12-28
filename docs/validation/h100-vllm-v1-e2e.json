@@ -1,0 +1,22 @@
+{
+  "vllm_version": "0.33.0",
+  "quail_loaded": false,
+  "connectors_verified": [
+    "LOREKVConnectorV1",
+    "CLOREKVConnectorV1"
+  ],
+  "codec": "bf16z",
+  "qkv3_files_written": 1,
+  "qkv3_bytes": 101494848,
+  "dumped_documents": 1,
+  "lore_loaded_documents": 1,
+  "lore_loaded_tokens": 16,
+  "lore_loaded_bytes": 101494848,
+  "clore_layerwise_loaded_tokens": 16,
+  "cold_pass1_s": 1.1794,
+  "warm_pass2_2queries_s": 0.2579,
+  "prompt0_exact_token_match": true,
+  "prompt1_cross_query_exact_token_match": true,
+  "clore_connector_exact_token_match": true,
+  "sample_answer": "Yes\nOkay, let's break this down. The user"
+}

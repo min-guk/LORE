@@ -29,6 +29,7 @@ _FA_BACKEND: str | None = None  # "vllm" | "flash_attn" | None
 _FA_VARLEN_FN: Any | None = None
 _FA_PROBED = False
 _TRITON_MERGE_KERNEL: Any | None = None
+_CAP_CACHE: dict[int, tuple[int, int]] = {}
 
 
 def flash_attention_version(capability: tuple[int, int]) -> int:
@@ -81,7 +82,7 @@ def _flash_output(result: Any, q: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
         lse = lse.transpose(0, 1)
     if out.shape != q.shape or lse.shape != (heads, n):
         raise RuntimeError(f"Unexpected FlashAttention shapes {out.shape}, {lse.shape}")
-    return out, lse.float()
+    return out, (lse if lse.dtype == torch.float32 else lse.float())
 
 
 def _resolve_flash_attn_varlen() -> tuple[Any | None, str | None]:
@@ -359,16 +360,31 @@ def varlen_sdpa_with_lse(
                 else:
                     max_seqlen_k = 0
 
-            cu_q_i32 = cu_seqlens_q.to(device=q.device, dtype=torch.int32)
+            cu_q_i32 = (
+                cu_seqlens_q
+                if (cu_seqlens_q.dtype == torch.int32 and cu_seqlens_q.device == q.device)
+                else cu_seqlens_q.to(device=q.device, dtype=torch.int32)
+            )
             cu_k_i32 = (
-                cu_seqlens_k.to(device=q.device, dtype=torch.int32)
-                if cu_seqlens_k is not None
-                else None
+                None
+                if cu_seqlens_k is None
+                else (
+                    cu_seqlens_k
+                    if (cu_seqlens_k.dtype == torch.int32 and cu_seqlens_k.device == q.device)
+                    else cu_seqlens_k.to(device=q.device, dtype=torch.int32)
+                )
             )
 
             if backend == "vllm":
-                cap = torch.cuda.get_device_capability(q.device)
-                version = fa_version or flash_attention_version(cap)
+                if fa_version is not None:
+                    version = fa_version
+                else:
+                    dev_idx = 0 if q.device.index is None else int(q.device.index)
+                    cap = _CAP_CACHE.get(dev_idx)
+                    if cap is None:
+                        cap = torch.cuda.get_device_capability(q.device)
+                        _CAP_CACHE[dev_idx] = cap
+                    version = flash_attention_version(cap)
                 if q.shape[-1] > FA_MAX_HEAD_DIM:
                     version = 4
                 extra: dict[str, Any] = {}
@@ -564,9 +580,10 @@ def merge_attn_quant(
                 q_out, scales = output
             elif is_fp8:
                 q_out = torch.empty((n, heads * dim), dtype=torch.float8_e4m3fn, device=out_a.device)
+                aligned_n = (n + 3) & ~3
                 scales = torch.empty(
-                    ((heads * dim) // GROUP, n), dtype=torch.float32, device=out_a.device
-                ).permute(-1, -2)
+                    ((heads * dim) // GROUP, aligned_n), dtype=torch.float32, device=out_a.device
+                ).permute(-1, -2)[:n]
             else:
                 q_out = torch.empty((n, heads * dim), dtype=torch.bfloat16, device=out_a.device)
                 scales = None

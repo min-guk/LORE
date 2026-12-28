@@ -275,8 +275,6 @@ def install_vllm_single_rank_groups(device: str | torch.device = "cuda:0") -> No
     """Install TP=1 identity group stubs into `vllm.distributed.parallel_state`."""
     from vllm.distributed import parallel_state as ps
 
-    if getattr(ps, "_TP", None) is not None:
-        return
     grp = _SingleRankGroup(torch.device(device))
     for attr in ("_WORLD", "_INNER_DP_WORLD", "_TP", "_PP", "_DP", "_EP", "_PCP", "_DCP"):
         if hasattr(ps, attr):
@@ -294,20 +292,25 @@ def load_vllm_backbone(
     trust_remote_code: bool = False,
 ) -> nn.Module:
     """Load processed model weights via vLLM's public loader library (0 EngineCore / 0 Scheduler)."""
+    _ensure_cuda_home_for_deep_gemm()
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.engine.arg_utils import EngineArgs
     from vllm.model_executor.model_loader import get_model
 
-    install_vllm_single_rank_groups(device)
-    eargs = EngineArgs(
-        model=model_name_or_path,
-        dtype=dtype,
-        quantization=quantization,
-        trust_remote_code=trust_remote_code,
-    )
-    vllm_cfg: VllmConfig = eargs.create_engine_config()
-    with set_current_vllm_config(vllm_cfg):
-        model = get_model(vllm_config=vllm_cfg)
+    target_dev = torch.device(device)
+    install_vllm_single_rank_groups(target_dev)
+    dev_ctx = torch.cuda.device(target_dev) if target_dev.type == "cuda" else torch.no_grad()
+    with dev_ctx:
+        eargs = EngineArgs(
+            model=model_name_or_path,
+            dtype=dtype,
+            quantization=quantization,
+            trust_remote_code=trust_remote_code,
+        )
+        vllm_cfg: VllmConfig = eargs.create_engine_config()
+        with set_current_vllm_config(vllm_cfg):
+            model = get_model(vllm_config=vllm_cfg)
+        model = model.to(target_dev)
     return model.eval()
 
 
@@ -353,6 +356,53 @@ def _norm_eps(norm_mod: nn.Module) -> float:
     return float(
         getattr(norm_mod, "variance_epsilon", getattr(norm_mod, "eps", 1e-6))
     )
+
+
+def _ensure_cuda_home_for_deep_gemm() -> bool:
+    """Auto-discover an executable `nvcc` and set `CUDA_HOME` if needed for DeepGEMM JIT."""
+    import os
+    import shutil
+    import sys
+    from pathlib import Path
+
+    def _valid_home(p: Path | str | None) -> bool:
+        if not p:
+            return False
+        nvcc = Path(p) / "bin" / "nvcc"
+        return nvcc.is_file() and os.access(nvcc, os.X_OK)
+
+    for key in ("CUDA_HOME", "CUDA_PATH"):
+        cur = os.environ.get(key)
+        if _valid_home(cur):
+            return True
+
+    which_nvcc = shutil.which("nvcc")
+    if which_nvcc and os.access(which_nvcc, os.X_OK):
+        home = str(Path(which_nvcc).resolve().parent.parent)
+        os.environ["CUDA_HOME"] = home
+        return True
+
+    candidates = [
+        Path("/usr/local/cuda"),
+        Path(sys.prefix) / "lib/python3.12/site-packages/nvidia/cu13",
+        Path(sys.prefix) / "lib/python3.12/site-packages/nvidia/cu12",
+        Path(sys.prefix) / "lib/python3.12/site-packages/nvidia/cuda_nvcc",
+        Path(sys.base_prefix) / "lib/python3.12/site-packages/nvidia/cu13",
+        Path(sys.base_prefix) / "lib/python3.12/site-packages/nvidia/cuda_nvcc",
+        Path.home() / "ws1129/cuda130/nvidia/cu13",
+        Path.home() / "ws1129/cuda130",
+        Path.home() / "kvb-venv/lib/python3.12/site-packages/nvidia/cu13",
+        Path.home() / "kvb-venv/lib/python3.12/site-packages/nvidia/cuda_nvcc",
+    ]
+    for cand in candidates:
+        if _valid_home(cand):
+            os.environ["CUDA_HOME"] = str(cand)
+            cur_path = os.environ.get("PATH", "")
+            bin_dir = str(cand / "bin")
+            if bin_dir not in cur_path.split(":"):
+                os.environ["PATH"] = f"{bin_dir}:{cur_path}" if cur_path else bin_dir
+            return True
+    return False
 
 
 class StandaloneAttentionEngine:
@@ -402,35 +452,38 @@ class StandaloneAttentionEngine:
         self.use_deep_gemm = False
         self.use_ue8m0 = False
         self._has_vllm_ops = False
+        self._vllm_ops: Any = None
         self._has_silu_op = hasattr(getattr(torch.ops, "_C", None), "silu_and_mul")
 
         if torch.cuda.is_available():
+            has_nvcc = _ensure_cuda_home_for_deep_gemm()
             try:
                 cap = torch.cuda.get_device_capability()
                 self.fa_version = flash_attention_version(cap)
-                self.use_deep_gemm = deep_gemm_supported(cap)
+                self.use_deep_gemm = bool(has_nvcc and deep_gemm_supported(cap))
             except Exception:
                 pass
             try:
-                from vllm import _custom_ops as _ops  # noqa: F401
+                from vllm import _custom_ops as _ops
 
+                self._vllm_ops = _ops
                 self._has_vllm_ops = True
                 self._has_silu_op = hasattr(getattr(torch.ops, "_C", None), "silu_and_mul")
             except Exception:
                 pass
-            try:
-                from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
+            if self.use_deep_gemm:
+                try:
+                    from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
 
-                self.use_ue8m0 = bool(is_deep_gemm_e8m0_used())
-            except Exception:
-                pass
+                    self.use_ue8m0 = bool(is_deep_gemm_e8m0_used())
+                except Exception:
+                    self.use_ue8m0 = False
 
     # ---- RMSNorm & Quantization ---------------------------------------------
 
     def rms_norm(self, x: torch.Tensor, norm_mod: nn.Module) -> torch.Tensor:
-        if x.is_cuda and self._has_vllm_ops and hasattr(norm_mod, "weight"):
-            from vllm import _custom_ops as ops
-
+        ops = self._vllm_ops
+        if x.is_cuda and ops is not None and hasattr(norm_mod, "weight"):
             width = x.shape[-1]
             rows = x.reshape(-1, width)
             if rows.shape[0] == 0:
@@ -454,9 +507,8 @@ class StandaloneAttentionEngine:
             return self.rms_norm(hidden, norm_mod), hidden
         if hidden.shape[0] == 0:
             return hidden, residual
-        if hidden.is_cuda and self._has_vllm_ops and hasattr(norm_mod, "weight"):
-            from vllm import _custom_ops as ops
-
+        ops = self._vllm_ops
+        if hidden.is_cuda and ops is not None and hasattr(norm_mod, "weight"):
             if not hidden.is_contiguous():
                 hidden = hidden.contiguous()
             if not residual.is_contiguous():
@@ -468,9 +520,10 @@ class StandaloneAttentionEngine:
         return normed, residual
 
     def _col_major_scales(self, num_tokens: int, width: int, device: torch.device) -> torch.Tensor:
+        aligned_m = (num_tokens + 3) & ~3
         return torch.empty(
-            (width // GROUP, num_tokens), dtype=torch.float32, device=device
-        ).permute(-1, -2)
+            (width // GROUP, aligned_m), dtype=torch.float32, device=device
+        ).permute(-1, -2)[:num_tokens]
 
     def quant(
         self,
@@ -614,20 +667,23 @@ class StandaloneAttentionEngine:
         weight_scale = self._weight_scale(linear)
         if q_input.is_cuda:
             if self.use_deep_gemm:
-                from vllm.utils.deep_gemm import fp8_gemm_nt
+                try:
+                    from vllm.utils.deep_gemm import fp8_gemm_nt
 
-                out = torch.empty(
-                    (q_input.shape[0], linear.weight.shape[0]),
-                    dtype=torch.bfloat16,
-                    device=q_input.device,
-                )
-                fp8_gemm_nt(
-                    (q_input, input_scale),
-                    (linear.weight, weight_scale),
-                    out,
-                    is_deep_gemm_e8m0_used=self.use_ue8m0,
-                )
-                return out
+                    out = torch.empty(
+                        (q_input.shape[0], linear.weight.shape[0]),
+                        dtype=torch.bfloat16,
+                        device=q_input.device,
+                    )
+                    fp8_gemm_nt(
+                        (q_input, input_scale),
+                        (linear.weight, weight_scale),
+                        out,
+                        is_deep_gemm_e8m0_used=self.use_ue8m0,
+                    )
+                    return out
+                except RuntimeError:
+                    pass
             from vllm.model_executor.layers.quantization.utils.fp8_utils import (
                 w8a8_triton_block_scaled_mm,
             )
@@ -861,7 +917,7 @@ class StandaloneAttentionEngine:
         q3 = q_flat.view(n, H, D)
         k3 = k_flat.view(n, KH, D)
         v3 = v_flat.contiguous().view(n, KH, D)
-        ver = 4 if D > FA_MAX_HEAD_DIM else None
+        ver = 4 if D > FA_MAX_HEAD_DIM else self.fa_version
 
         has_pre = (
             k_pre is not None
@@ -1021,7 +1077,7 @@ class StandaloneAttentionEngine:
             )
         kp, vp = self.arena.paged_kv(layer)
         q3 = q_flat.view(n, H, D)
-        ver = 4 if D > FA_MAX_HEAD_DIM else None
+        ver = 4 if D > FA_MAX_HEAD_DIM else self.fa_version
         out, _ = varlen_sdpa_with_lse(
             q3,
             kp,
@@ -1073,6 +1129,7 @@ class StandaloneCLOREPipeline:
         self.max_positions = int(max_positions)
         self.model_name = model_name
         self.compute_logits = None
+        self._sliced_head_cache: dict[Any, tuple[torch.Tensor, torch.Tensor | None]] = {}
         if self.num_q_heads % self.num_kv_heads or self.head_dim % 2:
             raise ValueError("Expected integral GQA groups and an even rotary head dimension")
 
@@ -1248,14 +1305,17 @@ class StandaloneCLOREPipeline:
         hf_model.eval()
         return cls.from_model(hf_model, arena=arena, kernels=kernels, model_name=model_name_or_path)
 
-    def check_length(self, total_tokens: int) -> None:
-        """Validate that `total_tokens` fits within the rotary embedding table capacity."""
+    def max_position_limit(self) -> int:
         limit = (
             int(self.engine.cos_sin_cache.shape[0])
             if self.engine.cos_sin_cache is not None
             else self.max_positions
         )
-        limit = min(self.max_positions, limit)
+        return min(self.max_positions, limit)
+
+    def check_length(self, total_tokens: int) -> None:
+        """Validate that `total_tokens` fits within the rotary embedding table capacity."""
+        limit = self.max_position_limit()
         if not 0 < int(total_tokens) <= limit:
             raise ValueError(
                 f"Sequence length {total_tokens} exceeds max_positions {limit}"
@@ -1412,12 +1472,36 @@ class StandaloneCLOREPipeline:
         if self.lm_head is None:
             raise RuntimeError("Pipeline has no `lm_head` attached for readout_logits")
         weight = getattr(self.lm_head, "weight", None)
-        if (candidate_token_ids is not None and weight is not None and weight.ndim == 2
-                and weight.dtype == normed_hidden.dtype and self._can_slice_head(candidate_token_ids)):
-            cand = torch.as_tensor(candidate_token_ids, dtype=torch.long, device=weight.device)
+        if (
+            candidate_token_ids is not None
+            and weight is not None
+            and weight.ndim == 2
+            and weight.dtype == normed_hidden.dtype
+            and isinstance(candidate_token_ids, (list, tuple))
+        ):
             bias = getattr(self.lm_head, "bias", None)
-            return F.linear(normed_hidden, weight.index_select(0, cand),
-                            None if bias is None else bias.index_select(0, cand)).float()
+            ckey = (
+                self.compute_logits,
+                id(self.lm_head),
+                id(weight),
+                weight.data_ptr(),
+                weight.shape,
+                id(bias),
+                -1 if bias is None else bias.data_ptr(),
+                weight.device,
+                tuple(candidate_token_ids),
+            )
+            cached = self._sliced_head_cache.get(ckey)
+            if cached is not None:
+                return F.linear(normed_hidden, cached[0], cached[1]).float()
+            if self._can_slice_head(candidate_token_ids):
+                cand = torch.as_tensor(candidate_token_ids, dtype=torch.long, device=weight.device)
+                w_sub = weight.index_select(0, cand)
+                b_sub = None if bias is None else bias.index_select(0, cand)
+                if len(self._sliced_head_cache) >= 8:
+                    self._sliced_head_cache.clear()
+                self._sliced_head_cache[ckey] = (w_sub, b_sub)
+                return F.linear(normed_hidden, w_sub, b_sub).float()
         project = self.compute_logits or self.lm_head
         logits = project(normed_hidden)
         if isinstance(logits, tuple):

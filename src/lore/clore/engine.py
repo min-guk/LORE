@@ -4,6 +4,7 @@ and `QCOL2 -> Paged KVArena` restoration over materialized `QCOL2` prefixes.
 
 from __future__ import annotations
 
+import contextlib
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
@@ -21,6 +22,9 @@ from lore.format.stores import QCOL2Dataset
 from lore.planner import BatchExecutionPlan
 
 
+_EMPTY_I64 = np.empty(0, dtype=np.int64)
+
+
 @dataclass(frozen=True)
 class PackedSuffixes:
     """Lightweight suffix sequence container satisfying `pack_columnar_batch`'s protocol."""
@@ -33,10 +37,20 @@ class PackedSuffixes:
 
     @classmethod
     def of(cls, sequences: Sequence[Sequence[int]]) -> "PackedSuffixes":
-        if not sequences:
+        n_seq = len(sequences)
+        if n_seq == 0:
             return cls(
-                ids=np.empty(0, dtype=np.int64),
-                lengths=np.empty(0, dtype=np.int64),
+                ids=_EMPTY_I64,
+                lengths=_EMPTY_I64,
+            )
+        if n_seq == 1:
+            s0 = sequences[0]
+            n0 = len(s0)
+            if n0 <= 0:
+                raise ValueError("Every suffix sequence must contain at least 1 token")
+            return cls(
+                ids=np.asarray(s0, dtype=np.int64),
+                lengths=np.array([n0], dtype=np.int64),
             )
         lens = np.array([len(seq) for seq in sequences], dtype=np.int64)
         if np.any(lens <= 0):
@@ -45,17 +59,34 @@ class PackedSuffixes:
         return cls(ids=flat, lengths=lens)
 
 
-@dataclass
 class CLOREBatchOutput:
     """Result of `CLOREEngine.execute(...)`."""
 
-    logits: torch.Tensor                  # [total_queries, vocab_or_candidates]
-    predictions: list[int]                # argmax index per query
-    stats: kv_columnar.ColumnarRunStats   # exact I/O, layer decode, L0 hoist, HBM cache, and early-exit metrics
-    wall_s: float
-    recomputed_anchors: int = 0
-    loaded_anchors: int = 0
-    early_exit_calibration: dict[int, dict[str, Any]] = field(default_factory=dict)
+    def __init__(
+        self,
+        logits: torch.Tensor,
+        predictions: list[int] | None = None,
+        stats: kv_columnar.ColumnarRunStats | None = None,
+        wall_s: float = 0.0,
+        recomputed_anchors: int = 0,
+        loaded_anchors: int = 0,
+        early_exit_calibration: dict[int, dict[str, Any]] | None = None,
+    ) -> None:
+        self.logits = logits
+        self._predictions = predictions
+        self.stats = stats if stats is not None else kv_columnar.ColumnarRunStats()
+        self.wall_s = wall_s
+        self.recomputed_anchors = recomputed_anchors
+        self.loaded_anchors = loaded_anchors
+        self.early_exit_calibration = (
+            early_exit_calibration if early_exit_calibration is not None else {}
+        )
+
+    @property
+    def predictions(self) -> list[int]:
+        if self._predictions is None:
+            self._predictions = [int(p) for p in self.logits.argmax(dim=-1).tolist()]
+        return self._predictions
 
 
 @dataclass
@@ -101,6 +132,10 @@ class CLOREEngine:
             raise ValueError(f"QCOL2 model mismatch: {dataset.index.model!r} vs {model!r}")
         self._decoded_cache = None
         self.dataset = dataset
+
+    def _device_ctx(self, device: torch.device | None = None):
+        dev = device if device is not None else self.pipeline.device
+        return torch.cuda.device(dev) if dev.type == "cuda" else contextlib.nullcontext()
 
     def _prefix_capacity(self) -> int:
         per_token = 2 * self.pipeline.num_kv_heads * self.pipeline.head_dim * 2
@@ -192,14 +227,15 @@ class CLOREEngine:
             for ids, h_kv in zip(batch_docs, host_kvs):
                 yield ids, h_kv
 
-        ds = QCOL2Dataset.write(
-            dst_dir,
-            records(),
-            model=eff_model,
-            codec=eff_codec,
-            row_group_tokens=eff_rg,
-            config=self.config,
-        )
+        with self.config.activate(), self._device_ctx():
+            ds = QCOL2Dataset.write(
+                dst_dir,
+                records(),
+                model=eff_model,
+                codec=eff_codec,
+                row_group_tokens=eff_rg,
+                config=self.config,
+            )
         self.bind_dataset(ds)
         return ds
 
@@ -275,39 +311,49 @@ class CLOREEngine:
         doc_specs: list[kv_columnar.ColumnarDocSpec] = []
         recomputed_anchors = 0
         loaded_anchors = 0
+        max_pos_limit = self.pipeline.max_position_limit()
+        ds_active = (
+            self.dataset
+            if (self.dataset is not None and self.config.planner.mode != "none")
+            else None
+        )
+        index_tokens = ds_active.index.tokens if ds_active is not None else None
+        max_sfx_cap = self.config.clore.max_suffix_tokens
 
-        with self.config.activate():
+        with self.config.activate(), self._device_ctx():
             for a_idx, (p_ids, sfx_group) in enumerate(zip(anchor_prefixes, suffixes_per_anchor)):
                 if not sfx_group:
                     continue
                 frame_arr = (
                     np.asarray(frame_ids_per_anchor[a_idx], dtype=np.int64)
                     if frame_ids_per_anchor is not None and len(frame_ids_per_anchor[a_idx]) > 0
-                    else np.empty(0, dtype=np.int64)
+                    else _EMPTY_I64
                 )
+                pf_len = len(p_ids) + int(frame_arr.shape[0])
                 for sfx in sfx_group:
-                    if not len(sfx):
+                    s_len = len(sfx)
+                    if not s_len:
                         raise ValueError("A suffix must contain at least one token")
-                    self.pipeline.check_length(len(p_ids) + len(frame_arr) + len(sfx))
+                    if not 0 < pf_len + s_len <= max_pos_limit:
+                        raise ValueError(
+                            f"Sequence length {pf_len + s_len} exceeds max_positions {max_pos_limit}"
+                        )
                 d_idx = None
-                if (
-                    self.dataset is not None
-                    and self.config.planner.mode != "none"
-                    and (allowed is None or a_idx in allowed)
-                ):
-                    d_idx = self.dataset.index.key_to_doc.get(self.dataset.key_of(p_ids))
-                if d_idx is not None:
-                    p_tok = int(self.dataset.index.tokens[d_idx])
+                if ds_active is not None and (allowed is None or a_idx in allowed):
+                    d_idx = ds_active.lookup_doc_index(p_ids)
+                if d_idx is not None and index_tokens is not None:
+                    p_tok = int(index_tokens[d_idx])
                     if p_tok > capacity:
                         raise ValueError(
                             f"Anchor {a_idx} has {p_tok} tokens, exceeding slab capacity {capacity}"
                         )
-                    cap = self.config.clore.max_suffix_tokens - len(frame_arr)
+                    cap = max_sfx_cap - int(frame_arr.shape[0])
                     start = used = 0
                     for end, suffix in enumerate(sfx_group):
-                        if len(suffix) > cap:
+                        s_len = len(suffix)
+                        if s_len > cap:
                             raise ValueError("Frame and one suffix exceed max_suffix_tokens")
-                        if used + len(suffix) > cap:
+                        if used + s_len > cap:
                             doc_specs.append(
                                 kv_columnar.ColumnarDocSpec(
                                     anchor=a_idx,
@@ -320,7 +366,7 @@ class CLOREEngine:
                                 )
                             )
                             start, used = end, 0
-                        used += len(suffix)
+                        used += s_len
                     doc_specs.append(
                         kv_columnar.ColumnarDocSpec(
                             anchor=a_idx,
@@ -347,6 +393,10 @@ class CLOREEngine:
 
             stats = kv_columnar.ColumnarRunStats()
             ee_cal_summary: dict[int, dict[str, Any]] = {}
+            sb_chunks: list[torch.Tensor] = []
+            qids_order: list[int] = []
+            in_order = recomputed_anchors == 0
+            expected_qid = 0
 
             if doc_specs and self.dataset is not None:
                 index = self.dataset.index
@@ -558,7 +608,7 @@ class CLOREEngine:
                         if (controller is not None and controller.is_calibrated)
                         else None
                     )
-                    prefetcher = kv_columnar.LayerPrefetcher(
+                    prefetcher = kv_columnar.make_layer_prefetcher(
                         torch,
                         plans,
                         active_source,
@@ -618,13 +668,24 @@ class CLOREEngine:
                         sb_logits = self.pipeline.readout_logits(
                             normed_sb, candidate_token_ids=candidate_token_ids
                         )
-                        row_cur = 0
-                        for (anc_id, _stg, p_start, p_end, _carried) in sb.groups:
-                            q_base = anchor_query_offsets[anc_id] + p_start
-                            n_ans = p_end - p_start
-                            for m_off in range(n_ans):
-                                out_logits_by_qid[q_base + m_off] = sb_logits[row_cur + m_off]
-                            row_cur += n_ans
+                        if recomputed_anchors == 0:
+                            sb_chunks.append(sb_logits)
+                            for (anc_id, _stg, p_start, p_end, _carried) in sb.groups:
+                                q_base = anchor_query_offsets[anc_id] + p_start
+                                n_ans = p_end - p_start
+                                if in_order and q_base == expected_qid:
+                                    expected_qid += n_ans
+                                else:
+                                    in_order = False
+                                qids_order.extend(range(q_base, q_base + n_ans))
+                        else:
+                            row_cur = 0
+                            for (anc_id, _stg, p_start, p_end, _carried) in sb.groups:
+                                q_base = anchor_query_offsets[anc_id] + p_start
+                                n_ans = p_end - p_start
+                                for m_off in range(n_ans):
+                                    out_logits_by_qid[q_base + m_off] = sb_logits[row_cur + m_off]
+                                row_cur += n_ans
 
                 if hbm_cache is not None:
                     stats.hbm_cache_hits = hbm_cache.hits
@@ -633,11 +694,23 @@ class CLOREEngine:
                     stats.hbm_cache_hits = decoded_cache.hits
                     stats.hbm_cache_bytes = decoded_cache.used_bytes
 
-        ordered_logits = torch.stack([out_logits_by_qid[i] for i in range(total_queries)], dim=0)
-        preds = ordered_logits.argmax(dim=-1).tolist()
+        if recomputed_anchors == 0 and sb_chunks:
+            cat_logits = sb_chunks[0] if len(sb_chunks) == 1 else torch.cat(sb_chunks, dim=0)
+            if in_order and expected_qid == total_queries:
+                ordered_logits = cat_logits
+            else:
+                inv_perm = np.empty(total_queries, dtype=np.int64)
+                inv_perm[np.asarray(qids_order, dtype=np.int64)] = np.arange(
+                    total_queries, dtype=np.int64
+                )
+                perm_t = torch.from_numpy(inv_perm).to(device=cat_logits.device)
+                ordered_logits = cat_logits.index_select(0, perm_t)
+            del sb_chunks
+        else:
+            ordered_logits = torch.stack([out_logits_by_qid[i] for i in range(total_queries)], dim=0)
         return CLOREBatchOutput(
             logits=ordered_logits,
-            predictions=[int(p) for p in preds],
+            predictions=None,
             stats=stats,
             wall_s=time.perf_counter() - t_start,
             recomputed_anchors=recomputed_anchors,
@@ -719,7 +792,7 @@ class CLOREEngine:
         if predicate_stopper is not None and len(groups) > 1:
             raise ValueError("Predicate stopper indices require one wave")
 
-        with self.config.activate():
+        with self.config.activate(), self._device_ctx():
             if hits:
                 assert ds is not None
                 active_source = source_override if source_override is not None else ds.source
@@ -806,7 +879,7 @@ class CLOREEngine:
         doc_lims: list[int] = []
         row_parts: list[torch.Tensor] = []
 
-        with self.config.activate():
+        with self.config.activate(), self._device_ctx(arena.device):
             for pref in prefixes:
                 khex = self.dataset.key_of(pref)
                 d_idx = index.doc_index(khex)
