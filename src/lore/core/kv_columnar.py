@@ -1358,6 +1358,53 @@ class LayerReadPlan:
     total_prefix_tokens: int
     max_slice_tokens: int
     step_id: int = -1  # global monotonic step across macro-batches (defaults to `layer`)
+    decoded_cache: Any = None
+    decoded_key: tuple | None = None
+    decoded_hit: Any = None
+
+
+class DecodedLayerCache:
+    """Bounded, engine-local storage for CUDA queries using host Zstd decoding.
+
+    Returning compressed GPU bytes to the CPU on a hit would repeat decoding
+    and both DMA transfers. Keep the exact packed BF16 layout instead. Never
+    treat a partial or reordered set of documents as the same layout.
+    """
+
+    def __init__(self, budget_bytes: int):
+        self.budget_bytes = budget_bytes
+        self.used_bytes = self.hits = 0
+        self._items = {}
+        self._lock = threading.Lock()
+
+    def prepare(self, plan: LayerReadPlan, layout: tuple) -> None:
+        key = (plan.layer, layout)
+        with self._lock:
+            plan.decoded_hit = self._items.get(key)
+            if plan.decoded_hit is None:
+                plan.decoded_cache, plan.decoded_key = self, key
+                return
+            self.hits += 1
+        # Preserve step numbering in LayerPrefetcher, but schedule no I/O.
+        plan.spans, plan.rg_entries, plan.slices = [], [], []
+        plan.total_read_bytes = plan.total_payload_bytes = plan.gap_bytes = 0
+
+    def stage(self, key, k_pin, v_pin, stream, torch):
+        """Publish a pair only after recording both copies on the DMA stream."""
+        size = 2 * k_pin.numel() * k_pin.element_size()
+        with self._lock:
+            if key in self._items or self.used_bytes + size > self.budget_bytes:
+                return None
+            try:
+                owned = torch.empty((2, *k_pin.shape), device=stream.device, dtype=k_pin.dtype)
+            except torch.cuda.OutOfMemoryError:
+                return None
+            k, v = owned.unbind(0)
+            k.copy_(k_pin, non_blocking=True)
+            v.copy_(v_pin, non_blocking=True)
+            self._items[key] = (k, v, stream.record_event())
+            self.used_bytes += size
+            return k, v
 
 
 def build_layer_read_plan(
@@ -2799,6 +2846,13 @@ class FlatPingPongPool:
     ) -> tuple[Any, Any, Any]:
         """Asynchronously H2D-copy and decode `plan` into ping-pong `slot` (0 host blocking!)."""
         t = self.torch
+        if plan.decoded_hit is not None:
+            k, v, ready = plan.decoded_hit
+            stream = t.cuda.current_stream(self.device)
+            stream.wait_event(ready)
+            k.record_stream(stream)
+            v.record_stream(stream)
+            return k, v, None
         total_p = plan.total_prefix_tokens
         if total_p > self.max_prefix_tokens:
             new_max = max(total_p, self.max_prefix_tokens + (self.max_prefix_tokens >> 2))
@@ -2826,8 +2880,16 @@ class FlatPingPongPool:
                 ev_began = t.cuda.Event(enable_timing=True) if record_profile else None
                 if ev_began is not None:
                     ev_began.record(self.h2d_stream)
-                k_out.copy_(k_pin[:total_p], non_blocking=True)
-                v_out.copy_(v_pin[:total_p], non_blocking=True)
+                staged = None
+                if plan.decoded_cache is not None:
+                    staged = plan.decoded_cache.stage(
+                        plan.decoded_key, k_pin[:total_p], v_pin[:total_p], self.h2d_stream, t
+                    )
+                if staged is None:
+                    k_out.copy_(k_pin[:total_p], non_blocking=True)
+                    v_out.copy_(v_pin[:total_p], non_blocking=True)
+                else:
+                    k_out, v_out = staged
                 host_ev.record(self.h2d_stream)
                 if record_profile:
                     ev_end = t.cuda.Event(enable_timing=True)
@@ -2836,6 +2898,9 @@ class FlatPingPongPool:
                         (total_p, ev_began, ev_end, time.perf_counter() - t_host0))
                 self.restore_done[slot].record(self.h2d_stream)
                 self.slot_used[slot] = True
+            if staged is not None:
+                k_out.record_stream(t.cuda.current_stream(self.device))
+                v_out.record_stream(t.cuda.current_stream(self.device))
             return k_out, v_out, host_ev
 
         ctx = (t.cuda.stream(self.restore_stream)
@@ -3880,6 +3945,10 @@ def pack_columnar_batch(
 
     col_meta: dict[str, Any] = {
         "cu_sfx": cu_sfx_t,
+        # Check once on the host, before FA2 would otherwise synchronize the
+        # device twice per layer. Unused shared prefixes can have zero queries.
+        "sfx_nonempty": all(a < b for a, b in zip(cu_sfx, cu_sfx[1:])),
+        "doc_queries_nonempty": all(a < b for a, b in zip(cu_q_doc, cu_q_doc[1:])),
         "max_sfx": int(max_sfx),
         "cu_q_doc": cu_q_doc_t,
         "cu_k_pre": cu_k_pre_t,
@@ -4235,6 +4304,9 @@ def execute_columnar_prefix_group(
                 q, k, v, residuals[k_idx] = pipeline.before_attention(
                     hiddens[k_idx], residuals[k_idx], sb.positions, layer_mod
                 )
+            # The previous MLP output is dead once QKV and the residual exist.
+            # Release the full token matrix before allocating attention scratch.
+            hiddens[k_idx] = None
 
             meta_for_layer = sb_meta_cache[k_idx].get(kv_layout_key)
             if meta_for_layer is None:
@@ -4265,6 +4337,7 @@ def execute_columnar_prefix_group(
             hiddens[k_idx] = pipeline.after_attention(
                 o_in, o_scale, residuals[k_idx], layer_mod
             )
+            del o_in, o_scale
         del o_outs
 
         # 2b. Wave-1 Pilot Activation Capture (when calibrating on Group 0)

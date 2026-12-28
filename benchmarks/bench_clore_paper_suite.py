@@ -281,6 +281,7 @@ def run_clore_paper_suite(
         fast_cfg = LOREConfig.create(columnar_exec_mode="fast", hbm_cache_gb=0.25)
         fast_eng = CLOREEngine(pipeline, dataset=ds_rg, config=fast_cfg)
         stream_hits: list[int] = []
+        stream_reads: list[int] = []
         for q_i in range(5):
             q_sfx = [220 + q_i, 226, 227]
             st_out = fast_eng.execute(
@@ -291,9 +292,17 @@ def run_clore_paper_suite(
                 hbm_cache_gb=0.25,
             )
             stream_hits.append(int(st_out.stats.hbm_cache_hits))
+            stream_reads.append(int(st_out.stats.loaded_bytes))
+            uncached = engine.execute(
+                corpus, [[q_sfx] for _ in corpus], candidate_token_ids=yes_no_ids,
+                execution_mode="memory_efficient",
+            )
+            assert torch.equal(uncached.logits, st_out.logits), "Cache changed query logits"
         assert stream_hits[-1] > 0, f"Expected HBMLayerSlabCache hits by Q5, got {stream_hits}"
         results["Q6_stretto_5query_hbm_slab_cache"] = {
             "cumulative_hbm_slab_hits_q1_to_q5": stream_hits,
+            "loaded_bytes_q1_to_q5": stream_reads,
+            "logits_equal_to_uncached": True,
         }
 
         # ---- Q7A: Wave-1 Pilot + Wave-2 `pilot_crc` Physical Layer Early-Exit ----
@@ -483,8 +492,8 @@ def main() -> int:
 
     replicas = None
     if args.devices:
-        if args.smoke_cpu or not args.model:
-            parser.error("--devices needs a real checkpoint and cannot be used with --smoke-cpu")
+        if args.smoke_cpu:
+            parser.error("--devices cannot be used with --smoke-cpu")
         devices = [torch.device(d) for d in args.devices]
         if (len(devices) < 2 or len(set(devices)) != len(devices)
                 or any(d.type != "cuda" or d.index is None or d.index >= torch.cuda.device_count()
@@ -493,9 +502,12 @@ def main() -> int:
         replicas = []
         for dev in devices:
             with torch.cuda.device(dev):
-                replica = StandaloneCLOREPipeline.from_pretrained(
-                    args.model, device=str(dev), loader=args.loader, quantization=args.quantization,
-                )
+                if args.model:
+                    replica = StandaloneCLOREPipeline.from_pretrained(
+                        args.model, device=str(dev), loader=args.loader, quantization=args.quantization,
+                    )
+                else:
+                    replica = build_synthetic_qwen3_pipeline(device=str(dev))
             if replica.device != dev:
                 raise RuntimeError(f"Model landed on {replica.device}, expected {dev}")
             replicas.append(replica)

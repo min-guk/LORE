@@ -1,0 +1,50 @@
+{
+  "kind": "replica_check",
+  "revision": "1cfa9a7208912126459214e8b04321603b3df60c",
+  "passed": true,
+  "devices": [
+    "NVIDIA RTX A5000",
+    "NVIDIA RTX A5000"
+  ],
+  "cases": [
+    {
+      "query": "SUPPORT-1",
+      "input_sha256": "2f5915d637d958e689ac3d4ecc13e4cf5e34f84c37b35b25e90ef22273420d37",
+      "logits_sha256": "dbb31d700d9099c26b9bd0588ea0f89f7c6218294dddb589d9c59e09205ca51a",
+      "calls_per_gpu": [
+        534,
+        366
+      ],
+      "decisions_equal": true,
+      "loaded_bytes": 6297993216,
+      "logits_equal": true,
+      "reads_equal": true
+    },
+    {
+      "query": "SUPPORT-2",
+      "input_sha256": "ff830903665dfb06e18119cf8f5cace67d77caaffd6b82e8d1077e0cd932bdab",
+      "logits_sha256": "c195956c49b3cb17fa15e148b85dec8dd798a3643f833981ad7a7e1ae400425f",
+      "calls_per_gpu": [
+        426,
+        346
+      ],
+      "decisions_equal": true,
+      "loaded_bytes": 19071664128,
+      "logits_equal": true,
+      "reads_equal": true
+    },
+    {
+      "query": "CUAD-5",
+      "input_sha256": "81da2af44d8c55deacac6192f5a6ccb4bbe33b6d10349ce214e6ed37d75fd117",
+      "logits_sha256": "d5fbaf6fa2f080d7df1bb50f4a891a8d6cef571ce147c8d2b2f0b536a61a393e",
+      "calls_per_gpu": [
+        28,
+        17
+      ],
+      "decisions_equal": true,
+      "loaded_bytes": 49055662080,
+      "logits_equal": true,
+      "reads_equal": true
+    }
+  ]
+}

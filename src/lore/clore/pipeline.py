@@ -882,6 +882,7 @@ class StandaloneAttentionEngine:
                 causal=True,
                 fa_version=ver,
                 output=target,
+                queries_nonempty=col_meta.get("sfx_nonempty", False),
             )
             fa_frame = col_meta.get("frame_attn")
             if fa_frame is not None:
@@ -910,6 +911,7 @@ class StandaloneAttentionEngine:
             col_meta["max_sfx"],
             causal=True,
             fa_version=ver,
+            queries_nonempty=col_meta.get("sfx_nonempty", False),
         )
 
         src = col_meta.get("source")
@@ -929,6 +931,7 @@ class StandaloneAttentionEngine:
             col_meta["max_k_pre"],
             causal=False,
             fa_version=ver,
+            queries_nonempty=col_meta.get("doc_queries_nonempty", False),
         )
 
         fa_frame = col_meta.get("frame_attn")
@@ -1333,7 +1336,7 @@ class StandaloneCLOREPipeline:
         if row_to_base is not None:
             residual = base_hidden.index_select(
                 0, row_to_base.to(device=base_hidden.device, dtype=torch.int64)
-            ).clone()
+            )
         else:
             residual = (
                 base_hidden.unsqueeze(0)
@@ -1357,7 +1360,9 @@ class StandaloneCLOREPipeline:
         mlp = layer.mlp
         if hasattr(mlp, "gate_up_proj") and hasattr(mlp, "down_proj"):
             gate_up = engine.gemm(g_in, g_scale, mlp.gate_up_proj)
+            del hidden, g_in, g_scale
             d_in, d_scale = engine.activation_quant(gate_up)
+            del gate_up
             return engine.gemm(d_in, d_scale, mlp.down_proj)
         if hasattr(mlp, "gate_proj") and hasattr(mlp, "up_proj") and hasattr(mlp, "down_proj"):
             gate = engine.gemm(g_in, g_scale, mlp.gate_proj)
@@ -1366,6 +1371,37 @@ class StandaloneCLOREPipeline:
             return engine.gemm(d_in, d_scale, mlp.down_proj)
         out = mlp(g_in)
         return out[0] if isinstance(out, tuple) else out
+
+    def _can_slice_head(self, ids: Sequence[int]) -> bool:
+        """Only bypass the full vocabulary for a plain, unsharded projection."""
+        head = self.lm_head
+        if self.compute_logits is None:
+            return type(head) is nn.Linear
+        # vLLM Qwen3 normally invokes a LogitsProcessor. Slicing its weight is
+        # equivalent only without TP, quantization, adapters or post-processing.
+        owner = getattr(self.compute_logits, "__self__", None)
+        if (type(owner).__module__ != "vllm.model_executor.models.qwen3"
+                or type(owner).__name__ != "Qwen3ForCausalLM"
+                or getattr(self.compute_logits, "__func__", None) is not type(owner).compute_logits
+                or getattr(owner, "lm_head", None) is not head):
+            return False
+        proc = getattr(owner, "logits_processor", None)
+        method = getattr(head, "quant_method", None)
+        return (
+            type(proc).__module__ == "vllm.model_executor.layers.logits_processor"
+            and type(proc).__name__ == "LogitsProcessor"
+            and type(head).__module__ == "vllm.model_executor.layers.vocab_parallel_embedding"
+            and type(head).__name__ == "ParallelLMHead"
+            and type(method).__module__ == type(head).__module__
+            and type(method).__name__ == "UnquantizedEmbeddingMethod"
+            and getattr(head, "tp_size", 0) == 1 and getattr(head, "bias", None) is None
+            and getattr(proc, "logits_as_input", True) is False
+            and getattr(proc, "soft_cap", True) is None and getattr(proc, "scale", None) == 1.0
+            and getattr(proc, "head_dtype", None) in (None, head.weight.dtype)
+            and not proc._forward_hooks and not proc._forward_pre_hooks
+            and isinstance(ids, (list, tuple))
+            and all(0 <= i < getattr(proc, "org_vocab_size", 0) for i in ids)
+        )
 
     def readout_logits(
         self,
@@ -1377,10 +1413,9 @@ class StandaloneCLOREPipeline:
             raise RuntimeError("Pipeline has no `lm_head` attached for readout_logits")
         weight = getattr(self.lm_head, "weight", None)
         if (candidate_token_ids is not None and weight is not None and weight.ndim == 2
-                and weight.dtype == normed_hidden.dtype and type(self.lm_head) is nn.Linear
-                and self.compute_logits is None):
+                and weight.dtype == normed_hidden.dtype and self._can_slice_head(candidate_token_ids)):
             cand = torch.as_tensor(candidate_token_ids, dtype=torch.long, device=weight.device)
-            bias = self.lm_head.bias
+            bias = getattr(self.lm_head, "bias", None)
             return F.linear(normed_hidden, weight.index_select(0, cand),
                             None if bias is None else bias.index_select(0, cand)).float()
         project = self.compute_logits or self.lm_head

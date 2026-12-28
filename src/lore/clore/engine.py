@@ -85,6 +85,7 @@ class CLOREEngine:
         if arena is not None:
             self.pipeline.engine.arena = arena
         self.dataset: QCOL2Dataset | None = None
+        self._decoded_cache: kv_columnar.DecodedLayerCache | None = None
         if dataset is not None:
             self.bind_dataset(dataset)
 
@@ -98,6 +99,7 @@ class CLOREEngine:
             raise ValueError("QCOL2 requires compatible layer and KV head geometry and BF16 activations")
         if model and dataset.index.model and dataset.index.model != model:
             raise ValueError(f"QCOL2 model mismatch: {dataset.index.model!r} vs {model!r}")
+        self._decoded_cache = None
         self.dataset = dataset
 
     def _prefix_capacity(self) -> int:
@@ -198,7 +200,7 @@ class CLOREEngine:
             row_group_tokens=eff_rg,
             config=self.config,
         )
-        self.dataset = ds
+        self.bind_dataset(ds)
         return ds
 
     @torch.no_grad()
@@ -422,7 +424,16 @@ class CLOREEngine:
 
                 max_group_toks = max(g.total_prefix_tokens for g in groups)
                 hbm_cache = None
-                if eff_col_mode in ("fast", "auto") and eff_hbm_gb > 0:
+                fast = eff_col_mode in ("fast", "auto") and eff_hbm_gb > 0
+                cpu_zstd = dev.type == "cuda" and index.codec_id == kv_store.CODECS["bf16zc"]
+                if fast and cpu_zstd and eff_ee_mode == "off" and source_override is None:
+                    budget = int(eff_hbm_gb * (1 << 30))
+                    if self._decoded_cache is None or self._decoded_cache.budget_bytes != budget:
+                        self._decoded_cache = kv_columnar.DecodedLayerCache(budget)
+                else:
+                    self._decoded_cache = None
+                decoded_cache = self._decoded_cache
+                if fast and not cpu_zstd:
                     hbm_cache = kv_columnar.ensure_hbm_slab_cache(
                         torch,
                         index,
@@ -456,7 +467,10 @@ class CLOREEngine:
 
                 stats.pingpong_bytes = pool.bytes_allocated
                 stats.window_slots = pool.num_slots
-                stats.col_mode = eff_col_mode if hbm_cache is not None else "memory_efficient"
+                stats.col_mode = (
+                    eff_col_mode if hbm_cache is not None or decoded_cache is not None
+                    else "memory_efficient"
+                )
 
                 controller: early_exit.ColumnarEarlyExitController | None = None
                 if eff_ee_mode in ("logit_lens", "pilot_ltt", "pilot_crc") and index.layers >= 4:
@@ -523,6 +537,10 @@ class CLOREEngine:
                         )
                         for l_i in range(index.layers)
                     ]
+                    if decoded_cache is not None:
+                        layout = (tuple(grp.doc_indices), tuple(grp.doc_prefix_limits))
+                        for layer_plan in plans:
+                            decoded_cache.prepare(layer_plan, layout)
                     use_cpu_dec = kv_store.should_cpu_decode_columnar(
                         index.codec_id,
                         max((p.total_read_bytes for p in plans), default=0),
@@ -551,7 +569,7 @@ class CLOREEngine:
                         piece_bytes=index.piece_bytes,
                         heads=index.heads,
                         dim=index.dim,
-                        cpu_decode=use_cpu_dec,
+                        cpu_decode=use_cpu_dec and any(p.rg_entries for p in plans),
                         alpha_s=rm.get("alpha_s", 0.0),
                         pause_steps=ee_pause,
                     )
@@ -611,6 +629,9 @@ class CLOREEngine:
                 if hbm_cache is not None:
                     stats.hbm_cache_hits = hbm_cache.hits
                     stats.hbm_cache_bytes = hbm_cache.used_bytes
+                elif decoded_cache is not None:
+                    stats.hbm_cache_hits = decoded_cache.hits
+                    stats.hbm_cache_bytes = decoded_cache.used_bytes
 
         ordered_logits = torch.stack([out_logits_by_qid[i] for i in range(total_queries)], dim=0)
         preds = ordered_logits.argmax(dim=-1).tolist()

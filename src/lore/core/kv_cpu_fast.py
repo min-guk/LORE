@@ -250,6 +250,26 @@ def _find_libzstd_path() -> str:
     return ""
 
 
+_NATIVE_FLAGS = ("-O3", "-march=native", "-fopenmp", "-fPIC")
+
+
+def _native_tag() -> str:
+    """Key the shared object by the compiler's effective target as well as its source.
+
+    A shared home directory may serve both AVX2 and AVX-512 hosts. Loading
+    the wrong object can terminate the process with SIGILL before a fallback.
+    """
+    macros = subprocess.check_output(
+        ["gcc", *_NATIVE_FLAGS, "-dM", "-E", "-x", "c", "-"],
+        input=b"", stderr=subprocess.DEVNULL,
+    )
+    if not macros.strip():
+        raise RuntimeError("Compiler did not report its native target")
+    target = b"\n".join(sorted(macros.splitlines()))
+    key = _C_SOURCE.encode() + b"\0" + " ".join(_NATIVE_FLAGS).encode() + b"\0" + target
+    return hashlib.sha256(key).hexdigest()[:20]
+
+
 def get_fast_lib() -> tuple[Any | None, bool]:
     """Compile/load the native C+OpenMP+SIMD helper; returns (cdll_or_None, has_native_zstd)."""
     with _LIB_LOCK:
@@ -261,7 +281,7 @@ def get_fast_lib() -> tuple[Any | None, bool]:
         )
         try:
             os.makedirs(cache_root, exist_ok=True)
-            tag = hashlib.sha256(_C_SOURCE.encode("utf-8")).hexdigest()[:16]
+            tag = _native_tag()
             so_path = os.path.join(cache_root, f"kv_cpu_fast_{tag}.so")
             if not os.path.exists(so_path):
                 c_path = os.path.join(cache_root, f"kv_cpu_fast_{tag}.{os.getpid()}.c")
@@ -271,8 +291,7 @@ def get_fast_lib() -> tuple[Any | None, bool]:
                 try:
                     subprocess.run(
                         [
-                            "gcc", "-O3", "-march=native", "-fopenmp",
-                            "-shared", "-fPIC", c_path, "-ldl", "-o", tmp_so,
+                            "gcc", *_NATIVE_FLAGS, "-shared", c_path, "-ldl", "-o", tmp_so,
                         ],
                         check=True,
                         stdout=subprocess.DEVNULL,

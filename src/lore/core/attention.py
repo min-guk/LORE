@@ -336,6 +336,7 @@ def varlen_sdpa_with_lse(
     fa_version: int | None = None,
     output: torch.Tensor | None = None,
     force_pytorch: bool = False,
+    queries_nonempty: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run varlen or paged GQA FlashAttention (FA2/FA3/FA4) returning `(out [N_q, H, D], lse [H, N_q])`."""
     if q.ndim != 3:
@@ -392,7 +393,7 @@ def varlen_sdpa_with_lse(
                 # 2) zero-length sequences in cu_seqlens_q mis-stride softmax_lse.
                 if version == 2 and block_table is None:
                     max_q_eff = max(2, max_q_eff)
-                    if q.shape[0] > 0:
+                    if q.shape[0] > 0 and not queries_nonempty:
                         qlens = cu_q_i32[1:] - cu_q_i32[:-1]
                         zero_mask = qlens == 0
                         if bool(zero_mask.any().item()):
