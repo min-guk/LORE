@@ -29,6 +29,7 @@ import numpy as np
 from PIL import Image
 
 from lore.core import kv_store
+from lore.core.types import lore_env
 
 Modality = Literal["text", "image", "audio"]
 ExecutionMode = Literal[
@@ -523,6 +524,8 @@ class VLLMMultimodalBackend(MultimodalBackendBase):
             llm_kwargs["enforce_eager"] = True
         if kv_transfer_cfg is not None:
             llm_kwargs["kv_transfer_config"] = kv_transfer_cfg
+            os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+            os.environ.pop("PYTORCH_ALLOC_CONF", None)
         if mode == "clore_worker":
             llm_kwargs["worker_cls"] = "lore.vllm.CLOREWorker"
 
@@ -550,12 +553,28 @@ class VLLMMultimodalBackend(MultimodalBackendBase):
             except Exception:
                 pass
 
+        if os.environ.get("QUAIL_KV_DUMP") and mode in ("lore", "load_all") and "QUAIL_KV_PREFIX_END_TOKENS" not in os.environ:
+            # Delimit reusable document prefix right at ALIGN_PAD_TEXT BEFORE spawning EngineCore
+            try:
+                from transformers import AutoTokenizer
+
+                _pre_tok = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
+                core_pad = "--- END OF DOCUMENT CONTEXT (CACHED REFERENCE RECORD FOR ANALYTICAL QUERY) ---\n"
+                pad_ids = _pre_tok.encode(core_pad, add_special_tokens=False)
+                if pad_ids:
+                    os.environ["QUAIL_KV_PREFIX_END_TOKENS"] = ",".join(str(t) for t in pad_ids)
+            except Exception:
+                pass
+
+        os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
         self.llm = LLM(**llm_kwargs)
         self.tokenizer = self.llm.get_tokenizer()
 
     def close(self) -> None:
         """Release vLLM EngineCore subprocess and GPU HBM cleanly between steps."""
         import gc
+        import multiprocessing
+        import threading
 
         try:
             self.reset_query_state()
@@ -564,14 +583,28 @@ class VLLMMultimodalBackend(MultimodalBackendBase):
         llm = getattr(self, "llm", None)
         self.llm = None  # type: ignore[assignment]
         if llm is not None:
-            try:
-                eng = getattr(llm, "llm_engine", None)
-                ec = getattr(eng, "engine_core", None)
-                if ec is not None and hasattr(ec, "shutdown"):
-                    ec.shutdown()
-            except Exception:
-                pass
+            def _shutdown_ec(obj: Any) -> None:
+                try:
+                    eng = getattr(obj, "llm_engine", None)
+                    ec = getattr(eng, "engine_core", None)
+                    if ec is not None and hasattr(ec, "shutdown"):
+                        ec.shutdown()
+                except Exception:
+                    pass
+
+            t = threading.Thread(target=_shutdown_ec, args=(llm,), daemon=True)
+            t.start()
+            t.join(timeout=8.0)
             del llm
+        for child in multiprocessing.active_children():
+            if "EngineCore" in getattr(child, "name", "") or not t.is_alive():
+                try:
+                    child.terminate()
+                    child.join(timeout=2.0)
+                    if child.is_alive():
+                        child.kill()
+                except Exception:
+                    pass
         try:
             from vllm.distributed.parallel_state import (
                 destroy_distributed_environment,
@@ -825,9 +858,27 @@ class VLLMMultimodalBackend(MultimodalBackendBase):
         elapsed = time.perf_counter() - t0
 
         # Optionally also convert `.qkv` files into 256-token `.lmc` chunks so LMCache
-        # shares the exact same materialized KV activations!
+        # shares the exact same materialized KV activations! (Skipped when virtual LMCacheSource
+        # serves 256-token chunks directly from _manifest.json + .qkv, or when HBM is tight.)
         lmc_chunks = 0
-        if dump_lmcache_too and self.store_dir and os.path.isdir(self.store_dir):
+        skip_lmc_disk = os.environ.get("QUAIL_LMC_SKIP_DISK_CONVERT", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        if not skip_lmc_disk and dump_lmcache_too and self.store_dir and os.path.isdir(self.store_dir):
+            try:
+                import torch as _t_chk
+                if _t_chk.cuda.is_available() and _t_chk.cuda.mem_get_info()[0] < (8 << 30):
+                    print(
+                        "[materialize] Free HBM < 8 GiB while vLLM EngineCore is resident; "
+                        "skipping disk .lmc conversion (LMCacheSource serves virtual 256-tok chunks from _manifest.json).",
+                        flush=True,
+                    )
+                    skip_lmc_disk = True
+            except Exception:
+                pass
+        if not skip_lmc_disk and dump_lmcache_too and self.store_dir and os.path.isdir(self.store_dir):
             lmc_chunks = convert_qkv_store_to_lmcache(
                 self.store_dir, model_spec=os.environ["QUAIL_VLLM_MODEL_SPEC"]
             )
@@ -992,15 +1043,20 @@ def convert_qkv_store_to_lmcache(store_dir: str, model_spec: str) -> int:
     for entry in os.scandir(store_dir):
         if not entry.name.endswith(".meta"):
             continue
-        meta = json.load(open(entry.path))
+        with open(entry.path) as mf:
+            meta = json.load(mf)
         tokens = int(meta.get("tokens", 0))
-        if tokens < kv_store.LMCACHE_CHUNK:
+        b256 = meta.get("b256") or (meta.get("b16_chain") or [])[15::16]
+        if tokens < kv_store.LMCACHE_CHUNK or not b256:
             continue
         qkv_path = os.path.join(store_dir, meta["name"])
         if not os.path.exists(qkv_path):
             continue
+        if all(os.path.exists(os.path.join(store_dir, f"{dg}.lmc")) for dg in b256):
+            continue
         # Only convert directly if chunks aren't already dumped via LMCacheKVConnectorV1
-        raw = open(qkv_path, "rb").read()
+        with open(qkv_path, "rb") as qf:
+            raw = qf.read()
         if raw[:4] == kv_store.MAGIC3:
             continue
         _, p_hdr, layers, heads, dim, cid = kv_store._HDR.unpack_from(raw, 0)
@@ -1011,19 +1067,18 @@ def convert_qkv_store_to_lmcache(store_dir: str, model_spec: str) -> int:
         buf = torch.frombuffer(bytearray(raw[kv_store.HEADER_BYTES :]), dtype=torch.uint8).to(dev)
         kv = kv_store.decode(torch, buf, cid, layers, heads, dim, p_hdr, ext)
         # Reconstruct LMCache chunk files keyed by b256 if stored in meta
-        b256 = meta.get("b256") or []
-        if b256:
-            total = len(b256) * kv_store.LMCACHE_CHUNK
-            tm = kv[:, :, :total].permute(2, 0, 1, 3, 4).contiguous()
-            for idx, dg in enumerate(b256):
-                cpath = os.path.join(store_dir, f"{dg}.lmc")
-                if not os.path.exists(cpath):
-                    chunk_bytes = tm[
-                        idx * kv_store.LMCACHE_CHUNK : (idx + 1) * kv_store.LMCACHE_CHUNK
-                    ].contiguous().view(torch.uint8).cpu().numpy().tobytes()
-                    with open(cpath, "wb") as f:
-                        f.write(chunk_bytes)
-                    written += 1
+        total = len(b256) * kv_store.LMCACHE_CHUNK
+        tm = kv[:, :, :total].permute(2, 0, 1, 3, 4).contiguous()
+        for idx, dg in enumerate(b256):
+            cpath = os.path.join(store_dir, f"{dg}.lmc")
+            if not os.path.exists(cpath):
+                chunk_bytes = tm[
+                    idx * kv_store.LMCACHE_CHUNK : (idx + 1) * kv_store.LMCACHE_CHUNK
+                ].contiguous().view(torch.uint8).cpu().numpy().tobytes()
+                with open(cpath, "wb") as f:
+                    f.write(chunk_bytes)
+                written += 1
+        del tm, kv, buf
     return written
 
 
@@ -1213,7 +1268,7 @@ class LORESemanticRuntime:
             )
             for d in right_docs
         ]
-        if os.environ.get("QUAIL_LORE_JOIN_FLIP", "1") == "0":
+        if (lore_env("QUAIL_LORE_JOIN_FLIP", "0") or "0") != "1":
             anchor_side = "left"
         else:
             anchor_side = kv_store.choose_join_anchor_side(

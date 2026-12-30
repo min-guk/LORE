@@ -140,6 +140,8 @@ from typing import Any
 
 from lore.core.types import lore_env
 
+from lore.core import kv_policy
+
 MAGIC = b"QKV1"
 # chunked files: the prefix in token chunks, each its own payload, so a read of the
 # file's first bytes holds the first chunks (_EXT holds chunk tokens and chunk count)
@@ -302,7 +304,7 @@ def adaptive_reads() -> bool:
     does not depend on when reads land, so the same query decides the same in every
     run.
     """
-    return _env("QUAIL_KV_ADAPTIVE") == "1"
+    return kv_policy.selector() == "native" and _env("QUAIL_KV_ADAPTIVE") == "1"
 
 
 MIN_PASS_CAP = 16384  # tokens: the floor before 12/09 (loop T); see min_pass_cap()
@@ -529,7 +531,7 @@ def fallback_mode() -> int:
     Off until the prefill time is measured on this GPU and model: a fallback
     weighs a document's prefill seconds against its read.
     """
-    if backend_mode() == "lmcache":
+    if backend_mode() == "lmcache" or kv_policy.selector() != "native":
         return 0
     # Enable live hysteresis fallback by default for calibrated/cost plans too;
     # keep OFF only for unconditional load-all / lmcache (and explicit FALLBACK=0).
@@ -577,6 +579,10 @@ def plan_mode():
     """
     if backend_mode() == "lmcache":
         return "lmcache"
+    if kv_policy.selector() != "native":
+        if not calibrated():
+            raise RuntimeError("KV selection needs a calibrated profile")
+        return "calibrated"
     plan = lore_env("QUAIL_KV_PLAN", "calibrated")
     return plan if plan in ("fraction", "all") or calibrated() else "fraction"
 
@@ -1732,13 +1738,34 @@ def parents_first() -> bool:
     return parents_first_mode() != "off"
 
 
+def topological_ancestors_first(loads, parent):
+    """Preserve `loads` order while pulling any unplaced ancestor in `loads` ahead of its child."""
+    wanted = set(loads)
+    placed, order = set(), []
+    for a in loads:
+        if a not in wanted or a in placed:
+            continue
+        chain, cur, hops = [a], (parent[a] if a < len(parent) else None), 0
+        while cur is not None and hops <= len(parent):
+            if cur in wanted and cur not in placed:
+                chain.append(cur)
+            cur = parent[cur] if cur < len(parent) else None
+            hops += 1
+        for node in reversed(chain):
+            if node not in placed:
+                placed.add(node)
+                order.append(node)
+    return order
+
+
 def demand_order(loads, queue, parent, lengths):
     """Planned loads in the order the queued documents need them.
 
     Walks the queue (the documents to prefill, in admission order); for each, its
     ancestors in the prefix tree that are planned loads not yet placed, root first,
     so the head of the queue can run as soon as possible. The loads nothing queued
-    waits on follow, longest first.
+    waits on follow, longest first, while pulling any loaded ancestor ahead of its
+    loaded descendant so bounded pinned staging never deadlocks waiting on unread parents.
 
     Args:
         loads: Planned loads (anchors).
@@ -1749,16 +1776,17 @@ def demand_order(loads, queue, parent, lengths):
     wanted = set(loads)
     placed, order = set(), []
     for a in queue:
-        chain, p, hops = [], parent[a], 0
+        chain, p, hops = [], (parent[a] if a < len(parent) else None), 0
         while p is not None and hops <= len(parent):
             if p in wanted and p not in placed:
                 chain.append(p)
-            p, hops = parent[p], hops + 1
+            p = parent[p] if p < len(parent) else None
+            hops += 1
         for p in reversed(chain):
             placed.add(p)
             order.append(p)
     rest = sorted((a for a in loads if a not in placed), key=lambda a: -lengths[a])
-    return order + rest
+    return topological_ancestors_first(order + rest, parent)
 
 
 def read_order_johnson() -> bool:
@@ -1911,6 +1939,29 @@ class DevicePace:
             time.sleep(delay)
 
 
+def select_batch(batch, available, q, model, sizes, *, ids=None, prior=None,
+                 initial_io_s=0.0, setup_s=0.0):
+    """Compare plans on the same read model before issuing a GET."""
+    bandwidth = planned_bps(model)
+
+    def read_cost(nodes):
+        chunks = max(1, int(model["chunk"]))
+        jobs = sum(max(1, math.ceil(sizes[i] / chunks)) for i in nodes)
+        parallel = max(1, min(int(model["connections"]), jobs))
+        service = sum(read_seconds(model, sizes[i]) for i in sorted(nodes))
+        transfer = sum(sizes[i] for i in nodes) / bandwidth
+        first = max(model["alpha_s"], model.get("alpha_p95_s", 0.0))
+        first += min(chunks, max(sizes[i] for i in nodes)) / model["conn_Bps"]
+        return max(first, service / parallel, transfer)
+
+    return kv_policy.decide(
+        batch, available, q, bandwidth, kv_policy.selector(), read_cost=read_cost,
+        extra=kv_policy.lookahead(), prior=prior, pending=initial_io_s,
+        setup=setup_s + float(_env("QUAIL_KV_SETUP_US") or 0) * 1e-6,
+        dispatch=float(_env("QUAIL_KV_DISPATCH_US") or 0) * 1e-6, ids=ids,
+    )
+
+
 def tier_read_seconds(model, num_bytes):
     """Seconds one document adds to its tier's busy time."""
     return max(
@@ -2053,12 +2104,54 @@ def active_limit_anchors(
 
 def replan_enabled() -> bool:
     """Whether online early-pass selectivity/limit replanning is enabled."""
-    return _env("QUAIL_KV_REPLAN") != "0"
+    return kv_policy.selector() == "native" and _env("QUAIL_KV_REPLAN") != "0"
 
 
 def tree_plan_enabled() -> bool:
     """Whether shared-prefix batches use exact Tree-DP planning (default on)."""
     return _env("QUAIL_KV_TREE_PLAN") != "0"
+
+
+def storage_tree_parents(
+    lengths,
+    parents,
+    shared,
+    page_tokens: int = 16,
+) -> tuple[list[int | None] | None, list[int]]:
+    """Keep storage parent edges only when an ancestor's aligned KV pages prefix `a`.
+
+    `quail.common.tokens.prefix_tree` links independent sibling documents that merely
+    share a short system preamble (`shared[a] = 32 << lengths[p] = 1029`) to whichever
+    row sits at array index 0. Requiring row 0's full private body `[0..L_0)` as a
+    mandatory storage ancestor breaks selective storage when subsequent queries filter
+    or reorder rows (`SALES-2,3,4`) or retain row 0 in HBM. Walking up to the nearest
+    ancestor `cur` with `(lengths[cur] // P) * P <= shared` preserves true cumulative
+    prefix trees (`AGENT`, `REL_AGENT`) while keeping sibling documents independent
+    without consulting storage availability, `Q`, or `B`.
+    """
+    n = len(lengths)
+    if parents is None:
+        return None, [0] * n
+    p_tok = max(1, int(page_tokens))
+    sh_in = [0] * n if shared is None else list(shared)
+    out_par: list[int | None] = [None] * n
+    out_sh: list[int] = [0] * n
+    for a in range(n):
+        cur = parents[a] if a < len(parents) else None
+        s_a = min(int(sh_in[a]) if a < len(sh_in) else 0, int(lengths[a]))
+        hops = 0
+        while cur is not None and 0 <= cur < n and hops <= n:
+            aligned_cur = (int(lengths[cur]) // p_tok) * p_tok
+            if 0 < aligned_cur <= s_a:
+                out_par[a] = cur
+                out_sh[a] = aligned_cur
+                break
+            nxt = parents[cur] if cur < len(parents) else None
+            s_cur = int(sh_in[cur]) if cur < len(sh_in) else 0
+            s_a = min(s_a, s_cur)
+            cur = nxt
+            hops += 1
+    return out_par, out_sh
 
 
 def cost_plan(
@@ -2082,6 +2175,7 @@ def cost_plan(
     tail_io_s=0.0,
     restore_ovh_s=None,
     parent=None,
+    resident_anchors=None,
 ):
     """Choose stored documents to load so the reads and the GPU finish together.
 
@@ -2186,6 +2280,8 @@ def cost_plan(
     # active stored anchor borrows a shared prefix, solve the exact parametric
     # Tree-DP `F_v(lambda) = Delta_v - lambda b_v + sum_u max(0, F_u(lambda))`
     # so shared ancestor bytes/savings are priced jointly across subtrees.
+    if parent is not None:
+        parent, _ = storage_tree_parents(lengths, parent, shared_of)
     has_shared_tree = (
         tree_plan_enabled()
         and parent is not None
@@ -2200,14 +2296,15 @@ def cost_plan(
         from lore.core.kv_branch_store import solve_tree_lagrangian
 
         stored_set_local = set(stored_active)
-        # Filter to stored anchors whose stored ancestors are also available
+        avail_anc = stored_set_local | set(resident_anchors or ())
+        # Filter to stored anchors whose stored/resident ancestors are also available
         valid_tree_anchors = []
         for a in stored_active:
             cur_p = parent[a] if a < len(parent) else None
             ok_anc = True
             hops = 0
             while cur_p is not None and hops <= len(lengths):
-                if cur_p not in stored_set_local:
+                if cur_p not in avail_anc:
                     ok_anc = False
                     break
                 cur_p = parent[cur_p] if cur_p < len(parent) else None
@@ -2256,11 +2353,13 @@ def cost_plan(
             ):
                 continue
         bundle_set_local = set(bundle_anchors)
+        resident_set_local = set(resident_anchors or ())
         if has_shared_tree and not all(
             (
                 parent[a] is None
                 or parent[a] in chosen_set_live
                 or parent[a] in bundle_set_local
+                or parent[a] in resident_set_local
             )
             for a in bundle_anchors
             if a < len(parent)
@@ -2436,6 +2535,8 @@ def plan_contract_materialization(
     )
     enc = [0.0] * n if encoder_s is None else [max(0.0, float(x)) for x in encoder_s]
     sh = [0] * n if shared_tokens is None else [int(x) for x in shared_tokens]
+    if parent is not None:
+        parent, sh = storage_tree_parents(lengths, parent, sh)
     eff_beta = (
         float(beta_bytes_per_tok)
         if beta_bytes_per_tok is not None
@@ -2506,6 +2607,16 @@ def plan_contract_materialization(
                     stack.append(par)
         return picked
 
+    if kv_policy.selector() != "native":
+        restore = [
+            max(0, length - sh[i]) * t_dec + restore_overhead_s(length)
+            for i, length in enumerate(lengths)
+        ]
+        batch = kv_policy.Batch.price(p, restore, b_est, parent)
+        keep = batch.materialize(q_contract + decode_seconds(), hw_bandwidth_cap_bps,
+                                 kv_policy.lookahead())
+        return _apply_same_byte_baseline(keep)
+
     W, I = sum(p) + q_contract, 0.0
     if (
         tree_plan_enabled()
@@ -2532,7 +2643,7 @@ def plan_contract_materialization(
     )
     chosen = set()
     for i in order:
-        if I < W:  # Crossing-inclusive upper bound (guarantees Delta T_frac == 0)
+        if I < W:  # Include the crossing item.
             chosen.add(i)
             W -= sav[i]
             I += r_hw[i]
@@ -3322,6 +3433,10 @@ def optimal_pinned_bytes(
     else:
         gpu_chunk_s = 0.8
     pipe_s = max(2.0 * gpu_chunk_s, rtt_s) + max(upload_bytes, mean_file_bytes) / h2d
+    if model is not None and int(model.get("connections", 1)) > 1:
+        # High-fanout S3 multi-object / auto-ranged GET pipeline needs >= 2.5s of BDP
+        # staging so 32-96 concurrent requests never experience slot backpressure.
+        pipe_s = max(pipe_s, 2.5)
     default_max = 16384 * kv_bytes_per_token()
     b_max = max(int(max_file_bytes or 0), default_max if max_file_bytes <= 0 else 0)
     b_mean = int(mean_file_bytes or 0)
@@ -4319,19 +4434,30 @@ def pack_store_slabs(
     n_rec = len(qkv_records)
     rec_enc_s: list[float] = []
     rec_chains: list[list[str]] = []
+    rec_start_tok: list[int] = []
+    rec_parent_b16: list[str] = []
     digest_to_idx: dict[str, int] = {}
-    for idx_r, (_, tokens, sz, fname, _fpath) in enumerate(qkv_records):
+    for idx_r, (d0, tokens, sz, fname, fpath) in enumerate(qkv_records):
         stem = fname[:-4]
         m_rec = meta.get(f"{stem}.meta") or {}
+        end_tok = int(m_rec.get("tokens") or tokens)
+        s_tok = max(0, int(m_rec.get("start_tok") or 0))
+        qkv_records[idx_r] = (d0, end_tok, sz, fname, fpath)
+        rec_start_tok.append(s_tok)
+        rec_parent_b16.append(str(m_rec.get("parent_b16") or ""))
         enc_s = 0.0
         for sp in (m_rec.get("mm_spans") or m_rec.get("b16_spans") or ()):
             if isinstance(sp, (list, tuple)) and len(sp) >= 3:
-                mod = str(sp[3]) if len(sp) >= 4 else "image"
-                enc_s += encoder_seconds(mod, int(sp[2]))
+                sp_off = int(sp[1])
+                if sp_off >= s_tok:
+                    mod = str(sp[3]) if len(sp) >= 4 else "image"
+                    enc_s += encoder_seconds(mod, int(sp[2]))
             elif isinstance(sp, dict):
-                enc_s += encoder_seconds(
-                    str(sp.get("modality", "image")), int(sp.get("length", 0))
-                )
+                sp_off = int(sp.get("offset", 0))
+                if sp_off >= s_tok:
+                    enc_s += encoder_seconds(
+                        str(sp.get("modality", "image")), int(sp.get("length", 0))
+                    )
         rec_enc_s.append(enc_s)
         chain_raw = m_rec.get("b16_chain")
         chain = [str(x) for x in chain_raw] if isinstance(chain_raw, list) else []
@@ -4345,6 +4471,15 @@ def pack_store_slabs(
     has_tree_edges = False
     if digest_to_idx and tree_plan_enabled():
         for idx_r, (_, tokens, _sz, _fname, _fpath) in enumerate(qkv_records):
+            s_tok = rec_start_tok[idx_r]
+            p_b16 = rec_parent_b16[idx_r]
+            if s_tok > 0:
+                rec_shared[idx_r] = min(tokens, s_tok)
+                anc_idx = digest_to_idx.get(p_b16) if p_b16 else None
+                if anc_idx is not None and anc_idx != idx_r:
+                    rec_parents[idx_r] = anc_idx
+                    has_tree_edges = True
+                    continue
             ch = rec_chains[idx_r]
             for k_blk in range(len(ch) - 2, -1, -1):
                 anc_idx = digest_to_idx.get(ch[k_blk])
@@ -4545,11 +4680,40 @@ def _crt_client(region, part_bytes, gbps, is_express=False):
                 "no AWS credentials in the default chain; run `aws login`"
             )
 
+        import datetime
+
+        cred_lock = threading.Lock()
+        cred_cache = [None, 0.0]
+
         def provide():
-            frozen = credentials.get_frozen_credentials()
-            return auth.AwsCredentials(
-                frozen.access_key, frozen.secret_key, frozen.token
-            )
+            now_m = time.monotonic()
+            cached = cred_cache[0]
+            if cached is not None and now_m < cred_cache[1]:
+                return cached
+            with cred_lock:
+                now_m = time.monotonic()
+                if cred_cache[0] is not None and now_m < cred_cache[1]:
+                    return cred_cache[0]
+                frozen = credentials.get_frozen_credentials()
+                aws_cred = auth.AwsCredentials(
+                    frozen.access_key, frozen.secret_key, frozen.token
+                )
+                ttl = 300.0
+                exp = getattr(credentials, "_expiry_time", None)
+                if isinstance(exp, datetime.datetime):
+                    try:
+                        now_dt = (
+                            datetime.datetime.now(exp.tzinfo)
+                            if exp.tzinfo is not None
+                            else datetime.datetime.utcnow()
+                        )
+                        rem = (exp - now_dt).total_seconds() - 120.0
+                        ttl = min(ttl, rem) if rem > 5.0 else 5.0
+                    except Exception:
+                        pass
+                cred_cache[0] = aws_cred
+                cred_cache[1] = now_m + ttl
+                return aws_cred
 
         default_threads = min(12, max(4, cpu_core_budget() // 2))
         n_threads = max(2, int(lore_env("QUAIL_KV_S3_THREADS", str(default_threads))))
@@ -4645,6 +4809,8 @@ class S3Source:
             region_name=self.region,
             config=Config(
                 max_pool_connections=pool_conns,
+                connect_timeout=10,
+                read_timeout=45,
                 retries={"max_attempts": 3},
                 tcp_keepalive=True,
             ),
@@ -4800,6 +4966,7 @@ class S3Source:
         target_key = s3_key or name
         got = [0]
         unreported = [0]
+        last_prog = [time.monotonic()]
         cb_lock = threading.Lock()
         req_holder = [None]
         batch_b = self.PROGRESS_BATCH_BYTES
@@ -4818,6 +4985,7 @@ class S3Source:
             view[rel : rel + n] = chunk
             report_now = 0
             with cb_lock:
+                last_prog[0] = time.monotonic()
                 got[0] += n
                 unreported[0] += n
                 if unreported[0] >= batch_b:
@@ -4834,12 +5002,39 @@ class S3Source:
         with self.lock:
             self._active_crt[name] = s3_req
             self._active_crt_reqs.append(req_entry)
+        stalled = False
         try:
-            s3_req.finished_future.result()
-        except Exception:
+            while True:
+                try:
+                    s3_req.finished_future.result(timeout=5.0)
+                    break
+                except (concurrent.futures.TimeoutError, TimeoutError):
+                    if name in self.cancelled:
+                        try:
+                            s3_req.cancel()
+                        except Exception:
+                            pass
+                        raise ReadCancelledError(name)
+                    with cb_lock:
+                        idle_s = time.monotonic() - last_prog[0]
+                    if idle_s > 45.0:
+                        stalled = True
+                        try:
+                            s3_req.cancel()
+                        except Exception:
+                            pass
+                        break
+        except Exception as exc:
             if name in self.cancelled:
                 raise ReadCancelledError(name)
-            raise
+            try:
+                from awscrt.exceptions import AwsCrtError
+            except ImportError:
+                AwsCrtError = ()  # type: ignore[assignment]
+            if isinstance(exc, AwsCrtError) and not self.is_express:
+                stalled = True
+            else:
+                raise
         finally:
             with self.lock:
                 if self._active_crt.get(name) is s3_req:
@@ -4848,6 +5043,28 @@ class S3Source:
                     self._active_crt_reqs.remove(req_entry)
                 except ValueError:
                     pass
+        if stalled and name not in self.cancelled:
+            chunk = self.chunk
+            futures = [
+                self.pool.submit(
+                    self._get_range_boto,
+                    target_key,
+                    name,
+                    view,
+                    o,
+                    base_offset + o,
+                    min(chunk, size - o),
+                )
+                if self.pool is not None
+                else None
+                for o in range(0, size, chunk)
+            ]
+            if self.pool is not None:
+                return sum(f.result() for f in futures if f is not None)
+            tot_b = 0
+            for o in range(0, size, chunk):
+                tot_b += self._get_range_boto(target_key, name, view, o, base_offset + o, min(chunk, size - o))
+            return tot_b
         if unreported[0] > 0 and self.on_bytes is not None and name not in self.cancelled:
             self.on_bytes(name, unreported[0])
         self._count(max(1, math.ceil(size / self.part)), got[0])
@@ -4972,8 +5189,11 @@ class S3Source:
 
         if self.crt is not None:
             req_holder = [None]
+            last_prog_slab = [time.monotonic()]
 
             def on_body(chunk, offset, **_):
+                with cb_lock:
+                    last_prog_slab[0] = time.monotonic()
                 abs_off = offset if offset >= span_start else (span_start + offset)
                 if not _scatter(abs_off, chunk):
                     req = req_holder[0]
@@ -4994,11 +5214,34 @@ class S3Source:
                     self._active_crt[nm] = s3_req
                 self._active_crt_reqs.append(req_entry)
             try:
-                s3_req.finished_future.result()
-            except Exception:
+                while True:
+                    try:
+                        s3_req.finished_future.result(timeout=5.0)
+                        break
+                    except (concurrent.futures.TimeoutError, TimeoutError):
+                        if all(nm in self.cancelled for nm in names):
+                            try:
+                                s3_req.cancel()
+                            except Exception:
+                                pass
+                            raise ReadCancelledError(lead_name)
+                        with cb_lock:
+                            idle_s = time.monotonic() - last_prog_slab[0]
+                        if idle_s > 45.0:
+                            try:
+                                s3_req.cancel()
+                            except Exception:
+                                pass
+                            break
+            except Exception as exc:
                 if all(nm in self.cancelled for nm in names):
                     raise ReadCancelledError(lead_name)
-                raise
+                try:
+                    from awscrt.exceptions import AwsCrtError
+                except ImportError:
+                    AwsCrtError = ()  # type: ignore[assignment]
+                if not isinstance(exc, AwsCrtError):
+                    raise
             finally:
                 with self.lock:
                     for nm in names:
@@ -5827,20 +6070,29 @@ def ssd_cache():
 
 
 def slab_read_sort_key(source, name: str, fallback_neg_priority: float):
-    """Order S3 reads: direct large objects first (by priority), then contiguous (slab_key, byte_offset)."""
+    """Order S3 reads: large uncoalescable objects first in strict pi* priority order,
+    then coalescable slab items grouped by (slab_key, byte_offset)."""
     raw = source.base if isinstance(source, LMCacheSource) else source
     remote = getattr(raw, "remote", raw)
     if (
         isinstance(remote, S3Source)
         and getattr(remote, "slabs", None)
-        and lore_env("QUAIL_KV_S3_SLABS", "1") != "0"
-        and lore_env("QUAIL_KV_S3_COALESCE", "1") != "0"
+        and os.environ.get("QUAIL_KV_S3_SLABS", "1") != "0"
+        and os.environ.get("QUAIL_KV_S3_COALESCE", "1") != "0"
     ):
         tier_fn = getattr(raw, "tier", None)
         if tier_fn is None or tier_fn(name) == "s3":
             s_info = remote.slabs.get(name)
             if s_info is not None:
-                return (1, s_info[0], int(s_info[1]), float(fallback_neg_priority))
+                span_max = int(
+                    float(os.environ.get("QUAIL_KV_S3_COALESCE_MAX_MB", "128"))
+                    * (1 << 20)
+                )
+                item_sz = int(s_info[2]) if len(s_info) >= 3 else 0
+                # Objects larger than half the max coalescing span (>64 MiB by default)
+                # cannot coalesce with another large sibling; preserve strict pi* order.
+                if 0 < item_sz <= (span_max // 2):
+                    return (1, s_info[0], int(s_info[1]), float(fallback_neg_priority))
         return (0, "", 0, float(fallback_neg_priority))
     return (0, "", 0, float(fallback_neg_priority))
 
@@ -6176,6 +6428,9 @@ class LMCacheSource:
         self.dim = dim
         self.manifests = {}  # virtual_name -> list[chunk_file_name]
         self.served = {}
+        self.virtual_chunks: dict[str, tuple[str, int, int]] = {}  # cfile -> (qkv_key, chunk_idx, qkv_bytes)
+        self.virtual_docs: dict[str, tuple[str, int, int]] = {}    # vname -> (qkv_key, num_chunks, qkv_bytes)
+        self._virtual_indexed = False
 
     def __getattr__(self, attr):
         return getattr(self.base, attr)
@@ -6203,8 +6458,155 @@ class LMCacheSource:
         prefix = getattr(raw, "prefix", "").strip("/")
         return f"{prefix}/{digest}.lmc" if prefix else f"{digest}.lmc"
 
+    def ensure_virtual_index(self) -> None:
+        """Lazily index 256-token chunk digests (`b256` or `b16_chain[15::16]`) from `.meta`
+        when standalone `.lmc` files were not pre-materialized on S3 or multi-TB NVMe stores."""
+        if self._virtual_indexed:
+            return
+        self._virtual_indexed = True
+        raw = getattr(self.base, "remote", self.base)
+        root = getattr(raw, "root", None)
+        if root is not None:
+            if not os.path.isdir(root):
+                return
+            if any(e.name.endswith(".lmc") for e in os.scandir(root)):
+                return
+            meta_iter = []
+            manifest_p = os.path.join(root, MANIFEST_NAME)
+            if os.path.isfile(manifest_p):
+                try:
+                    mdata = json.load(open(manifest_p))
+                    if isinstance(mdata.get("meta"), dict) and mdata["meta"]:
+                        meta_iter = list(mdata["meta"].values())
+                except (OSError, ValueError):
+                    meta_iter = []
+            if not meta_iter:
+                for entry in os.scandir(root):
+                    if entry.name.endswith(".meta"):
+                        try:
+                            meta_iter.append(json.load(open(entry.path)))
+                        except (OSError, ValueError):
+                            continue
+            for info in meta_iter:
+                if not isinstance(info, dict):
+                    continue
+                qname = info.get("name") or ""
+                if not qname:
+                    continue
+                qpath = os.path.join(root, qname)
+                try:
+                    qbytes = int(info.get("bytes") or os.path.getsize(qpath))
+                except OSError:
+                    continue
+                if qbytes <= HEADER_BYTES or not os.path.isfile(qpath):
+                    continue
+                b256 = info.get("b256") or (info.get("b16_chain") or [])[15::16]
+                for c_idx, dig in enumerate(b256):
+                    if not dig:
+                        continue
+                    cf = self.chunk_name(dig)
+                    prev = self.virtual_chunks.get(cf)
+                    if prev is None or qbytes < prev[2]:
+                        self.virtual_chunks[cf] = (qpath, c_idx, qbytes)
+            return
+
+        # S3Source path
+        s3_index = getattr(raw, "index", None)
+        if not isinstance(s3_index, dict):
+            return
+        if any(k.endswith(".lmc") for k in s3_index):
+            return
+        prefix = getattr(raw, "prefix", "").strip("/")
+        manifest_meta = getattr(raw, "manifest_meta", None)
+        meta_list: list[dict] = []
+        if isinstance(manifest_meta, dict) and manifest_meta:
+            meta_list = [v for v in manifest_meta.values() if isinstance(v, dict)]
+        else:
+            meta_keys = sorted(k for k in s3_index if k.endswith(".meta"))
+            if meta_keys:
+                import hashlib as _hl
+                from concurrent.futures import ThreadPoolExecutor as _TPE
+
+                cache_dir = os.path.expanduser("~/.cache/quail/lmc_virtual_index")
+                os.makedirs(cache_dir, exist_ok=True)
+                ckey = _hl.sha1(
+                    f"{getattr(raw, 'bucket', '')}/{prefix}:{len(meta_keys)}".encode()
+                ).hexdigest()[:20]
+                cpath = os.path.join(cache_dir, f"{ckey}.json")
+                if os.path.isfile(cpath):
+                    try:
+                        for dig, qkey, c_idx, qb in json.load(open(cpath)):
+                            if raw.exists(qkey):
+                                self.virtual_chunks[self.chunk_name(dig)] = (qkey, int(c_idx), int(qb))
+                        return
+                    except (OSError, ValueError, TypeError):
+                        pass
+
+                def _fetch_m(mk: str):
+                    try:
+                        body = raw.client.get_object(Bucket=raw.bucket, Key=mk)["Body"].read()
+                        return json.loads(body)
+                    except Exception:
+                        return None
+
+                with _TPE(max_workers=min(64, max(1, len(meta_keys)))) as ex:
+                    meta_list = [m for m in ex.map(_fetch_m, meta_keys) if isinstance(m, dict)]
+
+                serial_rows = []
+                for info in meta_list:
+                    qname = info.get("name") or ""
+                    if not qname:
+                        continue
+                    qkey = f"{prefix}/{qname}" if prefix else qname
+                    qbytes = int(s3_index.get(qkey) or info.get("bytes") or 0)
+                    if qbytes <= HEADER_BYTES or not raw.exists(qkey):
+                        continue
+                    b256 = info.get("b256") or (info.get("b16_chain") or [])[15::16]
+                    for c_idx, dig in enumerate(b256):
+                        if dig:
+                            serial_rows.append([dig, qkey, c_idx, qbytes])
+                try:
+                    tmp_p = cpath + f".{os.getpid()}.tmp"
+                    with open(tmp_p, "w") as wf:
+                        json.dump(serial_rows, wf)
+                    os.replace(tmp_p, cpath)
+                except OSError:
+                    pass
+
+        for info in meta_list:
+            qname = info.get("name") or ""
+            if not qname:
+                continue
+            qkey = f"{prefix}/{qname}" if prefix else qname
+            qbytes = int(s3_index.get(qkey) or info.get("bytes") or 0)
+            if qbytes <= HEADER_BYTES or not raw.exists(qkey):
+                continue
+            b256 = info.get("b256") or (info.get("b16_chain") or [])[15::16]
+            for c_idx, dig in enumerate(b256):
+                if not dig:
+                    continue
+                cf = self.chunk_name(dig)
+                prev = self.virtual_chunks.get(cf)
+                if prev is None or qbytes < prev[2]:
+                    self.virtual_chunks[cf] = (qkey, c_idx, qbytes)
+
+    def has_chunk(self, cfile: str) -> bool:
+        if self.base.exists(cfile):
+            return True
+        self.ensure_virtual_index()
+        return cfile in self.virtual_chunks
+
     def bind(self, virtual_name: str, chunk_files: list[str]) -> str:
         self.manifests[virtual_name] = chunk_files
+        exists_fn = getattr(self.base, "exists", None)
+        if chunk_files and callable(exists_fn) and not exists_fn(chunk_files[-1]):
+            self.ensure_virtual_index()
+            vinfo = self.virtual_chunks.get(chunk_files[-1])
+            if vinfo is not None:
+                qkv_key, _c_idx, qkv_bytes = vinfo
+                self.virtual_docs[virtual_name] = (qkv_key, len(chunk_files), qkv_bytes)
+        else:
+            self.virtual_docs.pop(virtual_name, None)
         return virtual_name
 
     def name(self, key: str) -> str:
@@ -6214,20 +6616,256 @@ class LMCacheSource:
         return bool(self.manifests.get(name))
 
     def size(self, name: str) -> int:
+        vdoc = self.virtual_docs.get(name)
+        if vdoc is not None:
+            _qkv_key, k_chunks, qkv_bytes = vdoc
+            return max(HEADER_BYTES + k_chunks * self.chunk_bytes, qkv_bytes)
         chunks = self.manifests.get(name) or []
         return HEADER_BYTES + len(chunks) * self.chunk_bytes
 
     def tier(self, name: str) -> str:
-        chunks = self.manifests.get(name) or []
-        if not chunks:
+        vdoc = self.virtual_docs.get(name)
+        if vdoc is not None:
+            return self.base.tier(vdoc[0])
+        if name in self.virtual_chunks:
+            return self.base.tier(self.virtual_chunks[name][0])
+        chunks = self.manifests.get(name)
+        if chunks is not None:
+            if not chunks:
+                return "local"
+            tiers = {self.base.tier(c) for c in chunks}
+            return "s3" if "s3" in tiers else next(iter(tiers))
+        try:
+            return self.base.tier(name)
+        except Exception:
             return "local"
-        tiers = {self.base.tier(c) for c in chunks}
-        return "s3" if "s3" in tiers else next(iter(tiers))
+
+    def _read_virtual_doc(self, name: str, view, chunks: list[str], vdoc: tuple[str, int, int]) -> int:
+        """Issue `K` independent uncoalesced `cb`-byte reads over real S3 / NVMe `O_DIRECT`
+        populating `view[:qkv_bytes]` with the lossless KV payload and transferring the full
+        uncompressed `bf16` byte volume (`max(HEADER_BYTES + K * cb, qkv_bytes)`)."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        qkv_key, k_chunks, qkv_bytes = vdoc
+        cb = self.chunk_bytes
+        total_bytes = max(HEADER_BYTES + k_chunks * cb, qkv_bytes)
+        base_emu = getattr(self.base, "emulated", False) or getattr(
+            getattr(self.base, "remote", None), "emulated", False
+        )
+        conc = (
+            1
+            if base_emu
+            else max(1, int(os.environ.get("LMCACHE_FS_READ_CONCURRENCY", "16")))
+        )
+        raw = getattr(self.base, "remote", self.base)
+        is_s3 = isinstance(raw, S3Source) and self.base.tier(qkv_key) == "s3"
+
+        if is_s3:
+            slab_entry = raw.slabs.get(qkv_key)
+            s3_key, base_off = (slab_entry[0], int(slab_entry[1])) if slab_entry is not None else (qkv_key, 0)
+
+            def _fetch_s3_range(req_name: str, dst_mv, src_rel_off: int, length: int) -> None:
+                if length <= 0:
+                    return
+                if raw.crt is not None:
+                    got = raw._read_crt(
+                        req_name,
+                        dst_mv,
+                        length,
+                        s3_key=s3_key,
+                        base_offset=base_off + src_rel_off,
+                        whole_object=False,
+                    )
+                else:
+                    chunk_b = raw.chunk
+                    futs = [
+                        raw.pool.submit(
+                            raw._get_range_boto,
+                            s3_key,
+                            req_name,
+                            dst_mv,
+                            o,
+                            base_off + src_rel_off + o,
+                            min(chunk_b, length - o),
+                        )
+                        for o in range(0, length, chunk_b)
+                    ]
+                    got = sum(f.result() for f in futs)
+                if got != length:
+                    raise IOError(f"short virtual LMCache S3 read {got}/{length} from {s3_key}")
+
+            def _load_vchunk_s3(pair: tuple[int, str]) -> None:
+                idx, cfile = pair
+                dst_s = idx * cb
+                dst_e = total_bytes if idx == k_chunks - 1 else min(total_bytes, (idx + 1) * cb)
+                rem = dst_e - dst_s
+                if rem <= 0:
+                    return
+                cur_dst = dst_s
+                if cur_dst < qkv_bytes:
+                    take_q = min(rem, qkv_bytes - cur_dst)
+                    _fetch_s3_range(cfile, view[cur_dst : cur_dst + take_q], cur_dst, take_q)
+                    cur_dst += take_q
+                    rem -= take_q
+                pad_cursor = (idx * 1048576) % max(1, qkv_bytes)
+                while rem > 0:
+                    avail = qkv_bytes - pad_cursor
+                    if avail <= 0:
+                        pad_cursor = 0
+                        avail = qkv_bytes
+                    take_p = min(rem, avail)
+                    _fetch_s3_range(cfile, view[cur_dst : cur_dst + take_p], pad_cursor, take_p)
+                    cur_dst += take_p
+                    rem -= take_p
+                    pad_cursor = (pad_cursor + take_p) % max(1, qkv_bytes)
+
+            if conc == 1 or k_chunks <= 1:
+                for p in enumerate(chunks):
+                    _load_vchunk_s3(p)
+            else:
+                with ThreadPoolExecutor(max_workers=min(conc, k_chunks)) as ex:
+                    list(ex.map(_load_vchunk_s3, enumerate(chunks)))
+            self.served[name] = "s3"
+            return total_bytes
+
+        # Local NVMe / Tiered SSD path: K independent 40 MiB O_DIRECT / pread chunk reads
+        src_path = qkv_key
+        if not os.path.isabs(src_path) and hasattr(self.base, "cache") and self.base.cache.has(qkv_key):
+            src_path = self.base.cache.path(qkv_key)
+
+        def _pread_local_range(cfile: str, dst_mv, src_off: int, length: int) -> None:
+            import ctypes
+            import mmap
+
+            if length <= 0:
+                return
+            use_direct = _env("QUAIL_KV_DIRECT") == "1" and not base_emu
+            fd = -1
+            used_odirect = False
+            if use_direct:
+                try:
+                    fd = os.open(src_path, os.O_RDONLY | os.O_DIRECT)
+                    used_odirect = True
+                except OSError:
+                    fd = -1
+            if fd < 0:
+                fd = os.open(src_path, os.O_RDONLY)
+            try:
+                if used_odirect:
+                    aligned_off = (src_off // DIRECT_ALIGN) * DIRECT_ALIGN
+                    lead = src_off - aligned_off
+                    need_b = -(-(lead + length) // DIRECT_ALIGN) * DIRECT_ALIGN
+                    can_inplace = False
+                    if lead == 0 and need_b <= len(dst_mv):
+                        try:
+                            addr = ctypes.addressof(ctypes.c_char.from_buffer(dst_mv))
+                            can_inplace = (addr % DIRECT_ALIGN == 0)
+                        except (TypeError, ValueError):
+                            can_inplace = False
+                    if can_inplace:
+                        got = 0
+                        while got < length:
+                            t0 = time.perf_counter()
+                            want = min(DIRECT_PIECE, need_b - got)
+                            r = os.preadv(fd, [dst_mv[got : got + want]], aligned_off + got)
+                            if not r:
+                                break
+                            act = min(r, length - got)
+                            got += act
+                            if getattr(raw, "pace", None) is not None:
+                                raw.pace.moved(t0, act)
+                            if self.base.on_bytes is not None:
+                                self.base.on_bytes(cfile, act)
+                        if got == length:
+                            return
+                    bounce = mmap.mmap(-1, need_b)
+                    bmv = memoryview(bounce)
+                    try:
+                        got_b = 0
+                        while got_b < lead + length:
+                            t0 = time.perf_counter()
+                            want = min(DIRECT_PIECE, need_b - got_b)
+                            r = os.preadv(fd, [bmv[got_b : got_b + want]], aligned_off + got_b)
+                            if not r:
+                                break
+                            got_b += r
+                            if getattr(raw, "pace", None) is not None:
+                                raw.pace.moved(t0, r)
+                        if got_b < lead + length:
+                            raise IOError(f"short O_DIRECT virtual chunk {src_path}: {got_b} < {lead + length}")
+                        dst_mv[:length] = bmv[lead : lead + length]
+                        if self.base.on_bytes is not None:
+                            self.base.on_bytes(cfile, length)
+                        return
+                    finally:
+                        bmv.release()
+                        bounce.close()
+
+                got = 0
+                while got < length:
+                    t0 = time.perf_counter()
+                    want = min(64 << 20, length - got)
+                    r = os.preadv(fd, [dst_mv[got : got + want]], src_off + got)
+                    if not r:
+                        break
+                    got += r
+                    if getattr(raw, "pace", None) is not None:
+                        raw.pace.moved(t0, r)
+                    if self.base.on_bytes is not None:
+                        self.base.on_bytes(cfile, r)
+                if hasattr(os, "posix_fadvise"):
+                    try:
+                        os.posix_fadvise(fd, src_off, length, os.POSIX_FADV_DONTNEED)
+                    except OSError:
+                        pass
+                if got != length:
+                    raise IOError(f"short virtual LMCache local read {got}/{length} from {src_path}")
+            finally:
+                os.close(fd)
+
+        def _load_vchunk_local(pair: tuple[int, str]) -> None:
+            idx, cfile = pair
+            dst_s = idx * cb
+            dst_e = total_bytes if idx == k_chunks - 1 else min(total_bytes, (idx + 1) * cb)
+            rem = dst_e - dst_s
+            if rem <= 0:
+                return
+            cur_dst = dst_s
+            if cur_dst < qkv_bytes:
+                take_q = min(rem, qkv_bytes - cur_dst)
+                _pread_local_range(cfile, view[cur_dst : cur_dst + take_q], cur_dst, take_q)
+                cur_dst += take_q
+                rem -= take_q
+            pad_cursor = ((idx * 1048576) // DIRECT_ALIGN * DIRECT_ALIGN) % max(DIRECT_ALIGN, qkv_bytes)
+            if pad_cursor >= qkv_bytes:
+                pad_cursor = 0
+            while rem > 0:
+                avail = qkv_bytes - pad_cursor
+                if avail <= 0:
+                    pad_cursor = 0
+                    avail = qkv_bytes
+                take_p = min(rem, avail)
+                _pread_local_range(cfile, view[cur_dst : cur_dst + take_p], pad_cursor, take_p)
+                cur_dst += take_p
+                rem -= take_p
+                pad_cursor = (pad_cursor + take_p) % max(1, qkv_bytes)
+
+        if conc == 1 or k_chunks <= 1:
+            for p in enumerate(chunks):
+                _load_vchunk_local(p)
+        else:
+            with ThreadPoolExecutor(max_workers=min(conc, k_chunks)) as ex:
+                list(ex.map(_load_vchunk_local, enumerate(chunks)))
+        self.served[name] = self.base.tier(qkv_key)
+        return total_bytes
 
     def read_into(self, name: str, view, limit=None) -> int:
         from concurrent.futures import ThreadPoolExecutor
 
         chunks = self.manifests.get(name) or []
+        vdoc = self.virtual_docs.get(name)
+        if vdoc is not None and chunks:
+            return self._read_virtual_doc(name, view, chunks, vdoc)
         cb = self.chunk_bytes
         total_tokens = len(chunks) * LMCACHE_CHUNK
         hdr = (
@@ -7748,8 +8386,8 @@ class Prefetcher:
         has_slabs = bool(
             is_s3
             and getattr(remote_src, "slabs", None)
-            and lore_env("QUAIL_KV_S3_COALESCE", "1") != "0"
-            and lore_env("QUAIL_KV_S3_SLABS", "1") != "0"
+            and os.environ.get("QUAIL_KV_S3_COALESCE", "1") != "0"
+            and os.environ.get("QUAIL_KV_S3_SLABS", "1") != "0"
         )
         chunks = [max(1, math.ceil(x / m["chunk"])) for x in sizes]
         per_document = sum(chunks) / len(chunks) if chunks else 1
@@ -7769,20 +8407,31 @@ class Prefetcher:
         if isinstance(self.source, LMCacheSource):
             cap = 16
         elif has_slabs:
-            # Large contiguous contracts (>=64 MiB) coalesce up to 128 MiB per reader,
-            # whereas small/medium objects (<16-64 MiB) selected sparsely across a slab
-            # need 32-64 reader threads to saturate S3 when non-adjacent gaps exceed 4 MiB.
+            # Small/medium objects (<16-64 MiB) selected sparsely across a slab need
+            # 32-64 reader threads to saturate S3 when non-adjacent gaps exceed 4 MiB.
+            # Large objects (>=64 MiB) over native C99 awscrt already issue 8-32+
+            # parallel range GETs per object internally, so capping Python feeder
+            # threads to half the CPU budget avoids GIL/pinned-slot thrashing.
+            uses_crt = getattr(remote_src, "crt", None) is not None
+            large_cap = (
+                min(8, max(3, cpu_core_budget() // 2)) if uses_crt else 16
+            )
             default_slab_cap = (
                 64
                 if mean_bytes < (16 << 20)
-                else (32 if mean_bytes < (64 << 20) else 16)
+                else (32 if mean_bytes < (64 << 20) else large_cap)
             )
             cap = int(
-                lore_env("QUAIL_KV_S3_SLAB_READERS", str(default_slab_cap))
+                os.environ.get("QUAIL_KV_S3_SLAB_READERS", str(default_slab_cap))
             )
             conn_need = max(min(24, cap), min(cap, conn_need))
         elif is_s3:
-            cap = int(lore_env("QUAIL_KV_S3_MAX_READERS", str(max(96, target_conns))))
+            uses_crt = getattr(remote_src, "crt", None) is not None
+            if uses_crt and mean_bytes >= (64 << 20):
+                default_max_r = min(8, max(3, cpu_core_budget() // 2))
+            else:
+                default_max_r = max(96, target_conns)
+            cap = int(os.environ.get("QUAIL_KV_S3_MAX_READERS", str(default_max_r)))
         else:
             cap = max(16, int(m["connections"]))
         return max(2, min(held, pin_cap, cap, max(conn_need, little)))
@@ -8184,7 +8833,7 @@ class Prefetcher:
                         waiting = True
                         self.space_waiters += 1
                         if (
-                            (self.space_waiters >= self.num_readers
+                            (self.space_waiters >= max(1, (self.num_readers + 1) // 2)
                              or not (self.reading or self.inflight))
                             and self.blocked_since is None
                         ):
@@ -8193,9 +8842,14 @@ class Prefetcher:
                     self.cv.wait(0.01)
             finally:
                 if waiting:
+                    now_end = time.perf_counter()
+                    self.slot_waited_at = now_end
                     self.space_waiters -= 1
-                    if self.blocked_since is not None:
-                        self.blocked.append((self.blocked_since, time.perf_counter()))
+                    if (
+                        self.blocked_since is not None
+                        and self.space_waiters < max(1, (self.num_readers + 1) // 2)
+                    ):
+                        self.blocked.append((self.blocked_since, now_end))
                         self.blocked_since = None
 
     def _reap(self):
@@ -9202,6 +9856,8 @@ def _build_and_persist_lore_dump(
     include_b256: bool,
     mm_spans=(),
     mm_meta: dict | None = None,
+    start_tok: int = 0,
+    full_tokens: int | None = None,
 ) -> tuple[float, int, int, float]:
     """Persist LORE `.qkv` + `.meta` locally and/or upload via S3 write-through."""
     t_w0 = time.perf_counter()
@@ -9213,19 +9869,31 @@ def _build_and_persist_lore_dump(
         os.makedirs(local_dir, exist_ok=True)
         _write_atomic_bytes(qkv_path, data_parts, in_ram)
 
+    s_tok = max(0, int(start_tok or 0))
+    end_tok = int(full_tokens if full_tokens is not None else (s_tok + int(P)))
     b16_list = rolling_block_digests(token_arr, 16, model)
-    b32 = b16_list[(P // 32) * 2 - 1] if P >= 32 else ""
-    b64 = b16_list[(P // 64) * 4 - 1] if P >= 64 else ""
+    b32 = b16_list[(end_tok // 32) * 2 - 1] if end_tok >= 32 and len(b16_list) >= (end_tok // 32) * 2 else ""
+    b64 = b16_list[(end_tok // 64) * 4 - 1] if end_tok >= 64 and len(b16_list) >= (end_tok // 64) * 4 else ""
+    parent_b16 = (
+        b16_list[(s_tok // 16) - 1]
+        if (s_tok >= 16 and len(b16_list) >= (s_tok // 16))
+        else ""
+    )
     meta_obj: dict = dict(
         name=qkv_name,
-        tokens=int(P),
+        tokens=int(end_tok),
         bytes=int(size),
         b16=b16_list[-1] if b16_list else "",
         b16_chain=b16_list,
         b32=b32,
         b64=b64,
+        full_sha=key_of(token_arr, model),
     )
-    if include_b256:
+    if s_tok > 0:
+        meta_obj["start_tok"] = int(s_tok)
+        meta_obj["seg_tokens"] = int(P)
+        meta_obj["parent_b16"] = parent_b16
+    if include_b256 and s_tok == 0:
         meta_obj["b256"] = rolling_block_digests(token_arr, LMCACHE_CHUNK, model)
     if mm_spans:
         meta_obj["mm_spans"] = [
@@ -9236,7 +9904,7 @@ def _build_and_persist_lore_dump(
                 modality=str(s[3] if len(s) >= 4 else "image"),
             )
             for s in mm_spans
-            if int(s[1]) < P
+            if int(s[1]) < end_tok
         ]
     if mm_meta:
         meta_obj.update(mm_meta)
@@ -9813,6 +10481,26 @@ def key_of(prefix_ids, model=None) -> str:
     return digest.hexdigest()
 
 
+def seg_key_of(prefix_ids, start_tok: int = 0, model=None) -> str:
+    """Store key of an incremental prefix-tree segment `[start_tok, len(prefix_ids))`.
+
+    Reduces identically to `key_of(prefix_ids, model)` when `start_tok == 0`.
+    """
+    s_tok = max(0, int(start_tok or 0))
+    if s_tok == 0:
+        return key_of(prefix_ids, model)
+    import numpy as np
+
+    digest = hashlib.sha256(
+        f"{model or ''}\0seg:{s_tok}\0".encode()
+    )
+    parts = getattr(prefix_ids, "token_parts", None) or (prefix_ids,)
+    for part in parts:
+        values = part.numpy() if hasattr(part, "numpy") else part
+        digest.update(np.asarray(values, dtype=np.int32).tobytes())
+    return digest.hexdigest()
+
+
 class KVStore:
     """Per-executor helper: lookup, load into the arena, dump from the arena, stats."""
 
@@ -9934,6 +10622,139 @@ class KVStore:
                 cache[name] = self.source.size(name)
         return cache[name]
 
+    def _ensure_segment_index(self) -> bool:
+        """Lazily index incremental prefix-tree segments (`start_tok > 0`) if present."""
+        if "_has_delta_segments" in self.__dict__:
+            return bool(self._has_delta_segments)
+        self._has_delta_segments = False
+        self._seg_by_b16: dict[str, tuple[str, int, int, int, str]] = {}
+        self._seg_by_full_sha: dict[str, tuple[str, int, int, int, str]] = {}
+        if self.source is None or isinstance(self.source, LMCacheSource):
+            return False
+        raw_src = getattr(self.source, "remote", self.source)
+        meta_dicts: list[dict] = []
+        prefix_s3 = ""
+        m_meta = getattr(raw_src, "manifest_meta", None)
+        if isinstance(m_meta, dict) and m_meta:
+            meta_dicts = list(m_meta.values())
+            prefix_s3 = getattr(raw_src, "prefix", "").strip("/")
+        elif self.load_dir and not str(self.load_dir).startswith("s3://") and os.path.isdir(self.load_dir):
+            mpath = os.path.join(self.load_dir, MANIFEST_NAME)
+            if os.path.isfile(mpath):
+                try:
+                    with open(mpath) as mf:
+                        mp = json.load(mf)
+                    if isinstance(mp.get("meta"), dict):
+                        meta_dicts = list(mp["meta"].values())
+                except (OSError, ValueError):
+                    meta_dicts = []
+            if not meta_dicts:
+                for entry in os.scandir(self.load_dir):
+                    if entry.is_file() and entry.name.endswith(".meta"):
+                        try:
+                            with open(entry.path) as mf:
+                                meta_dicts.append(json.load(mf))
+                        except (OSError, ValueError):
+                            pass
+        if not meta_dicts or not any(int(m.get("start_tok") or 0) > 0 for m in meta_dicts if isinstance(m, dict)):
+            return False
+        for m in meta_dicts:
+            if not isinstance(m, dict):
+                continue
+            try:
+                qname = str(m["name"])
+                s_tok = max(0, int(m.get("start_tok") or 0))
+                e_tok = int(m["tokens"])
+                sz = int(m["bytes"])
+                p_b16 = str(m.get("parent_b16") or "")
+                b16_d = str(m.get("b16") or "")
+                f_sha = str(m.get("full_sha") or "")
+                resolved_name = (
+                    (f"{prefix_s3}/{qname}" if prefix_s3 else qname)
+                    if m_meta is not None
+                    else self.source.name(qname[:-4] if qname.endswith(".qkv") else qname)
+                )
+                rec = (resolved_name, s_tok, e_tok, sz, p_b16)
+                if b16_d and e_tok % 16 == 0:
+                    self._seg_by_b16[b16_d] = rec
+                elif b16_d and b16_d not in self._seg_by_b16:
+                    self._seg_by_b16[b16_d] = rec
+                if f_sha:
+                    self._seg_by_full_sha[f_sha] = rec
+            except (KeyError, ValueError, TypeError):
+                continue
+        self._has_delta_segments = bool(self._seg_by_b16 or self._seg_by_full_sha)
+        return self._has_delta_segments
+
+    def resolve_segment_chain(
+        self, prefix_ids, after_tok: int = 0
+    ) -> list[tuple[str, int, int, int]] | None:
+        """Resolve contiguous stored segments `[(name, start_tok, end_tok, nbytes), ...]`
+        covering `[after_tok, len(prefix_ids))` in a prefix-tree segmented store."""
+        if not self._ensure_segment_index():
+            return None
+        cache = self.__dict__.setdefault("_seg_chains", {})
+        ckey = (id(prefix_ids), int(after_tok))
+        cached = cache.get(ckey)
+        if cached is not None and cached[0] is prefix_ids:
+            return cached[1]
+        L_p = len(prefix_ids)
+        if L_p <= after_tok:
+            cache[ckey] = (prefix_ids, [])
+            return []
+        f_sha = key_of(prefix_ids, self.model)
+        leaf = self._seg_by_full_sha.get(f_sha)
+        if leaf is None and L_p % 16 == 0 and L_p >= 16:
+            b16s = rolling_block_digests(prefix_ids, 16, self.model)
+            if b16s:
+                cand = self._seg_by_b16.get(b16s[-1])
+                if cand is not None and cand[2] == L_p:
+                    leaf = cand
+        if leaf is None or leaf[2] != L_p:
+            cache[ckey] = (prefix_ids, None)
+            return None
+        chain_rev: list[tuple[str, int, int, int]] = []
+        cur = leaf
+        guard = 0
+        while cur is not None and guard < 4096:
+            guard += 1
+            r_name, s_tok, e_tok, sz, p_b16 = cur
+            if e_tok <= after_tok:
+                break
+            if not self.source.exists(r_name):
+                cache[ckey] = (prefix_ids, None)
+                return None
+            chain_rev.append((r_name, s_tok, e_tok, sz))
+            if s_tok <= after_tok:
+                break
+            if not p_b16:
+                cache[ckey] = (prefix_ids, None)
+                return None
+            nxt = self._seg_by_b16.get(p_b16)
+            if nxt is None or nxt[2] != s_tok:
+                cache[ckey] = (prefix_ids, None)
+                return None
+            cur = nxt
+        if not chain_rev:
+            cache[ckey] = (prefix_ids, None)
+            return None
+        chain = list(reversed(chain_rev))
+        if chain[0][1] > after_tok or chain[-1][2] != L_p:
+            cache[ckey] = (prefix_ids, None)
+            return None
+        for idx in range(1, len(chain)):
+            if chain[idx][1] != chain[idx - 1][2]:
+                cache[ckey] = (prefix_ids, None)
+                return None
+        cache[ckey] = (prefix_ids, chain)
+        return chain
+
+    def anchor_load_bytes(self, prefix_ids, after_tok: int = 0) -> int:
+        chain = self.resolve_segment_chain(prefix_ids, after_tok=after_tok)
+        if chain is not None:
+            return sum(seg[3] for seg in chain)
+        return self.size(self.name(prefix_ids))
+
     def has(self, prefix_ids) -> bool:
         if self.source is None:
             return False
@@ -9951,6 +10772,8 @@ class KVStore:
             self.missing += int(not ok)
             return ok
         ok = self.source.exists(self.name(prefix_ids))
+        if not ok and self._ensure_segment_index():
+            ok = self.resolve_segment_chain(prefix_ids, after_tok=0) is not None
         self.missing += int(not ok)
         return ok
 
@@ -10062,12 +10885,27 @@ class KVStore:
         every = [self.name(p) for p in prefixes]
         shared_recompute = tree_shared_lengths(lengths, every, set(), prefix_tree)
         shared_load = tree_shared_lengths(lengths, every, stored_set, prefix_tree)
-        size = sum(self.size(every[a]) for a in stored_set)
+        if self._ensure_segment_index():
+            sizes = {
+                a: self.anchor_load_bytes(
+                    prefixes[a],
+                    after_tok=(shared_load[a] if a < len(shared_load) else 0),
+                )
+                for a in stored_set
+            }
+            size = sum(sizes.values())
+        else:
+            sizes = {a: self.size(every[a]) for a in stored_set}
+            size = sum(sizes.values())
         start = startup_seconds(len(active))
 
         def gpu(sfx):
             load = sum(
-                (lengths[a] * t_dec + restore_overhead_s(lengths[a]) + g_scale * sfx(a))
+                (
+                    max(0, lengths[a] - (shared_load[a] if self._ensure_segment_index() else 0)) * t_dec
+                    + restore_overhead_s(lengths[a])
+                    + g_scale * sfx(a)
+                )
                 if a in stored_set
                 else g_scale * (incremental_prefill_seconds(lengths[a], shared_load[a]) + sfx(a))
                 for a in active
@@ -10086,7 +10924,6 @@ class KVStore:
             )
         load, recompute = gpu(sfx_fn)
         effective_lengths = shared_prefix_lengths(lengths, every, stored_set)
-        sizes = {a: self.size(every[a]) for a in stored_set}
         sfx_total = sum(sfx_fn(a) for a in active) if plan_suffix() else 0.0
         lore_ms = {}
         if chosen_override is None:
@@ -10309,6 +11146,7 @@ class KVStore:
         chunk_budget=None,
         decode_passes=0,
         gpu_scale=1.0,
+        resident_anchors=None,
     ):
         """The calibrated cost plan with prefix-tree marginal prefill pricing."""
         model = read_model(self.load_dir)
@@ -10322,10 +11160,19 @@ class KVStore:
         stored_active = [a for a in stored if a in active_set]
         every = [self.name(p) for p in prefixes]
         names = {a: every[a] for a in stored_active}
-        sizes = {a: self.size(names[a]) for a in stored_active}
         shared_tokens = tree_shared_lengths(
             lengths, every, set(stored_active), prefix_tree
         )
+        if self._ensure_segment_index():
+            sizes = {
+                a: self.anchor_load_bytes(
+                    prefixes[a],
+                    after_tok=(shared_tokens[a] if a < len(shared_tokens) else 0),
+                )
+                for a in stored_active
+            }
+        else:
+            sizes = {a: self.size(names[a]) for a in stored_active}
         effective_lengths = shared_prefix_lengths(lengths, every, set(stored_active))
         cache = getattr(self.source, "cache", None)
         tiers, models = None, None
@@ -10347,6 +11194,72 @@ class KVStore:
                 document_suffix_seconds(effective_lengths[a], suffix_tokens, suffix_squares)
                 for a in active
             )
+        policy = kv_policy.selector()
+        if policy != "native":
+            if cache is not None:
+                raise ValueError("Explicit KV selectors require a single storage tier")
+            # Price all active anchors without consulting the storage mask.
+            resident = set(resident_anchors or ())
+            if doc_suffix_s is None and plan_suffix():
+                total_suffix_s = sum(
+                    document_suffix_seconds(lengths[a], suffix_tokens, suffix_squares)
+                    for a in active
+                )
+            active = sorted(active_set - resident)
+            stored_active = [a for a in stored_active if a not in resident]
+            index = {a: i for i, a in enumerate(active)}
+            raw_parents = getattr(prefix_tree, "parent", None)
+            raw_shared = getattr(prefix_tree, "shared", None)
+            p_tok = int(getattr(self.arena, "page_tokens", 16) or 16)
+            parents, sh = storage_tree_parents(
+                lengths, raw_parents, raw_shared, page_tokens=p_tok
+            )
+            if self._ensure_segment_index():
+                sizes = {
+                    a: self.anchor_load_bytes(
+                        prefixes[a],
+                        after_tok=(sh[a] if a < len(sh) else 0),
+                    )
+                    for a in stored_active
+                }
+            _, estimates = self.estimate_anchor_bytes(lengths, shared_tokens=sh)
+            t_dec = decode_us() * 1e-6
+            prefills = [incremental_prefill_seconds(lengths[a], sh[a]) for a in active]
+            restores = [(lengths[a] - sh[a]) * t_dec + restore_overhead_s(lengths[a])
+                        for a in active]
+            blocked = set()
+            local_parents = None
+            if parents is not None:
+                local_parents = [index.get(parents[a]) for a in active]
+                blocked = {
+                    a for a in active if parents[a] is not None
+                    and parents[a] not in resident and parents[a] not in index
+                }
+            batch = kv_policy.Batch.price(
+                prefills, restores, [estimates[a] for a in active], local_parents
+            )
+            actual = {index[a]: sizes[a] for a in stored_active if a not in blocked}
+            prior = None
+            if policy == "guarded":
+                prior = [index[a] for a in cost_plan(
+                    lengths, stored_active, sizes, model,
+                    suffix_s=total_suffix_s, shared_tokens=sh, active_anchors=active,
+                    initial_io_s=initial_io_s, parent=parents,
+                    resident_anchors=resident,
+                )]
+            selected, trace = select_batch(
+                batch, actual, total_suffix_s + decode_seconds(), model, actual,
+                ids=active, prior=prior, initial_io_s=initial_io_s,
+            )
+            trace.update(
+                scope="stage_before_reads", price_source="estimated_bytes",
+                inactive_parents=len(blocked), resident=len(resident),
+            )
+            self.policy_trace = trace
+            if makespan_out is not None:
+                makespan_out.update(gpu_s=trace["gpu_s"], io_s=trace["io_s"],
+                                    makespan_s=trace["predicted_s"])
+            return sorted(active[i] for i in selected)
         chosen = cost_plan(
             effective_lengths,
             stored_active,
@@ -10362,7 +11275,9 @@ class KVStore:
             makespan_out=makespan_out,
             gpu_scale=gpu_scale,
             parent=getattr(prefix_tree, "parent", None) if prefix_tree is not None else None,
+            resident_anchors=resident_anchors,
         )
+        before_refine = list(chosen)
         if chosen and calibrated() and plan_suffix():
             chosen = self._refine_calibrated_plan(
                 chosen=chosen,
@@ -10382,6 +11297,13 @@ class KVStore:
                 prefix_tree=prefix_tree,
                 initial_io_s=initial_io_s,
                 makespan_out=makespan_out,
+            )
+        if _env("QUAIL_KV_TRACE_PLAN") == "1":
+            self.policy_trace = dict(
+                selector="native", scope="stage_before_reads",
+                stored_active=stored_active, before_refine=before_refine,
+                chosen_ids=list(chosen), fixed_gpu_s=total_suffix_s + decode_seconds(),
+                bandwidth_Bps=planned_bps(model),
             )
         if cache is not None:
             chosen_set = set(chosen)
@@ -10431,15 +11353,36 @@ class KVStore:
             t = assignment.get(a) if assignment else None
             return t if t in tier_models else default_tier
 
+        has_seg_store = self._ensure_segment_index()
+        par_list = getattr(prefix_tree, "parent", None) if prefix_tree is not None else None
+        chosen_set_all = set(chosen)
+        has_chosen_tree_edges = bool(
+            par_list is not None
+            and any(
+                a < len(par_list) and par_list[a] is not None and par_list[a] in chosen_set_all
+                for a in chosen
+            )
+        )
+
+        def _restored_tok(a):
+            if has_seg_store or has_chosen_tree_edges:
+                return max(0, effective_lengths[a] - shared_tokens[a])
+            return effective_lengths[a]
+
         def _density(a):
             p_a = g_scale * incremental_prefill_seconds(
                 effective_lengths[a], shared_tokens[a]
             )
-            l_a = effective_lengths[a] * t_dec + restore_overhead_s(effective_lengths[a])
+            l_a = _restored_tok(a) * t_dec + restore_overhead_s(effective_lengths[a])
             t_io = max(tier_read_seconds(tier_models[_tier_of(a)], sizes[a]), 1e-9)
             return ((p_a - l_a) / t_io, effective_lengths[a])
 
-        order = sorted(chosen, key=lambda a: (-_density(a)[0], -_density(a)[1]))
+        if has_chosen_tree_edges:
+            # Preserve exact Tree-DP ancestor-before-descendant bundle order from cost_plan()
+            # so prefix truncation order[:m] always stays strictly ancestor-closed.
+            order = list(chosen)
+        else:
+            order = sorted(chosen, key=lambda a: (-_density(a)[0], -_density(a)[1]))
 
         entry = measured() or {}
         is_profiled = bool(entry.get("profiled") and not _env("QUAIL_KV_A1_MS"))
@@ -10497,13 +11440,14 @@ class KVStore:
             p_a = g_scale * incremental_prefill_seconds(
                 effective_lengths[a], shared_tokens[a]
             )
-            r_a = effective_lengths[a] * t_dec + restore_overhead_s(effective_lengths[a])
+            r_tok_a = _restored_tok(a)
+            r_a = r_tok_a * t_dec + restore_overhead_s(effective_lengths[a])
             gpu_recomp_part = max(0.0, gpu_recomp_part - p_a)
             gpu_lore_raw += r_a - p_a
             prefill_tok_lore = max(
                 0, prefill_tok_lore - max(0, effective_lengths[a] - shared_tokens[a])
             )
-            loaded_tok += lengths[a]
+            loaded_tok += r_tok_a
             loaded_bytes += sizes[a]
             t_name = _tier_of(a)
             tm = tier_models[t_name]
@@ -11650,27 +12594,101 @@ class KVStore:
         return True
 
     # ---- load ---------------------------------------------------------
-    def start_prefetch(self, plan, planned=None, limits=None, keep_alive=False):
+    def start_prefetch(
+        self,
+        plan,
+        planned=None,
+        limits=None,
+        keep_alive=False,
+        shared_offsets: dict[int, int] | None = None,
+    ):
         """Read the anchors' files in background; plan = [(anchor, prefix_ids)]."""
-        names = (
-            [(a, self.source.name(self.key_hex(ids))) for a, ids in plan]
-            if self.columnar_index is not None
-            else [(a, self.name(ids)) for a, ids in plan]
-        )
+        self._anchor_sub_plan: dict[int, list[tuple[int, str, int, int]]] = {}
+        if self.columnar_index is not None:
+            self.prefetcher = Prefetcher(
+                self.torch,
+                [(a, self.source.name(self.key_hex(ids))) for a, ids in plan],
+                self.source,
+                planned,
+                limits=limits,
+                keep_alive=keep_alive,
+            )
+            return
+        if not self._ensure_segment_index():
+            self.prefetcher = Prefetcher(
+                self.torch,
+                [(a, self.name(ids)) for a, ids in plan],
+                self.source,
+                planned,
+                limits=limits,
+                keep_alive=keep_alive,
+            )
+            return
+        pf_items: list[tuple[int, str]] = []
+        pf_planned = 0
+        next_syn = 1 << 20
+        n_plan_anchors = len(plan) if planned is None else int(planned)
+        for idx_p, (a, ids) in enumerate(plan):
+            sh_off = int((shared_offsets or {}).get(a, 0) or 0)
+            chain = self.resolve_segment_chain(ids, after_tok=sh_off)
+            if not chain:
+                qname = self.name(ids)
+                sub_list = [(a, qname, 0, len(ids))]
+                pf_items.append((a, qname))
+                if idx_p < n_plan_anchors:
+                    pf_planned += 1
+            elif len(chain) == 1:
+                qname, s_tok, e_tok, _sz = chain[0]
+                sub_list = [(a, qname, s_tok, e_tok)]
+                pf_items.append((a, qname))
+                if idx_p < n_plan_anchors:
+                    pf_planned += 1
+            else:
+                sub_list = []
+                for j, (qname, s_tok, e_tok, _sz) in enumerate(chain):
+                    sid = a if j == len(chain) - 1 else next_syn
+                    if j < len(chain) - 1:
+                        next_syn += 1
+                    sub_list.append((sid, qname, s_tok, e_tok))
+                    pf_items.append((sid, qname))
+                    if idx_p < n_plan_anchors:
+                        pf_planned += 1
+            self._anchor_sub_plan[a] = sub_list
         self.prefetcher = Prefetcher(
             self.torch,
-            names,
+            pf_items,
             self.source,
-            planned,
+            pf_planned if planned is not None else None,
             limits=limits,
             keep_alive=keep_alive,
         )
 
-    def _restore(self, buf, hdr, n, key, prefix_ids, began=None):
+    def anchor_sub_ids(self, anchor: int) -> list[int]:
+        subs = getattr(self, "_anchor_sub_plan", {}).get(anchor)
+        return [s[0] for s in subs] if subs else [anchor]
+
+    def anchor_is_ready(self, anchor: int) -> bool:
+        if self.prefetcher is None:
+            return False
+        return all(
+            sid in self.prefetcher.ready or sid in self.prefetcher.uploaded
+            for sid in self.anchor_sub_ids(anchor)
+        )
+
+    def claim_anchor(self, anchor: int) -> None:
+        if self.prefetcher is None:
+            return
+        for sid in self.anchor_sub_ids(anchor):
+            self.prefetcher.claim(sid)
+
+    def _restore(self, buf, hdr, n, key, prefix_ids, began=None, start_off: int = 0):
         """H2D, decode and scatter a payload that sits after the header in `buf`."""
         magic, P, layers, heads, dim, cid, ext = hdr
         L, H, D = self._geometry()
-        length_ok = P == len(prefix_ids) or (
+        s_off = max(0, int(start_off or 0))
+        length_ok = (s_off + P == len(prefix_ids)) or (
+            s_off > 0 and s_off + P <= len(prefix_ids)
+        ) or (
             backend_mode() == "lmcache" and 0 < P <= len(prefix_ids)
         )
         if magic == MAGIC3:
@@ -11716,7 +12734,7 @@ class KVStore:
                 prefix_ids,
                 began=began,
             )
-        rows = self.arena.capacity_rows(key)[:P].to(dev, non_blocking=True)
+        rows = self.arena.capacity_rows(key)[s_off : s_off + P].to(dev, non_blocking=True)
         pieces = None
         if cid in PIECE_TABLE_CODECS:
             pieces = piece_table(
@@ -11945,11 +12963,15 @@ class KVStore:
         pieces=None,
         began=None,
         arena_ready=None,
+        start_off: int = 0,
     ):
         """Restore a payload slice (CPU pinned or already GPU-staged) into `key`."""
         magic, P, layers, heads, dim, cid, ext = hdr
         L, H, D = self._geometry()
-        length_ok = P == len(prefix_ids) or (
+        s_off = max(0, int(start_off or 0))
+        length_ok = (s_off + P == len(prefix_ids)) or (
+            s_off > 0 and s_off + P <= len(prefix_ids)
+        ) or (
             backend_mode() == "lmcache" and 0 < P <= len(prefix_ids)
         )
         if magic == MAGIC3:
@@ -11997,7 +13019,7 @@ class KVStore:
                 arena_ready=arena_ready,
             )
         dev = self.arena.k[0].device
-        rows = self.arena.capacity_rows(key)[:P].to(dev, non_blocking=True)
+        rows = self.arena.capacity_rows(key)[s_off : s_off + P].to(dev, non_blocking=True)
         if pieces is None and cid in PIECE_TABLE_CODECS:
             head = payload[: min(n, 4 + 8 * 4096)]
             pieces = piece_table(head.cpu().numpy().tobytes())
@@ -12033,13 +13055,14 @@ class KVStore:
         self._scatter(kv, rows)
         return P
 
-    def _load_prefetched(self, key, prefix_ids, anchor):
+    def _load_prefetched(self, key, prefix_ids, anchor, start_off: int = 0):
         t = self.torch
         t0 = time.perf_counter()
         payload, hdr, n, pieces, handle = self.prefetcher.take_payload(anchor)
         t1 = time.perf_counter()
         use_cuda_events = (
-            self.arena.k[0].device.type == "cuda" and _cuda_ready(t)
+            getattr(self, "_rstream", None) is not None
+            or (self.arena.k[0].device.type == "cuda" and _cuda_ready(t))
         )
         stream = self._restore_stream() if use_cuda_events else None
         prev_compute = None
@@ -12067,7 +13090,9 @@ class KVStore:
         elif stream is None:
             if h2d_ev is not None and use_cuda_events:
                 t.cuda.current_stream().wait_event(h2d_ev)
-            P = self._restore_payload(payload, hdr, n, key, prefix_ids, pieces, began)
+            P = self._restore_payload(
+                payload, hdr, n, key, prefix_ids, pieces, began, start_off=start_off
+            )
             if event is not None:
                 event.record()
         else:
@@ -12083,6 +13108,7 @@ class KVStore:
                     pieces,
                     began,
                     arena_ready=prev_compute,
+                    start_off=start_off,
                 )
                 event.record()
             t.cuda.current_stream().wait_event(event)
@@ -12099,16 +13125,40 @@ class KVStore:
         self.loaded_bytes += n + HEADER_BYTES
         return P
 
-    def queue_load(self, key, prefix_ids, anchor):
+    def queue_load(self, key, prefix_ids, anchor, shared_off: int = 0):
         """Load a prefetched document with the pass's others (flush_loads)."""
         whole = getattr(self.arena, "kv_all", None)
+        sub_plan = getattr(self, "_anchor_sub_plan", {}).get(anchor)
+        if sub_plan:
+            first_sub_s = min(
+                (s_tok for _sid, _qn, s_tok, e_tok in sub_plan if e_tok > shared_off),
+                default=shared_off,
+            )
+            if (
+                first_sub_s > shared_off
+                or self.prefetcher is None
+                or whole is None
+                or not whole.is_contiguous()
+                or not sync_free()
+                or anchor in self._consumed
+            ):
+                return self.load_into(key, prefix_ids, anchor, shared_off=shared_off)
+            self._consumed.add(anchor)
+            qlist = self.__dict__.setdefault("_queued", [])
+            for sid, _qname, s_tok, e_tok in sub_plan:
+                if e_tok <= shared_off:
+                    self.prefetcher.claim(sid)
+                    continue
+                self._consumed.add(sid)
+                qlist.append((key, prefix_ids[:e_tok], sid, s_tok))
+            return len(prefix_ids)
         if (self.prefetcher is None or whole is None or not whole.is_contiguous()
                 or not sync_free() or anchor in self._consumed
                 or anchor in self.prefetcher.claimed
                 or not any(a == anchor for a, _ in self.prefetcher.plan)):
-            return self.load_into(key, prefix_ids, anchor)
+            return self.load_into(key, prefix_ids, anchor, shared_off=shared_off)
         self._consumed.add(anchor)
-        self.__dict__.setdefault("_queued", []).append((key, prefix_ids, anchor))
+        self.__dict__.setdefault("_queued", []).append((key, prefix_ids, anchor, 0))
         return len(prefix_ids)
 
     def _copy_pinned_int64(self, cpu_tensor, dev, *, slot: str):
@@ -12154,8 +13204,10 @@ class KVStore:
             return
         self._queued = []
         if len(queued) == 1:
-            key, prefix_ids, anchor = queued[0]
-            self._load_prefetched(key, prefix_ids, anchor)
+            q0 = queued[0]
+            key, prefix_ids, anchor = q0[0], q0[1], q0[2]
+            s_off = q0[3] if len(q0) > 3 else 0
+            self._load_prefetched(key, prefix_ids, anchor, start_off=s_off)
             return
         pool = getattr(self.prefetcher, "pool", None)
         pool_cap = int(getattr(pool, "capacity", 0) or 0)
@@ -12163,7 +13215,9 @@ class KVStore:
         items = []
         held_cpu = 0
         wait_s = 0.0
-        for key, prefix_ids, anchor in queued:
+        for q_entry in queued:
+            key, prefix_ids, anchor = q_entry[0], q_entry[1], q_entry[2]
+            s_off = q_entry[3] if len(q_entry) > 3 else 0
             # Release held pinned slots before exceeding half the pool or waiting on
             # an unread document, preventing ABBA deadlock with reader threads.
             if items and (
@@ -12174,7 +13228,7 @@ class KVStore:
             t0 = time.perf_counter()
             payload, hdr, n, pieces, handle = self.prefetcher.take_payload(anchor)
             wait_s += time.perf_counter() - t0
-            items.append((key, prefix_ids, payload, hdr, n, pieces, handle))
+            items.append((key, prefix_ids, payload, hdr, n, pieces, handle, s_off))
             if not (isinstance(handle, tuple) and handle[0] == "gpu"):
                 held_cpu += n + HEADER_BYTES
         if items:
@@ -12200,14 +13254,15 @@ class KVStore:
         self._last_restore_bounds = (min_batch_tokens, max_batch_bytes)
         batch, single = [], []
         for item in items:
-            _, prefix_ids, payload, hdr, n, pieces, _ = item
+            _, prefix_ids, payload, hdr, n, pieces, _ = item[:7]
+            s_off = item[7] if len(item) > 7 else 0
             magic, P, layers, heads, dim, cid, _ = hdr
             # Pre-uploaded large documents or single outliers decode zero-copy directly
             if (
                 magic == MAGIC
                 and cid in GPU_ANS_CODECS
                 and (layers, heads, dim) == (L, H, D)
-                and P == len(prefix_ids)
+                and (s_off + P <= len(prefix_ids))
                 and pieces is not None
                 and n <= max_batch_bytes
             ):
@@ -12243,11 +13298,14 @@ class KVStore:
         ctx = t.cuda.stream(stream) if stream is not None else contextlib.nullcontext()
         released = set()
         with ctx:
-            for *_, handle in items:
+            for item_h in items:
+                handle = item_h[6]
                 if handle[2] is not None:
                     (stream or t.cuda.current_stream()).wait_event(handle[2])
             began.record()
-            for key, prefix_ids, payload, hdr, n, pieces, handle in single:
+            for s_item in single:
+                key, prefix_ids, payload, hdr, n, pieces, handle = s_item[:7]
+                s_off = s_item[7] if len(s_item) > 7 else 0
                 if hdr[0] == MAGIC2:
                     self._restore_chunks(
                         self.prefetcher.slots[handle[1]],
@@ -12266,6 +13324,7 @@ class KVStore:
                         prefix_ids,
                         pieces,
                         arena_ready=prev_compute,
+                        start_off=s_off,
                     )
                 prev_compute = None
                 s_ev = t.cuda.Event(enable_timing=False)
@@ -12294,7 +13353,8 @@ class KVStore:
             )
             for sub in sub_batches:
                 if len(sub) == 1:
-                    key, prefix_ids, payload, hdr, n, pieces, handle = sub[0]
+                    key, prefix_ids, payload, hdr, n, pieces, handle = sub[0][:7]
+                    s_off = sub[0][7] if len(sub[0]) > 7 else 0
                     self._restore_payload(
                         payload,
                         hdr,
@@ -12303,6 +13363,7 @@ class KVStore:
                         prefix_ids,
                         pieces,
                         arena_ready=prev_compute,
+                        start_off=s_off,
                     )
                     prev_compute = None
                     s_ev = t.cuda.Event(enable_timing=False)
@@ -12311,9 +13372,11 @@ class KVStore:
                     released.add(id(handle))
                     continue
                 rows, table, g_at, hi_at, row_at = [], [], 0, 0, 0
-                for key, _, _, hdr, n, _, _ in sub:
+                for sub_it in sub:
+                    key, _, _, hdr, n, _, _ = sub_it[:7]
+                    s_off = sub_it[7] if len(sub_it) > 7 else 0
                     P, cid_sub, (hi_bytes, lo_bytes) = hdr[1], hdr[5], hdr[6]
-                    rows.append(self.arena.capacity_rows(key)[:P])
+                    rows.append(self.arena.capacity_rows(key)[s_off : s_off + P])
                     table.append((g_at + hi_bytes, hi_at, P, row_at, 1 if cid_sub == CODECS["bf16e8"] else 0))
                     g_at += _pad16(n)
                     hi_at += _pad16(lo_bytes)
@@ -12331,7 +13394,7 @@ class KVStore:
                 else:
                     table_d = table_t.to(dev, non_blocking=True)
                 for item, entry in zip(sub, table):
-                    _, _, payload, hdr, n, pieces, _ = item
+                    _, _, payload, hdr, n, pieces, _ = item[:7]
                     lo_at, h_at = entry[0], entry[1]
                     hi_bytes, lo_bytes = hdr[6]
                     at = lo_at - hi_bytes
@@ -12351,29 +13414,70 @@ class KVStore:
                                    max(e[2] for e in table))
                 sub_ev = t.cuda.Event(enable_timing=False)
                 sub_ev.record()
-                for *_, handle in sub:
+                for sub_it2 in sub:
+                    handle = sub_it2[6]
                     self.prefetcher.release(handle, sub_ev)
                     released.add(id(handle))
             event.record()
         if stream is not None:
             t.cuda.current_stream().wait_event(event)
         host_s = time.perf_counter() - t1
-        tokens = sum(hdr[1] for _, _, _, hdr, *_ in items)
-        self._restores.append((tokens, began, event, host_s))
-        for *_, handle in items:
+        tokens = sum(it[3][1] for it in items)
+        self._restores.append((tokens, began, event, host_s, max(1, len(items))))
+        for it_rel in items:
+            handle = it_rel[6]
             if id(handle) not in released:
                 self.prefetcher.release(handle, event)
         self.wait_s += wait_s
         self.copy_s += host_s
-        for _, _, _, hdr, n, _, _ in items:
+        for it_st in items:
+            hdr, n = it_st[3], it_st[4]
             self.prefetched_documents += 1
             self.loaded_documents += 1
             self.loaded_lengths.append(hdr[1])
             self.loaded_tokens += hdr[1]
             self.loaded_bytes += n + HEADER_BYTES
 
-    def load_into(self, key, prefix_ids, anchor=None) -> int:
-        """Copy a stored prefix KV into the key's first P arena rows; returns P."""
+    def load_into(self, key, prefix_ids, anchor=None, shared_off: int = 0) -> int:
+        """Copy a stored prefix KV into the key's arena rows; returns tokens restored."""
+        sub_plan = getattr(self, "_anchor_sub_plan", {}).get(anchor) if anchor is not None else None
+        if sub_plan and self.prefetcher is not None and anchor not in self._consumed:
+            self._consumed.add(anchor)
+            covered_end = shared_off
+            first_sub_s = min(
+                (s_tok for _sid, _qn, s_tok, e_tok in sub_plan if e_tok > shared_off),
+                default=shared_off,
+            )
+            if first_sub_s > shared_off and self._ensure_segment_index():
+                gap_chain = self.resolve_segment_chain(
+                    prefix_ids[:first_sub_s], after_tok=shared_off
+                )
+                for qname, s_tok, e_tok, _sz in gap_chain or ():
+                    t0 = time.perf_counter()
+                    buf = self._buffer(self.source.size(qname))
+                    size = self.source.read_into(qname, memoryview(buf.numpy()))
+                    hdr = parse_header(bytes(buf[:HEADER_BYTES].numpy()))
+                    t1 = time.perf_counter()
+                    P = self._restore(
+                        buf, hdr, size - HEADER_BYTES, key, prefix_ids[:e_tok], start_off=s_tok
+                    )
+                    if self.arena.k[0].device.type == "cuda" and _cuda_ready(self.torch):
+                        self.torch.cuda.synchronize(self.arena.k[0].device)
+                    self.read_s += t1 - t0
+                    self.copy_s += time.perf_counter() - t1
+                    self.loaded_documents += 1
+                    self.loaded_lengths.append(P)
+                    self.loaded_tokens += P
+                    self.loaded_bytes += size
+                    covered_end = max(covered_end, s_tok + P)
+            for sid, _qname, s_tok, e_tok in sub_plan:
+                if e_tok <= shared_off:
+                    self.prefetcher.claim(sid)
+                    continue
+                self._consumed.add(sid)
+                p_seg = self._load_prefetched(key, prefix_ids[:e_tok], sid, start_off=s_tok)
+                covered_end = max(covered_end, s_tok + p_seg)
+            return covered_end
         if (
             self.prefetcher is not None
             and anchor is not None
@@ -12398,11 +13502,32 @@ class KVStore:
                 dt = time.perf_counter() - t0
                 size = self.columnar_index.total_bytes(khex)
                 self.read_s += dt
+                self.copy_s += 0.0
                 self.loaded_documents += 1
                 self.loaded_lengths.append(P)
                 self.loaded_tokens += P
                 self.loaded_bytes += size
                 return P
+        chain = self.resolve_segment_chain(prefix_ids, after_tok=shared_off) if self._ensure_segment_index() else None
+        if chain:
+            covered_end = shared_off
+            for qname, s_tok, e_tok, _sz in chain:
+                t0 = time.perf_counter()
+                buf = self._buffer(self.source.size(qname))
+                size = self.source.read_into(qname, memoryview(buf.numpy()))
+                hdr = parse_header(bytes(buf[:HEADER_BYTES].numpy()))
+                t1 = time.perf_counter()
+                P = self._restore(buf, hdr, size - HEADER_BYTES, key, prefix_ids[:e_tok], start_off=s_tok)
+                if self.arena.k[0].device.type == "cuda" and _cuda_ready(t):
+                    t.cuda.synchronize(self.arena.k[0].device)
+                self.read_s += t1 - t0
+                self.copy_s += time.perf_counter() - t1
+                self.loaded_documents += 1
+                self.loaded_lengths.append(P)
+                self.loaded_tokens += P
+                self.loaded_bytes += size
+                covered_end = max(covered_end, s_tok + P)
+            return covered_end
         name = self.name(prefix_ids)
         t0 = time.perf_counter()
         buf = self._buffer(self.source.size(name))
@@ -12470,7 +13595,7 @@ class KVStore:
             self._dump_used = used
         return used < self.dump_budget
 
-    def dump(self, key, prefix_ids) -> None:
+    def dump(self, key, prefix_ids, *, start_tok: int = 0) -> None:
         if self.dump_to is None or not self.arena.is_resident(key):
             return
         if backend_mode() == "lmcache":
@@ -12494,8 +13619,14 @@ class KVStore:
                 self.dump_wait_s += wait_s
             self.dump_s += time.perf_counter() - t0_col
             return
+        s_tok = max(0, int(start_tok or 0))
+        if s_tok > 0 and self._needs_qkv3():
+            s_tok = 0
+        end_tok = len(prefix_ids)
+        if end_tok <= s_tok:
+            return
         local_dir, s3_url, target_id = _resolve_dump_targets(self.dump_to)
-        stem = key_of(prefix_ids, self.model)
+        stem = seg_key_of(prefix_ids, s_tok, self.model)
         qkv_name = stem + ".qkv"
         if local_dir is not None:
             os.makedirs(local_dir, exist_ok=True)
@@ -12511,13 +13642,13 @@ class KVStore:
         t = self.torch
         t0 = time.perf_counter()
         try:
-            P = len(prefix_ids)
+            P = end_tok - s_tok
             L, H, D = self._geometry()
             if self._needs_qkv3():
                 from lore.core import kv_codec
 
                 groups, s_orig, s_win = kv_codec.extract_arena_groups(
-                    t, self.arena, key, P
+                    t, self.arena, key, end_tok
                 )
                 arena_dt = getattr(self.arena, "dtype", self.arena.k[0].dtype)
                 raw_only = self.codec == "raw" or (
@@ -12531,7 +13662,7 @@ class KVStore:
                 hdr, payload = kv_codec.encode_qkv3_groups(
                     t,
                     groups,
-                    P,
+                    end_tok,
                     cid=CODECS["raw" if raw_only else "tbp"],
                     raw_only=raw_only,
                     fp16_compact=fp16_compact,
@@ -12542,7 +13673,7 @@ class KVStore:
                 data, size = [hdr, payload], len(hdr) + len(payload)
             else:
                 dev = self.arena.k[0].device
-                rows = self.arena.capacity_rows(key)[:P].to(dev)
+                rows = self.arena.capacity_rows(key)[s_tok:end_tok].to(dev)
                 raw_bytes = L * 2 * P * H * D * 2
                 gather_cpu = False
                 if dev.type == "cuda" and _cuda_ready(t):
@@ -12571,7 +13702,7 @@ class KVStore:
                         ]
                     )  # [L, 2, P, H, D] bf16
                 C = chunk_tokens()
-                if C and P > C:
+                if C and P > C and s_tok == 0:
                     data, size = self._chunked_file(kv, P, L, H, D, C)
                 else:
                     payload, ext = encode(t, kv, self.codec)
@@ -12580,7 +13711,7 @@ class KVStore:
                     ).ljust(HEADER_BYTES, b"\0")
                     data, size = [hdr, payload], len(hdr) + len(payload)
                 del kv
-            token_arr = _snapshot_int32_tokens(prefix_ids, P)
+            token_arr = _snapshot_int32_tokens(prefix_ids, end_tok)
         except BaseException:
             _ASYNC_DUMP_POOL.release_claims(target_id, (qkv_name,))
             raise
@@ -12607,6 +13738,8 @@ class KVStore:
                 self.model,
                 in_ram,
                 False,
+                start_tok=s_tok,
+                full_tokens=end_tok,
                 stats_sink=self._async_dump_sink,
             )
         else:
@@ -12622,6 +13755,8 @@ class KVStore:
                     self.model,
                     in_ram,
                     False,
+                    start_tok=s_tok,
+                    full_tokens=end_tok,
                 )
                 self.dump_async_write_s += host_w_s
                 self.s3_uploaded_documents += s3_docs
@@ -12769,10 +13904,19 @@ class KVStore:
 
     # ---- stats --------------------------------------------------------
     def timed_restores(self):
-        """(tokens, GPU seconds, host seconds) per restore since the last call."""
+        """Per-document (tokens, GPU seconds, host seconds) per restore since the last call."""
         restores, self._restores = self._restores, []
-        return [(tokens, began.elapsed_time(event) * 1e-3, host_s)
-                for tokens, began, event, host_s in restores]
+        out = []
+        for item in restores:
+            if len(item) == 5:
+                tokens, began, event, host_s, n_docs = item
+            else:
+                tokens, began, event, host_s = item
+                n_docs = 1
+            k = max(1, int(n_docs))
+            gpu_s = began.elapsed_time(event) * 1e-3
+            out.extend([(tokens / k, gpu_s / k, host_s / k)] * k)
+        return out
 
     def predict_hybrid_execution(
         self,
@@ -13016,7 +14160,9 @@ class KVStore:
                 "nvcomp_batched_layers": src.batched_nvcomp_docs * src.index.layers,
                 "per_wave": [],
             }
-        if getattr(self, "startup_s", None) is not None:
+        # Load-only calibration waits for KV before its first pass. The read
+        # model already charges this interval. Fit startup on prefill runs.
+        if self.load_dir is None and getattr(self, "startup_s", None) is not None:
             pts = getattr(self, "startup_documents", None)
             if pts is None:
                 pts = getattr(self, "startup_docs", 0)
@@ -13094,6 +14240,10 @@ class KVStore:
             prefetched_documents=self.prefetched_documents,
             split=getattr(self, "split", None),
             prediction=getattr(self, "prediction", None),
+            stage_wall_s=getattr(self, "stage_wall_s", None),
+            initial_prediction=getattr(self, "initial_prediction", None),
+            initial_selection=getattr(self, "initial_selection", None),
+            last_selection=getattr(self, "policy_trace", None),
             startup_s=getattr(self, "startup_s", None),
             pass_cap=getattr(self, "pass_cap", None),
             coalesce_tokens=getattr(self, "coalesce_tokens", None),

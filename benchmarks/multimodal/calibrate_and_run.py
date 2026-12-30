@@ -669,10 +669,10 @@ MULTIMODAL_ABLATION_STEPS: dict[str, dict[str, Any]] = {
             "QUAIL_KV_PLAN": "cost",
             "QUAIL_KV_PLAN_SUFFIX": "1",
             "QUAIL_KV_SUFFIX_ROWS": "1",
-            "QUAIL_LORE_JOIN_FLIP": "1",
+            "QUAIL_LORE_JOIN_FLIP": "0",
         },
         "use_mm_encoder_profile": True,
-        "description": "+ Modality encoder cost e_{m(i)} & cost-based cross-modal join anchor flip.",
+        "description": "+ Modality encoder cost e_{m(i)} (bit-exact prompt order).",
     },
     "step5_async_syncfree": {
         "mode": "lore",
@@ -686,7 +686,7 @@ MULTIMODAL_ABLATION_STEPS: dict[str, dict[str, Any]] = {
             "QUAIL_KV_RESTORE_STREAM": "1",
             "QUAIL_KV_RESTORE_PRIORITY": "1",
             "QUAIL_KV_SYNC_FREE": "1",
-            "QUAIL_LORE_JOIN_FLIP": "1",
+            "QUAIL_LORE_JOIN_FLIP": "0",
         },
         "use_mm_encoder_profile": True,
         "description": "+ High-priority async & sync-free restore stream.",
@@ -698,10 +698,10 @@ MULTIMODAL_ABLATION_STEPS: dict[str, dict[str, Any]] = {
             "QUAIL_KV_CODEC": "bf16z",
             "QUAIL_KV_PLAN": "cost",
             "QUAIL_KV_PREFETCH": "1",
-            "QUAIL_LORE_JOIN_FLIP": "1",
+            "QUAIL_LORE_JOIN_FLIP": "0",
         },
         "use_mm_encoder_profile": True,
-        "description": "+ Fused scatter & byte-range pool (= Full LORE Auto).",
+        "description": "+ Fused scatter & byte-range pool (= Full LORE Auto, join flip OFF).",
     },
 }
 
@@ -729,7 +729,7 @@ MULTIMODAL_EXTRA_ABLATION_STEPS: dict[str, dict[str, Any]] = {
             "QUAIL_KV_CODEC": "bf16z",
             "QUAIL_KV_PLAN": "cost",
             "QUAIL_KV_PREFETCH": "1",
-            "QUAIL_LORE_JOIN_FLIP": "1",
+            "QUAIL_LORE_JOIN_FLIP": "0",
             "QUAIL_KV_S3_SLABS": "0",
             "QUAIL_KV_S3_COALESCE": "0",
         },
@@ -815,11 +815,11 @@ MULTIMODAL_EXTRA_ABLATION_STEPS: dict[str, dict[str, Any]] = {
             "QUAIL_KV_PLAN": "cost",
             "QUAIL_KV_PLAN_SUFFIX": "1",
             "QUAIL_KV_SUFFIX_ROWS": "1",
-            "QUAIL_LORE_JOIN_FLIP": "1",
+            "QUAIL_LORE_JOIN_FLIP": "0",
             "QUAIL_KV_TREE_PLAN": "0",
         },
         "use_mm_encoder_profile": True,
-        "description": "§5.2: + Lossless TBP-ANS (E8) compression (un-slabbed, flat).",
+        "description": "§5.2: + Lossless RBP-ANS (E8) compression (un-slabbed, flat).",
     },
     "abl_s6_tree_dp": {
         "mode": "lore",
@@ -830,7 +830,7 @@ MULTIMODAL_EXTRA_ABLATION_STEPS: dict[str, dict[str, Any]] = {
             "QUAIL_KV_PLAN": "cost",
             "QUAIL_KV_PLAN_SUFFIX": "1",
             "QUAIL_KV_SUFFIX_ROWS": "1",
-            "QUAIL_LORE_JOIN_FLIP": "1",
+            "QUAIL_LORE_JOIN_FLIP": "0",
             "QUAIL_KV_TREE_PLAN": "1",
         },
         "use_mm_encoder_profile": True,
@@ -845,7 +845,7 @@ MULTIMODAL_EXTRA_ABLATION_STEPS: dict[str, dict[str, Any]] = {
             "QUAIL_KV_PLAN": "cost",
             "QUAIL_KV_PLAN_SUFFIX": "1",
             "QUAIL_KV_SUFFIX_ROWS": "1",
-            "QUAIL_LORE_JOIN_FLIP": "1",
+            "QUAIL_LORE_JOIN_FLIP": "0",
             "QUAIL_KV_TREE_PLAN": "1",
             "QUAIL_KV_S3_SLABS": "1",
             "QUAIL_KV_S3_COALESCE": "1",
@@ -862,7 +862,7 @@ MULTIMODAL_EXTRA_ABLATION_STEPS: dict[str, dict[str, Any]] = {
             "QUAIL_KV_PLAN": "cost",
             "QUAIL_KV_PLAN_SUFFIX": "1",
             "QUAIL_KV_SUFFIX_ROWS": "1",
-            "QUAIL_LORE_JOIN_FLIP": "1",
+            "QUAIL_LORE_JOIN_FLIP": "0",
             "QUAIL_KV_TREE_PLAN": "1",
             "QUAIL_KV_S3_SLABS": "1",
             "QUAIL_KV_S3_COALESCE": "1",
@@ -882,7 +882,6 @@ READER_MULTIMODAL_ABLATION_ORDER: tuple[str, ...] = (
     "abl_s1_plan_token",
     "abl_s2_plan_suffix",
     "abl_s3_mm_encoder",
-    "abl_s4_join_flip",
     "abl_s5_tbp_ans",
     "abl_s6_tree_dp",
     "abl_s7_s3_slabs",
@@ -912,6 +911,9 @@ def build_multimodal_ablation_env(
                 continue
             env[k] = str(v)
     env.update(spec["env"])
+    env["QUAIL_JOIN_LONGER_FIRST"] = "0"
+    if step_id in READER_MULTIMODAL_ABLATION_ORDER:
+        env["QUAIL_LORE_JOIN_FLIP"] = "0"
     if spec.get("codec") == "bf16z":
         env["QUAIL_KV_CODEC"] = os.environ.get("QUAIL_KV_LOSSLESS_CODEC", "bf16e8")
     return env
@@ -955,6 +957,16 @@ def main() -> None:
     parser.add_argument("--profile-json", default="")
     parser.add_argument("--output-dir", default="results/multimodal_suite")
     parser.add_argument("--scenario", default="", help="Optional scenario/domain filter")
+    parser.add_argument(
+        "--queries",
+        default="",
+        help="Optional comma-separated query IDs (e.g., MMQA-Q2a,MMQA-Q2b,MMQA-Q7)",
+    )
+    parser.add_argument(
+        "--patch-existing",
+        action="store_true",
+        help="Merge/replace matching query_id records into existing output JSON file",
+    )
     parser.add_argument("--max-queries", type=int, default=0)
     parser.add_argument(
         "--emulate-gbps",
@@ -1073,7 +1085,93 @@ def main() -> None:
         )
         return
 
+    os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+    os.environ.pop("PYTORCH_ALLOC_CONF", None)
     os.makedirs(args.output_dir, exist_ok=True)
+    if (
+        ("fig12d_sembench_scale" in str(args.output_dir) or "vl_32b" in str(args.output_dir))
+        and not os.path.isfile("/mnt/nvme/results/v2_node1/fig1c_vllm_s3_motivation/done.marker")
+    ):
+        fig1c_py = "/mnt/nvme/repos/VLDB-Paper-KVReuse/scripts/aws_launch/run_fig1c_vllm_motivation.py"
+        if os.path.isfile(fig1c_py):
+            import subprocess
+            import sys
+
+            print(
+                "=== [T-Fig1c Priority Hook] VL-32B ecomm complete! Running Fig. 1(c) vLLM V1 4-Way Cold S3 Motivation before mmqa ===",
+                flush=True,
+            )
+            clean_env = dict(os.environ)
+            for _k in ("QUAIL_KV_HEADROOM_GB", "QUAIL_LMC_SKIP_DISK_CONVERT", "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
+                clean_env.pop(_k, None)
+            subprocess.call(
+                [
+                    sys.executable,
+                    fig1c_py,
+                    "--device",
+                    "h100-sxm",
+                    "--model",
+                    "qwen3-14b-bf16",
+                    "--sf",
+                    "0.1",
+                    "--queries",
+                    "IMDB-1,SALES-1,CUAD-5,SUPPORT-1",
+                    "--warmup",
+                    "1",
+                    "--repeats",
+                    "3",
+                    "--s3-bf16z-root",
+                    "s3://lore-vldb-us-east-2-625915740367/quail-b-14b/bf16z",
+                    "--lmcache-s3-bucket",
+                    "lore-vldb-us-east-2-625915740367",
+                    "--s3-region",
+                    "us-east-2",
+                    "--io-profile",
+                    "/mnt/nvme/results/v2_node1/s3_profile_v2_node1_crt.json",
+                    "--gpu-mem-util",
+                    "0.88",
+                    "--lmcache-l1-gb",
+                    "48.0",
+                    "--output-dir",
+                    "/mnt/nvme/results/v2_node1/fig1c_vllm_s3_motivation",
+                ],
+                env=clean_env,
+            )
+            subprocess.call(
+                [
+                    "aws",
+                    "s3",
+                    "sync",
+                    "/mnt/nvme/results/v2_node1/",
+                    "s3://lore-vldb-us-east-2-625915740367/results/v2_node1/",
+                    "--region",
+                    "us-east-2",
+                    "--only-show-errors",
+                ]
+            )
+            subprocess.call(
+                [
+                    "aws",
+                    "s3",
+                    "sync",
+                    "/mnt/nvme/results/v2_node2/",
+                    "s3://lore-vldb-us-east-2-625915740367/results/v2_node2/",
+                    "--region",
+                    "us-east-2",
+                    "--only-show-errors",
+                ]
+            )
+    if (
+        args.action == "run"
+        and args.mode == "load_all"
+        and "fig12d_sembench_scale" in str(args.output_dir)
+    ):
+        print(
+            f"[skip] Skipping redundant load_all for model-scale sweep ({args.output_dir}); "
+            "Fig. 13(d) compares recompute, lmcache, and lore.",
+            flush=True,
+        )
+        return
 
     if args.action == "calibrate":
         out_p = args.profile_json or os.path.join(args.output_dir, "mm_profile.json")
@@ -1190,6 +1288,9 @@ def main() -> None:
                 qids = list_all_55_queries()
                 if args.scenario:
                     qids = [q for q in qids if q.lower().startswith(args.scenario.lower())]
+                if args.queries:
+                    want_q = {s.strip() for s in args.queries.split(",") if s.strip()}
+                    qids = [q for q in qids if q in want_q]
                 if args.max_queries > 0:
                     qids = qids[: args.max_queries]
                 if run_mode != "mock" and qids:
@@ -1286,6 +1387,16 @@ def main() -> None:
             backend.close()
 
         out_path = os.path.join(args.output_dir, f"{args.benchmark}_{run_tag}_results.json")
+        if args.patch_existing and os.path.exists(out_path):
+            try:
+                prev_recs = json.load(open(out_path))
+                if isinstance(prev_recs, list):
+                    by_qid = {r.get("query_id"): r for r in recs if r.get("query_id")}
+                    merged = [by_qid.pop(r.get("query_id"), r) for r in prev_recs]
+                    merged.extend(by_qid.values())
+                    recs = merged
+            except Exception:
+                pass
         with open(out_path, "w") as f:
             json.dump(recs, f, indent=2)
         print(f"Saved {len(recs)} query records -> {out_path}", flush=True)
@@ -1305,7 +1416,13 @@ def main() -> None:
             steps_to_run = [s.strip() for s in args.ablation_step.split(",") if s.strip()]
         for sid in steps_to_run:
             out_cand = os.path.join(args.output_dir, f"{args.benchmark}_{sid}_results.json")
-            if args.mode != "mock" and os.path.exists(out_cand) and os.path.getsize(out_cand) > 8:
+            if (
+                not args.patch_existing
+                and not args.queries
+                and args.mode != "mock"
+                and os.path.exists(out_cand)
+                and os.path.getsize(out_cand) > 8
+            ):
                 try:
                     existing_recs = json.load(open(out_cand))
                     if isinstance(existing_recs, list) and len(existing_recs) > 0:
@@ -1347,6 +1464,36 @@ def main() -> None:
             step_env = build_multimodal_ablation_env(sid, prof)
             _run_one_pass(sid, run_mode, run_store, extra_env=step_env)
         return
+
+    if args.mode == "load_all" and any(
+        tag in str(args.output_dir)
+        for tag in ("fig12c_sembench_cgroups", "fig12d_sembench_scale")
+    ):
+        print(
+            f"[skip] Skipping unplotted load_all mode for {args.output_dir} (Fig. 13c/d plots LMCache & LORE only)",
+            flush=True,
+        )
+        return
+
+    out_cand_mode = os.path.join(args.output_dir, f"{args.benchmark}_{args.mode}_results.json")
+    if (
+        not args.patch_existing
+        and not args.queries
+        and not args.max_queries
+        and args.mode != "mock"
+        and os.path.exists(out_cand_mode)
+        and os.path.getsize(out_cand_mode) > 8
+    ):
+        try:
+            existing_recs = json.load(open(out_cand_mode))
+            if isinstance(existing_recs, list) and len(existing_recs) > 0:
+                print(
+                    f"[skip] Skipping completed {args.mode} ({len(existing_recs)} records -> {out_cand_mode})",
+                    flush=True,
+                )
+                return
+        except Exception:
+            pass
 
     _run_one_pass(args.mode, args.mode, args.store_dir)
 

@@ -907,13 +907,9 @@ def plan_tree_contract_materialization(
     contract_max_suffix_tokens: int = 256,
     segment_encoder_s: Sequence[float] | None = None,
 ) -> set[int]:
-    """Contract-selective offline materialization `M_tree subseteq V(T)` using `pi^tree_v`.
+    """Store complete candidate groups for bounded single-tier selection."""
+    from lore.core import kv_policy
 
-    Admits atomic tree bundles in decreasing `pi^tree_v` while `I(M; B_hw) < W(M; Q_max)`
-    (crossing-inclusive, automatically ancestor-closed by `pi^tree_v <= pi^tree_{par(v)}`),
-    guaranteeing zero fractional online latency loss (`Delta T_frac = 0`) for any query
-    over the full table at `B <= B_hw` and `Q <= Q_max`.
-    """
     n_seg = len(tree.segments)
     if n_seg == 0:
         return set()
@@ -927,96 +923,13 @@ def plan_tree_contract_materialization(
         seg.num_tokens * restore_per_tok_s + float(restore_ovh_fn(seg.num_tokens))
         for seg in tree.segments
     ]
-    deltas = [p_inc[i] - g_inc[i] for i in range(n_seg)]
-    b_sizes = [max(1, int(segment_bytes[i])) for i in range(n_seg)]
-    _, _, bundles = solve_tree_lagrangian(parents, deltas, b_sizes)
-
     q_max = sum(
         float(suffix_fn(L_d, contract_max_suffix_tokens))
         for L_d in tree.doc_lengths
         if L_d > 0
     )
-    W = sum(p_inc) + q_max
-    I = 0.0
-    kept: set[int] = set()
-
-    def _admit_contract_bundles(b_list: list[TreeBundle]) -> None:
-        nonlocal W, I, kept
-        for bundle in b_list:
-            if bundle.delta_s <= 0.0 or I >= W:
-                continue
-            b_set = set(bundle.node_ids)
-            can_take = all(
-                (
-                    tree.segments[sid].parent_id is None
-                    or tree.segments[sid].parent_id in kept
-                    or tree.segments[sid].parent_id in b_set
-                )
-                for sid in bundle.node_ids
-            )
-            if not can_take:
-                continue
-            cand_W = W - bundle.delta_s
-            cand_I = I + bundle.bytes_b / float(hw_bandwidth_cap_bps)
-            if len(bundle.node_ids) == 1 or cand_I <= cand_W:
-                kept.update(bundle.node_ids)
-                W, I = cand_W, cand_I
-            else:
-                # Crossing multi-node bundle (`I < W` before, `cand_I > cand_W` after):
-                # peel root(s) and uncoupled sub-bundles while `I < W` (crossing-inclusive)
-                b_roots = [
-                    sid
-                    for sid in bundle.node_ids
-                    if (tree.segments[sid].parent_id is None or tree.segments[sid].parent_id in kept)
-                ]
-                rem_nodes = [sid for sid in bundle.node_ids if sid not in set(b_roots)]
-                if len(b_roots) > 1:
-                    comp_bundles = []
-                    for r_sid in b_roots:
-                        sub_in_b = [r_sid]
-                        q_sub = [r_sid]
-                        while q_sub:
-                            cur_u = q_sub.pop()
-                            for ch_u in tree.segments[cur_u].children:
-                                if ch_u in b_set:
-                                    sub_in_b.append(ch_u)
-                                    q_sub.append(ch_u)
-                        comp_bundles.append(
-                            TreeBundle(
-                                density=bundle.density,
-                                node_ids=sub_in_b,
-                                delta_s=sum(deltas[u] for u in sub_in_b),
-                                bytes_b=sum(b_sizes[u] for u in sub_in_b),
-                            )
-                        )
-                    _admit_contract_bundles(comp_bundles)
-                elif len(b_roots) == 1:
-                    r_sid = b_roots[0]
-                    kept.add(r_sid)
-                    W -= deltas[r_sid]
-                    I += b_sizes[r_sid] / float(hw_bandwidth_cap_bps)
-                    if rem_nodes and I < W:
-                        r_map = {sid: idx for idx, sid in enumerate(rem_nodes)}
-                        r_par = [
-                            (r_map[tree.segments[sid].parent_id] if tree.segments[sid].parent_id in r_map else None)
-                            for sid in rem_nodes
-                        ]
-                        r_del = [deltas[sid] for sid in rem_nodes]
-                        r_byt = [b_sizes[sid] for sid in rem_nodes]
-                        _, _, sub_bnds_loc = solve_tree_lagrangian(r_par, r_del, r_byt)
-                        sub_bnds = [
-                            TreeBundle(
-                                density=sb.density,
-                                node_ids=[rem_nodes[i] for i in sb.node_ids],
-                                delta_s=sb.delta_s,
-                                bytes_b=sb.bytes_b,
-                            )
-                            for sb in sub_bnds_loc
-                        ]
-                        _admit_contract_bundles(sub_bnds)
-
-    _admit_contract_bundles(bundles)
-    return kept
+    batch = kv_policy.Batch.price(p_inc, g_inc, segment_bytes, parents)
+    return batch.materialize(q_max, hw_bandwidth_cap_bps, kv_policy.lookahead())
 
 
 def exact_tree_integer_oracle(

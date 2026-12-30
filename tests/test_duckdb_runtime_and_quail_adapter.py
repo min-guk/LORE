@@ -113,13 +113,24 @@ def test_5_multimodal_semantic_operators_and_cross_modal_join_flip():
             ),
         ),
     ]
-    pairs, chosen_side = rt.sem_join(
+    # Default (`QUAIL_LORE_JOIN_FLIP=0`) strictly preserves written prompt order (`left`).
+    pairs_strict, side_strict = rt.sem_join(
         short_left, heavy_right, "Same color?"
     )
+    assert pairs_strict == [(0, 0)]
+    assert side_strict == "left"
+
+    # Opt-in logical orientation hint (`QUAIL_LORE_JOIN_FLIP=1`) flips anchor to `right`.
+    from lore.core.types import scoped_lore_env
+
+    with scoped_lore_env({"QUAIL_LORE_JOIN_FLIP": "1"}):
+        pairs, chosen_side = rt.sem_join(
+            short_left, heavy_right, "Same color?"
+        )
     assert pairs == [(0, 0)]
     assert chosen_side == "right"
     summary = rt.end_query()
-    assert summary["total_llm_calls"] == 12
+    assert summary["total_llm_calls"] == 16
 
 
 def test_duckdb_vectorized_sql_session():

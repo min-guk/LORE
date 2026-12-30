@@ -209,13 +209,16 @@ class OfficialLMCacheServer:
                 )
             try:
                 with socket.create_connection((self.host, self.port), timeout=0.5):
-                    return
+                    if self.http_port <= 0:
+                        return
+                    with socket.create_connection((self.host, self.http_port), timeout=0.5):
+                        return
             except OSError:
                 time.sleep(0.25)
         tail = self.read_log_tail()
         self.stop()
         raise TimeoutError(
-            f"Official lmcache server did not listen on {self.host}:{self.port} "
+            f"Official lmcache server did not listen on {self.host}:{self.port} (http {self.http_port}) "
             f"within {self.startup_timeout_s:.1f}s.\nLog tail:\n{tail}"
         )
 
@@ -238,6 +241,7 @@ class OfficialLMCacheServer:
         self._last_cmd = cmd
         env = os.environ.copy()
         env.setdefault("PYTHONUNBUFFERED", "1")
+        env.setdefault("PYTHONFAULTHANDLER", "1")
         if self.log_path:
             os.makedirs(os.path.dirname(os.path.abspath(self.log_path)), exist_ok=True)
             self._log_fh = open(self.log_path, "wb")

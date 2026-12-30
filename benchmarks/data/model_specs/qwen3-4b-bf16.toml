@@ -1,0 +1,22 @@
+# Qwen3-4B bf16 for precision-matched BF16 model-scale evaluation (4B -> 8B -> 14B).
+name = "qwen3-4b-bf16"
+params = 3_633_511_936
+layers = 36
+hidden = 2560
+num_q_heads = 32
+num_kv_heads = 8
+d_head = 128
+ffn_width = 19_456
+w_bytes = 2.0
+hf_name = "Qwen/Qwen3-4B"
+revision = "1cfa9a7208912126459214e8b04321603b3df60c"
+kv_bytes = 2.0
+w_mem_bytes = 8_044_936_192
+vocab = 151_936
+tied_head = true
+weight_precision = "bf16"
+attention_precision = "bf16"
+vllm_reserve_bytes = 6_442_450_944
+turn_prefix = "<|im_start|>system\nYou are an expert at text analysis<|im_end|>\n<|im_start|>user\n"
+turn_suffix = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+prompt_format = "qwen3-chat-text-analysis-v1"
