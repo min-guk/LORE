@@ -163,6 +163,9 @@ CODECS = {
     "bf16z": 3,
     "bf16zc": 4,
     "bf16e8": 5,
+    "rbp": 5,
+    "rbp_ans": 5,
+    "rbp-ans": 5,
     "tbp": 6,
     "exp_ans": 6,
     "auto": 6,
@@ -285,7 +288,10 @@ def backend_mode() -> str:
 def codec() -> str:
     if backend_mode() == "lmcache":
         return "bf16"
-    return lore_env("QUAIL_KV_CODEC", "bf16")
+    raw_c = lore_env("QUAIL_KV_CODEC", "bf16") or "bf16"
+    if raw_c.lower() in ("rbp", "rbp_ans", "rbp-ans"):
+        return "bf16e8"
+    return raw_c
 
 
 def prefetch_enabled() -> bool:
@@ -1831,6 +1837,8 @@ def decode_seconds():
 def _find_ssd_profile_path(hint_dir: str | None = None) -> str | None:
     """Locate an explicit or co-located `ssd_profile*.json` / `.rate.json`."""
     explicit = _env("QUAIL_KV_SSD_PROFILE")
+    if explicit and explicit.lower() == "none":
+        return None
     if explicit and os.path.isfile(explicit):
         return explicit
     io_prof = _env("QUAIL_KV_IO_PROFILE")

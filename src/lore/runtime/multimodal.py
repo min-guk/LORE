@@ -4,10 +4,10 @@ Decouples relational algebra (DuckDB / PyArrow) and the 5 standard declarative s
 operators (`SEM_FILTER`, `SEM_CLASSIFY`, `SEM_MAP`, `SEM_SCORE/RANK`, `SEM_JOIN`) from
 any single engine's SQL/Substrait parser, supporting Text, Image, Audio, and multi-span
 mixed documents (`Image + Text`, `Image + Audio`) across:
-  - `materialize`: offline lossless `.qkv` (`bf16z`) and `.lmc` (LMCache) creation
+  - `materialize`: offline lossless `.qkv` (`bf16e8` / RBP-ANS) and `.lmc` (LMCache) creation
   - `recompute`: stock vLLM V1 intra-query prefix caching (cleared between queries)
   - `lmcache`: local emulation. Use `lmcache_official` for the LMCache MP server.
-  - `load_all`: vLLM V1 + `LOREKVConnectorV1` (`QUAIL_KV_PLAN=all`, `bf16z`)
+  - `load_all`: vLLM V1 + `LOREKVConnectorV1` (`QUAIL_KV_PLAN=all`, `bf16e8`)
   - `lore`: vLLM V1 + `LOREKVConnectorV1` (modality-aware cost-based load-or-recompute)
 """
 
@@ -546,19 +546,6 @@ class VLLMMultimodalBackend(MultimodalBackendBase):
                 from transformers import AutoTokenizer
 
                 _pre_tok = AutoTokenizer.from_pretrained(model_name, trust_remote_code=trust_remote_code)
-                core_pad = "--- END OF DOCUMENT CONTEXT (CACHED REFERENCE RECORD FOR ANALYTICAL QUERY) ---\n"
-                pad_ids = _pre_tok.encode(core_pad, add_special_tokens=False)
-                if pad_ids:
-                    os.environ["QUAIL_KV_PREFIX_END_TOKENS"] = ",".join(str(t) for t in pad_ids)
-            except Exception:
-                pass
-
-        if os.environ.get("QUAIL_KV_DUMP") and mode in ("lore", "load_all") and "QUAIL_KV_PREFIX_END_TOKENS" not in os.environ:
-            # Delimit reusable document prefix right at ALIGN_PAD_TEXT BEFORE spawning EngineCore
-            try:
-                from transformers import AutoTokenizer
-
-                _pre_tok = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
                 core_pad = "--- END OF DOCUMENT CONTEXT (CACHED REFERENCE RECORD FOR ANALYTICAL QUERY) ---\n"
                 pad_ids = _pre_tok.encode(core_pad, add_special_tokens=False)
                 if pad_ids:
@@ -1239,9 +1226,10 @@ class LORESemanticRuntime:
     ) -> tuple[list[tuple[int, int]], str]:
         """Execute a semantic join over `(left_idx, right_idx)` candidate pairs.
 
-        Automatically selects the higher-cost side (`p_i = e_m + a1 L + a2 L^2`) as the
-        cached Anchor prefix `[sys][Anchor][align_pad]` and orders pairs grouped by
-        Anchor so each Anchor's KV stays hot in GPU HBM across all its partner probes!
+        Preserves strict written left-anchor prompt order by default (`QUAIL_LORE_JOIN_FLIP=0`)
+        for bit-exactness; when `QUAIL_LORE_JOIN_FLIP=1`, selects the higher-cost side
+        (`p_i = e_m + a1 L + a2 L^2`) as the cached Anchor prefix `[sys][Anchor][align_pad]`
+        and groups pairs by Anchor so each Anchor's KV stays hot in GPU HBM across probes.
 
         Returns `(matched_pairs, chosen_anchor_side)`.
         """

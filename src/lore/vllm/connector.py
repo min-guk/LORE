@@ -3022,7 +3022,7 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
 
 
 class LOREKVConnectorV1(_BaseExternalKVConnectorV1):
-    """Standalone vLLM V1 connector using LORE cost-based bf16z KV restoration."""
+    """Standalone vLLM V1 connector using LORE cost-based bf16e8 (RBP-ANS) / TBP-ANS KV restoration."""
 
     connector_mode = "lore"
 
