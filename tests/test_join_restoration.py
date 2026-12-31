@@ -151,3 +151,35 @@ def test_bf16_store_validator(tmp_path, monkeypatch):
     (tmp_path / name).write_bytes(b"bad header")
     with pytest.raises(ValueError, match="Truncated KV header"):
         validate(tmp_path, expected)
+
+
+def test_offload_is_opt_in_and_calibration_tracks_runtime(monkeypatch):
+    from types import SimpleNamespace
+
+    from benchmarks.conditional_joins.gpu import ENGINE, engine_options, runtime_identity
+
+    gpu = engine_options(SimpleNamespace(cpu_offload_gb=0))
+    diagnostic = engine_options(SimpleNamespace(cpu_offload_gb=16))
+    assert gpu["cpu_offload_gb"] == 0
+    assert diagnostic["cpu_offload_gb"] == 16
+    assert "cpu_offload_gb" not in ENGINE
+    assert gpu["dtype"] == diagnostic["dtype"] == "bfloat16"
+    assert gpu["tensor_parallel_size"] == diagnostic["tensor_parallel_size"] == 1
+    monkeypatch.setenv("VLLM_WEIGHT_OFFLOADING_DISABLE_UVA", "0")
+    default = runtime_identity()
+    monkeypatch.setenv("VLLM_WEIGHT_OFFLOADING_DISABLE_UVA", "1")
+    assert runtime_identity() != default
+
+
+@pytest.mark.parametrize("name", ["PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"])
+def test_join_rejects_page_remapping_before_fit(monkeypatch, name):
+    from benchmarks.conditional_joins.gpu import check_allocator
+
+    for key in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
+        monkeypatch.delenv(key, raising=False)
+    check_allocator()
+    monkeypatch.setenv(name, "max_split_size_mb:128,expandable_segments:True")
+    with pytest.raises(ValueError, match=name):
+        check_allocator()
+    monkeypatch.setenv(name, "expandable_segments:False")
+    check_allocator()

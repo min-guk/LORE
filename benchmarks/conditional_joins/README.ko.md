@@ -42,3 +42,9 @@ python -m pytest -q tests/test_conditional_joins.py
 | `retention.csv` | `gate`, `pause`는 각자 방향만 선택하며 `priced`는 중단 가능성도 선택한다. `can_pause`는 중단 방식을 고른 문서 수, `resumes`는 남은 부분이 있어 실제 재개한 수다. 두 분기 바깥의 공통 비용은 제외한다. |
 
 `lore.planner.workload.conditional.Wave.cuts(plan)`은 문서별·레이어별 앞쪽 재계산 토큰 수를 반환한다. `lore.planner.workload.probes.Policy.execute(sizes, inspect)`의 콜백은 지정된 쪽과 묶음 번호의 비교를 모두 수행하고 매치를 보관한 뒤, 한 개라도 매치했는지 반환한다. 해당 메서드가 생존을 반환한 경우에만 두 매치 목록의 곱을 출력한다.
+
+### 단일 GPU에서 메모리가 부족할 때
+
+기본값은 GPU에 BF16 가중치를 모두 올린다. 메모리 제약이 있는 장비에서만 vLLM의 가중치 CPU 오프로딩을 `--cpu-offload-gb`로 지정할 수 있다. 값의 단위는 GiB다. 엔진의 기본값과 비교할 때는 매 단계의 인자와 환경을 기록한다. CPU 오프로딩을 사용한 결과는 장비 제약이 있는 기능 검증용으로 분리하고 GPU 상주 성능 표에서 제외한다.
+
+전용 작업 폴더를 만든 뒤 `node.sh`의 `cpu`, `gpu`, `controlled`, `live` 단계 모두에 같은 옵션을 전달한다. `gpu` 단계에서는 보정과 KV 생성을 같은 엔진 설정으로 실행한다. 오프로딩 크기와 관련 환경 변수, GPU, 드라이버, 부팅 세션 또는 CPU 자원 제약이 바뀌면 새 폴더에서 보정부터 다시 실행한다. 실행 기록의 `weight_offload_diagnostic`으로 이 조건을 확인할 수 있다.
