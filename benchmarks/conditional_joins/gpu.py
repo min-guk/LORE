@@ -115,6 +115,7 @@ def engine_options(args):
 
 def runtime_identity():
     """Calibration must not cross boots, driver versions or CPU/weight-offload modes."""
+
     def text(path):
         p = Path(path)
         return p.read_text().strip() if p.is_file() else None
@@ -134,6 +135,9 @@ def runtime_identity():
     )
     return {
         "boot": text("/proc/sys/kernel/random/boot_id"),
+        "pid_namespace": os.readlink("/proc/self/ns/pid")
+        if Path("/proc/self/ns/pid").is_symlink()
+        else None,
         "kernel": platform.release(),
         "driver": text("/proc/driver/nvidia/version"),
         "cpu_affinity": sorted(os.sched_getaffinity(0)),
