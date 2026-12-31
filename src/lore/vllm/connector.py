@@ -343,6 +343,7 @@ class _ConnectorHub:
         self.wave_plans = []
         self.resident_skips = 0
         self.redundant_loads = 0
+        self.covered_prefix_segments = 0
         self.epoch = 0
         self.store_ready_epoch = -1
         self.dbg_match_s = 0.0
@@ -629,6 +630,7 @@ class _ConnectorHub:
         self.wave_plans = []
         self.resident_skips = 0
         self.redundant_loads = 0
+        self.covered_prefix_segments = 0
         self.epoch += 1
         self.store_ready_epoch = -1
         self.dbg_match_s = 0.0
@@ -769,6 +771,7 @@ class _ConnectorHub:
                 pacing_deferrals=self.pacing_deferrals,
                 resident_skips=self.resident_skips,
                 redundant_loads=self.redundant_loads,
+                covered_prefix_segments=self.covered_prefix_segments,
                 tier_bytes=tier_bytes,
                 tier_s=tier_s,
                 s3_requests=d_s3_reqs,
@@ -2656,6 +2659,10 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                 eff_s = max(base_tok, int(seg_s))
                 eff_e = min(base_tok + n_item_slots, int(seg_e))
                 if eff_e <= eff_s:
+                    # A prefix can grow between planning and block allocation.
+                    # Whole-request skips are already counted by redundant_loads.
+                    if seg_e <= base_tok:
+                        _HUB.covered_prefix_segments += 1
                     if pf_s is not None:
                         pf_s.claim(seg_anc)
                     continue
