@@ -21,6 +21,7 @@ from lore.config import primary_policy_env
 
 CODECS = ("bf16", "bf16e8")
 FIELDS = (
+    "H2D_BPS",
     "A1_MS",
     "A2_MS",
     "TDEC_US",
@@ -107,7 +108,8 @@ print(str(p.uuid))"""
         [
             "nvidia-smi",
             f"--id={uuid}",
-            "--query-gpu=uuid,name,compute_cap,pci.bus_id,driver_version,memory.total,power.limit",
+            "--query-gpu=uuid,name,compute_cap,pci.bus_id,driver_version,memory.total,power.limit,"
+            "pcie.link.gen.max,pcie.link.width.max,pcie.link.width.current",
             "--format=csv,noheader,nounits",
         ],
         text=True,
@@ -298,14 +300,38 @@ def valid_profile(profile, model):
         value = profile.get("QUAIL_KV_" + field)
         if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
             return False
-        if field in ("A1_MS", "TDEC_US", "DECODE_STEP_MS") and not value:
+        if field in ("H2D_BPS", "A1_MS", "TDEC_US", "DECODE_STEP_MS") and not value:
             return False
     return True
 
 
+def probe_h2d():
+    """Time pinned-to-device DMA without starting CUDA in the scheduler process."""
+    script = """
+import json, torch
+assert torch.cuda.device_count() == 1
+n = 128 << 20
+x = torch.zeros(n, pin_memory=True, dtype=torch.uint8)
+y = torch.empty_like(x, device="cuda")
+y.copy_(x, non_blocking=True)
+torch.cuda.synchronize()
+samples = []
+for _ in range(7):
+    start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+    start.record()
+    y.copy_(x, non_blocking=True)
+    end.record()
+    end.synchronize()
+    samples.append(start.elapsed_time(end) * 1e-3)
+print(json.dumps({"seconds":samples,"bytes":n,"Bps":n/sorted(samples)[3]}))
+"""
+    result = subprocess.check_output([sys.executable, "-c", script], text=True)
+    return json.loads(result.strip().splitlines()[-1])
+
+
 def calibrate(args, directory):
     roots = volumes(args.store)
-    result = {"storage": probe_disks(roots), "profiles": {}}
+    result = {"storage": probe_disks(roots), "h2d": probe_h2d(), "profiles": {}}
     for codec in CODECS:
         output = directory / f"{codec}.json"
         print("PROFILE", args.suite, codec, flush=True)
@@ -346,6 +372,7 @@ def calibrate(args, directory):
                 check=True,
             )
         result["profiles"][codec] = json.loads(output.read_text())
+        result["profiles"][codec]["QUAIL_KV_H2D_BPS"] = result["h2d"]["Bps"]
     return result
 
 

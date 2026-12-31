@@ -644,6 +644,7 @@ def run(args):
         and not need_audit
         and not need_replay
         and not args.control_pairs
+        and not args.overlap_rounds
         and not args.trials
     ):
         return
@@ -663,6 +664,12 @@ def run(args):
             or record["rate"] != json.loads((args.store / ".rate.json").read_text())
         ):
             raise ValueError("Store was prepared for a different profiling environment")
+    if args.overlap_rounds:
+        from lore.core.kv_overlap import MODES
+
+        control = output / "overlap.json"
+        save(control, {"mode": "legacy"})
+        os.environ["LORE_KV_OVERLAP_PATH"] = str(control.resolve())
     backend = VLLMMultimodalBackend(
         model_name=args.model,
         mode=args.mode,
@@ -722,7 +729,17 @@ def run(args):
         for i in range(args.trials):
             base = measured / "trials" / selector / str(i)
             repeats.extend((base, q) for q in qids if not (base / (q + ".json")).exists())
+        if args.overlap_rounds:
+            repeats = []
+            for epoch in range(args.overlap_rounds + 1):
+                start = epoch % len(MODES)
+                for arm in MODES[start:] + MODES[:start]:
+                    base = measured / "overlap" / str(epoch) / arm
+                    repeats.extend((base, q) for q in qids)
         for output, qid in repeats:
+            if args.overlap_rounds:
+                save(control, {"mode": output.name})
+                print("OVERLAP", output.parent.name, output.name, flush=True)
             print("BEGIN", args.mode, qid, flush=True)
             reset(be, mm)
             if args.mode != "recompute":
@@ -774,6 +791,18 @@ def run(args):
             after = read_bytes(args.store)
             row["io"] = {k: v - reads.get(k, 0) for k, v in after.items()}
             kv = telemetry(stats, offset, args.mode)
+            if args.overlap_rounds:
+                row.update(overlap_mode=output.name, overlap_round=int(output.parent.name))
+                waves = kv.get("wave_plans", [])
+                if not waves or any(w.get("overlap_mode") != output.name for w in waves):
+                    raise RuntimeError("LORE scheduler did not apply the requested mode")
+                if output.name in ("cost", "auto", "all"):
+                    if any("all" not in w.get("overlap", {}).get("scores_s", {}) for w in waves):
+                        raise RuntimeError("Load All was not evaluated")
+                if output.name == "all":
+                    expected = sum(w["overlap"]["planned_reads"] for w in waves)
+                    if kv.get("fallback_documents") or kv.get("loaded_documents") != expected:
+                        raise RuntimeError("Incomplete Load All control")
             if tag in VARIANTS and not any(
                 t.get("selector") == tag for t in kv.get("wave_plans", ())
             ):
@@ -844,6 +873,8 @@ def main():
     ap.add_argument("--queries", nargs="+")
     ap.add_argument("--control-pairs", type=int, default=0)
     ap.add_argument("--trials", type=int, default=0)
+    ap.add_argument("--overlap-rounds", type=int, default=0,
+                    help="One warmup and rotated LORE buffer/scheduling comparisons")
     ap.add_argument("--profile-root", type=Path)
     ap.add_argument("--no-read-control", action="store_true")
     args = ap.parse_args()
@@ -851,6 +882,8 @@ def main():
         ap.error("Deferred conversion is restricted to the AGENT job")
     if args.preview and (args.queries != ["RUNS-1"] or args.suite != "quailb"):
         ap.error("Only the single-operator RUNS-1 filter supports previews")
+    if args.overlap_rounds and (args.mode != "lore" or args.trials or args.overlap_rounds < 1):
+        ap.error("Use positive --overlap-rounds with --mode lore alone")
     if args.trials and (args.mode.startswith("materialize") or args.trials < 0):
         ap.error("Trials require LORE or recompute")
     if args.no_read_control and (args.mode != "lore" or not args.trials):

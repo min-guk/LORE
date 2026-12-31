@@ -1,0 +1,260 @@
+"""Finite KV buffering, plan feasibility, and engine-specific admissions."""
+
+import threading
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from lore.core import kv_overlap as m
+from lore.core import kv_store as store
+from lore.quail import scheduling
+
+MiB = 1024**2
+GiB = 1024**3
+V = m.Window("vllm", 2 * MiB, 0, 2 * MiB, 20 * MiB, 1000)
+Q = replace(V, engine="quail")
+
+
+@pytest.fixture(autouse=True)
+def native(monkeypatch):
+    for prefix in ("LORE_", "QUAIL_"):
+        for name in (
+            "KV_OVERLAP_PATH",
+            "KV_OVERLAP",
+            "KV_UPLOAD_GB",
+            "KV_SELECTOR",
+            "HYBRID_VARIANT",
+        ):
+            monkeypatch.delenv(prefix + name, raising=False)
+
+
+def test_device_capacity_real_payload_and_headroom():
+    assert m.upload_bytes([2 * GiB], 10 * GiB) == 4 * GiB
+    assert m.upload_bytes([2 * GiB], 4 * GiB) <= 2.4 * GiB
+    assert m.upload_bytes([2 * GiB], 3 * GiB) == 0
+    assert m.upload_bytes([400 * MiB + 1], 3 * GiB) % 4096 == 0
+    assert m.upload_bytes([2 * GiB, 210 * MiB], GiB) == 420 * MiB
+    assert m.upload_bytes([], 0) == 0
+
+
+def test_manifest_and_manual_override(monkeypatch):
+    source = SimpleNamespace(staging_sizes=(2 * GiB, GiB))
+    assert store._staging_size(8 * GiB, [64 * MiB], True, source) == 4 * GiB
+    monkeypatch.setenv("LORE_KV_OVERLAP", "legacy")
+    assert store._staging_size(8 * GiB, [64 * MiB], True, source) == GiB
+    monkeypatch.setenv("QUAIL_KV_UPLOAD_GB", "0")
+    assert store._staging_size(8 * GiB, [64 * MiB], True, source) == 0
+
+
+def test_activation_budget_counts_reusable_hbm_once():
+    cuda = SimpleNamespace(mem_get_info=lambda: (8 * GiB, 80 * GiB))
+    reserve, budget = store._hbm_transfer_budget(SimpleNamespace(cuda=cuda), 2 * GiB)
+    assert budget + reserve == 10 * GiB
+    assert reserve >= int(4.8 * GiB)
+
+
+def test_variants_not_silently_replanned(monkeypatch, tmp_path):
+    control = tmp_path / "mode.json"
+    monkeypatch.setenv("LORE_KV_OVERLAP_PATH", str(control))
+    control.write_text('{"mode":"cost"}')
+    assert m.mode() == "cost"
+    monkeypatch.setenv("LORE_HYBRID_VARIANT", "lore_cf_grid")
+    assert m.mode() == "legacy"
+    control.write_text('{"mode":"oops"}')
+    with pytest.raises(ValueError):
+        m.mode()
+
+
+def test_gap_and_staged_copy():
+    def sim(w):
+        return m.predict([0, 1], [2 * MiB] * 2, [0.6] * 2, 0, 0, 0, w)
+
+    raw = sim(V)
+    staged = sim(replace(V, device=2 * MiB))
+    assert raw["buffer_gap_s"] == pytest.approx(0.6)
+    assert staged["buffer_gap_s"] == pytest.approx(0.1)
+    assert staged["staged"] == 2
+    assert staged["makespan_s"] < raw["makespan_s"]
+    assert sim(replace(V, pinned=4 * MiB))["buffer_gap_s"] == 0
+    assert sim(replace(V, pinned=1)) is None
+
+
+def test_read_gap_merges_overlapping_workers():
+    pf = SimpleNamespace(
+        read_intervals=[(9.0, 10.0), (3.0, 4.0), (1.0, 5.0), (4.0, 7.0), (11.0, 12.0)]
+    )
+    assert store.Prefetcher.read_gap_seconds(pf) == pytest.approx(3.0)
+
+
+def test_all_scored_even_if_prior_empty():
+    order, stats = m.choose([1000] * 2, {0: MiB, 1: MiB}, {0: 4.0, 1: 4.0}, [0.2, 0.2], [], 0, V)
+    assert stats["choice"] == "all"
+    assert stats["scores_s"]["all"] < stats["scores_s"]["legacy"]
+    assert order == [0, 1]
+
+
+def test_infeasible_all_recomputes_oversize_only():
+    args = ([1000] * 2, {0: 3 * MiB, 1: MiB}, {0: 1.0, 1: 4.0}, [0.2, 0.2], [1], 0, V)
+    order, stats = m.choose(*args)
+    assert order == [1]
+    assert stats["scores_s"]["all"] is None
+    with pytest.raises(ValueError, match="Load All"):
+        m.choose(*args, force_all=True)
+
+
+def test_ancestor_before_child_and_missing_parent():
+    args = ([500, 800, 1000], {0: MiB, 2: MiB}, {0: 2.0, 1: 0.2, 2: 3.0}, [0.1] * 3, [0], 0, Q)
+    assert m.choose(*args, parents=[2, None, None], force_all=True)[0] == [2, 0]
+    assert m.choose(*args, parents=[2, None, 1], force_all=True)[0] == []
+    assert m.choose(*args, parents=[2, None, 1], resident=[1], force_all=True)[0] == [2, 0]
+
+
+def test_interleaving_depends_on_engine():
+    def estimate(w):
+        return m.predict([0, 1], [2 * MiB] * 2, [0.2, 0.2], 4.0, 4000, 0, w)
+
+    assert estimate(V)["buffer_gap_s"] > estimate(Q)["buffer_gap_s"]
+    assert estimate(V)["chunk_tokens"] == 1000
+    assert m.quail_budget(1000, MiB, 2 * MiB, 0.001) == 500
+    assert m.quail_budget(1000, 0, 2 * MiB, 0.001, 128) == 128
+
+
+def test_quail_actual_free_space_and_prefetch(monkeypatch):
+    monkeypatch.setattr(store, "min_pass_cap", lambda *_: 128)
+    pf = SimpleNamespace(
+        pool=SimpleNamespace(spans=[(0, MiB)], ranges=True),
+        rate=2 * MiB,
+        upload_pool=None,
+        cv=threading.Condition(),
+    )
+    kv = SimpleNamespace(prefetcher=pf, overlap_order=[1, 0])
+    ex = SimpleNamespace(kv_store=kv, _pass_per_token_s=0.001, withheld=[1], knee_rows=10)
+    assert scheduling.prefill_room(ex, 1000) == 500
+    assert kv.overlap_caps == 1
+    assert scheduling.order_reads(kv, [0, 1], False) == [1, 0]
+    assert scheduling.order_reads(kv, [0, 1], True) == [0, 1]
+    assert scheduling.order_reads(kv, [1], False) == [1]
+    monkeypatch.setenv("LORE_KV_OVERLAP", "cost")
+    assert scheduling.prefill_room(ex, 1000) == 1000
+    assert scheduling.order_reads(kv, [0, 1], False) == [0, 1]
+
+
+def test_packing_and_invalid_rates():
+    a = ([0, 1, 2], [1500000, 1400000, 300000], [3, 2, 1])
+    assert m.read_order(*a, V) == [0, 2, 1]
+    assert m.read_order(*a, replace(V, schedule=False)) == [0, 1, 2]
+    with pytest.raises(ValueError):
+        replace(V, h2d=float("nan"))
+
+
+def test_no_inflight_fallback_when_load_all_forced(monkeypatch):
+    monkeypatch.setattr(store, "calibrated", lambda: True)
+    monkeypatch.setenv("QUAIL_KV_FALLBACK", "1")
+    monkeypatch.setenv("QUAIL_KV_REPLAN", "1")
+    monkeypatch.setenv("LORE_KV_OVERLAP", "all")
+    assert store.fallback_mode() == 0
+    assert not store.replan_enabled()
+    monkeypatch.setenv("LORE_KV_OVERLAP", "auto")
+    assert store.fallback_mode() == 1
+    assert store.replan_enabled()
+
+
+def test_oversize_best_density_job_does_not_hide_usable_files():
+    order, stats = m.choose(
+        [900, 100],
+        {0: 3 * MiB, 1: MiB},
+        {0: 40.0, 1: 2.0},
+        [0.2, 0.2],
+        [],
+        0.0,
+        V,
+    )
+    assert order == [1]
+    assert stats["scores_s"]["all"] is None
+
+
+def test_tier_jobs_keep_placement_and_use_independent_lanes():
+    fast = {"alpha_s": 0.0, "connections": 1, "chunk": 4 * MiB, "conn_Bps": MiB, "agg_Bps": MiB}
+    sources = {0: "ssd", 1: "ssd", 2: "ssd"}
+    jobs = store.overlap_tiers(
+        {i: MiB for i in range(3)}, sources, {"ssd": fast, "remote": fast}, {0: "remote"}
+    )
+    assert jobs == {0: ("remote", 1.0), 1: ("ssd", 1.0), 2: ("ssd", 1.0)}
+    sim = m.predict(
+        [0, 1, 2], [MiB] * 3, [0.1] * 3, 0, 0, 0, replace(V, pinned=4 * MiB, tier_jobs=jobs)
+    )
+    assert sim["io_s"] == pytest.approx(2.0)
+    assert sim["read_stops_s"] == []
+
+
+def test_gap_intervals_include_h2d_and_host_delay():
+    sim = m.predict([0, 1, 2], [2 * MiB] * 3, [0.6] * 3, 0, 0, 0, V)
+    assert sim["read_stops_s"][0] == pytest.approx((1.0, 1.6))
+    assert sum(end - start for start, end in sim["read_stops_s"]) == pytest.approx(
+        sim["buffer_gap_s"]
+    )
+    landed = m.predict([0], [2 * MiB], [0.6], 0, 0, 0, replace(Q, device=2 * MiB, landed=True))
+    assert landed["makespan_s"] == pytest.approx(1.7)
+
+
+def test_profile_carries_measured_dma_bandwidth(monkeypatch):
+    monkeypatch.setenv("LORE_KV_H2D_BPS", "53000000000")
+    assert store.pcie_h2d_bps() == 53e9
+    monkeypatch.setenv("LORE_KV_H2D_BPS", "nan")
+    with pytest.raises(ValueError, match="H2D"):
+        store.pcie_h2d_bps()
+
+
+def test_cuda_upload_buffer_bytes_and_exclusive_ownership(monkeypatch):
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("Needs a CUDA GPU")
+    monkeypatch.setattr(store, "_UPLOAD", {})
+    first, second = object(), object()
+    try:
+        capacity = store._ensure_upload_pool(torch, 72 * MiB, owner=first)
+        assert capacity is not None and capacity.capacity == 144 * MiB
+        assert store._ensure_upload_pool(torch, MiB, owner=second) is None
+        store._release_upload_owner(first)
+        shrunk = store._ensure_upload_pool(torch, 24 * MiB, owner=second)
+        assert shrunk.capacity == 64 * MiB
+    finally:
+        store._release_upload_owner(first)
+        store._release_upload_owner(second)
+        store.release_upload_buffer()
+
+
+def test_persistent_hbm_reuses_inactive_whole_segments_only(monkeypatch):
+    cuda = SimpleNamespace(
+        mem_get_info=lambda: (6 * GiB, 80 * GiB),
+        memory_stats=lambda: {
+            "reserved_bytes.all.current": 70 * GiB,
+            "active_bytes.all.current": 61 * GiB,
+            "inactive_split_bytes.all.current": 2 * GiB,
+        },
+    )
+    torch = SimpleNamespace(cuda=cuda)
+    telemetry = {}
+    assert store._releasable_cuda_bytes(torch) == 7 * GiB
+    budget = store._hbm_transfer_budget(torch, GiB, persistent=True, telemetry=telemetry)
+    assert sum(budget) == 14 * GiB
+    assert telemetry["allocator_releasable_bytes"] == 7 * GiB
+    assert telemetry["driver_free_bytes"] == 6 * GiB
+    assert store._staging_size(budget[1], [2 * GiB], True) >= 2 * GiB
+    assert sum(store._hbm_transfer_budget(torch, GiB)) == 7 * GiB
+    monkeypatch.setenv("LORE_KV_OVERLAP", "legacy")
+    assert sum(store._hbm_transfer_budget(torch, GiB, persistent=True)) == 7 * GiB
+
+
+def test_gpu_identity_includes_negotiated_width(monkeypatch):
+    from benchmarks import hybrid_environment as env
+
+    def fake(command, text):
+        if command[0] != "nvidia-smi":
+            return "GPU-01"
+        assert "pcie.link.width.current" in command[2]
+        return "GPU-01, H100, 9, 0000:bc:00.0, driver, 80000, 350, 5, 16, 8"
+
+    monkeypatch.setattr(env.subprocess, "check_output", fake)
+    assert env.gpu_identity().endswith("16, 8")

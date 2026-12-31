@@ -6,6 +6,8 @@ LORE plans reuse of transformer KV states across a batch. The standalone CLORE e
 
 For the vLLM V1 comparison on QUAIL-B and SemBench, see the [Cake, CacheFlow and LORE experiment guide](docs/hybrid-baselines.ko.md).
 
+The [buffer and scheduling guide](docs/kv-overlap.ko.md) covers native Quail and vLLM, the Load All control, and verification of paired trials.
+
 ## Getting started
 
 ```bash

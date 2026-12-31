@@ -59,7 +59,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
 )
 
-from lore.core import kv_store
+from lore.core import kv_overlap, kv_store
 from lore.core.types import lore_env
 
 
@@ -560,6 +560,7 @@ class _ConnectorHub:
         tier_bytes: dict[str, int] = {}
         tier_s: dict[str, float] = {}
         cache_stats = None
+        self.buffer_stats = []
         all_pfs = list(self.older_pfs)
         if self.prefetcher is not None:
             all_pfs.append(self.prefetcher)
@@ -568,6 +569,14 @@ class _ConnectorHub:
         self.anchor_pf.clear()
         for pf in all_pfs:
             pf.close()
+            self.buffer_stats.append(
+                dict(
+                    pinned_bytes=getattr(getattr(pf, "pool", None), "capacity", 0),
+                    upload_bytes=getattr(pf, "upload_capacity", 0),
+                    budget=getattr(pf, "hbm_budget", {}),
+                    gap_s=getattr(pf, "read_gap_seconds", lambda: 0.0)(),
+                )
+            )
             read_s += pf.read_s
             slot_wait_s += pf.slot_wait_s
             blocked_s += sum(b - a for a, b in getattr(pf, "blocked", ()))
@@ -744,6 +753,7 @@ class _ConnectorHub:
                 prefetch_read_s=pf_read_s,
                 slot_wait_s=slot_wait_s,
                 uploaded_documents=uploaded_documents,
+                buffer_stats=self.buffer_stats,
                 fallback_documents=self.fallback_documents,
                 wave_plans=self.wave_plans,
                 partial=self.partial_stats,
@@ -1164,6 +1174,8 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         super().__init__(vllm_config, role, kv_cache_config)
         os.environ.setdefault("QUAIL_KV_CLOSE_EMPTY_CACHE", "0")
         _HUB.mode = self.connector_mode
+        cfg = getattr(vllm_config, "scheduler_config", None)
+        self._chunk_tokens = int(getattr(cfg, "max_num_batched_tokens", 0) or 8192)
         self._block_size = int(vllm_config.cache_config.block_size)
         self._arrived_reqs: dict[str, Request] = {}
         self._pending_wave: dict[
@@ -1965,6 +1977,7 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
             return
 
         partial = {}
+        buffer_order = None
 
         if self.connector_mode == "lmcache" or kv_store.plan_mode() in (
             "fraction",
@@ -2101,8 +2114,48 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                     )
                 elif policy == "native":
                     chosen_indices = set(prior or ())
-                    trace.update(selector=policy, chosen_count=len(chosen_indices),
-                                 T_lore=trace["makespan_s"], candidate_s=trace["makespan_s"])
+                    if (
+                        self.connector_mode == "lore"
+                        and kv_store.overlap_enabled()
+                        and not warmup
+                        and model.get("agg_Bps", 0) > 0
+                    ):
+                        win = kv_store.overlap_window(
+                            torch,
+                            "vllm",
+                            list(sizes.values()),
+                            model,
+                            getattr(self, "_chunk_tokens", 8192),
+                            source=_HUB.source,
+                            prefetcher=_HUB.prefetcher,
+                            tier_jobs=kv_store.overlap_tiers(sizes, tiers, models, assignment),
+                        )
+                        ordered, detail = kv_overlap.choose(
+                            lengths,
+                            sizes,
+                            dict(enumerate(p_costs)),
+                            g_costs,
+                            chosen_indices,
+                            fixed,
+                            win,
+                            parents=parents,
+                            shared=[p[5] for p in primaries],
+                            force_all=kv_overlap.mode() == "all",
+                        )
+                        if win.schedule and not any(p is not None for p in parents):
+                            buffer_order = ordered
+                        chosen_indices = set(ordered)
+                        if tiers is not None:
+                            for i in ordered:
+                                assignment.setdefault(i, tiers[i])
+                        trace.update(overlap=detail, before_overlap=len(prior or ()))
+                        trace.update({k: detail[k] for k in ("gpu_s", "io_s", "makespan_s")})
+                    trace.update(
+                        selector=policy,
+                        chosen_count=len(chosen_indices),
+                        T_lore=trace["makespan_s"],
+                        candidate_s=trace["makespan_s"],
+                    )
                     if os.environ.get("QUAIL_KV_TRACE_PLAN") == "1":
                         trace["chosen_ids"] = [primaries[i][1] for i in sorted(chosen_indices)]
                 else:
@@ -2111,7 +2164,7 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                         batch, range(n_prim), fixed + kv_store.decode_seconds(), model, sizes,
                         ids=[p[1] for p in primaries], prior=prior, setup_s=setup,
                     )
-                trace.update(scope="wave_before_reads", price_source="matched_segments",
+                trace.update(scope="wave_before_reads", overlap_mode=kv_overlap.mode(), price_source="matched_segments",
                              requests=len(wave), fixed_tail_s=fixed,
                              excluded_prefix_tokens=sum(p[5] for p in primaries))
                 _HUB.wave_plans.append(trace)
@@ -2193,6 +2246,10 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
             lambda i: primaries[i][1], shared=bool(explicit_parent),
         )
 
+        if buffer_order is not None and set(buffer_order) == set(ordered_tops):
+            ordered_tops = buffer_order
+            if _HUB.wave_plans:
+                _HUB.wave_plans[-1]["overlap_read_order"] = list(ordered_tops)
         # A sibling can own the common ancestor even when no request ends there.
         owner: dict[int, str] = {}
         for top_p in ordered_tops:
@@ -2268,6 +2325,9 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                     and lore_env("QUAIL_KV_NAIVE_OVERLAP", "0") != "1"
                     and hasattr(pf, "safe_buffer_seconds")):
                 self._pass_cap = _prefill_admission_cap(pf, primaries, chosen_indices)
+                if kv_overlap.mode() == "auto" and self._pass_cap:
+                    # vLLM controls running requests. Limit only the next group of starts.
+                    self._pass_cap = min(self._pass_cap, getattr(self, "_chunk_tokens", 8192))
                 if _HUB.wave_plans:
                     _HUB.wave_plans[-1]["eoq_pass_cap"] = self._pass_cap
 

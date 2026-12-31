@@ -185,8 +185,9 @@ class LOREQuailPlugin:
         store = self._stores.get(eid)
         if store is None:
             return 0
+        count = store.load_into(key, executor.prefixes[anchor], anchor=anchor)
         planned.discard(anchor)
-        return int(store.load(key, executor.prefixes[anchor], anchor=anchor))
+        return int(count)
 
     def on_anchor_prefilled(self, executor: Any, anchor: int, key: Any) -> None:
         """Dump newly prefilled anchor KV when `LORE_KV_DUMP` / `QUAIL_KV_DUMP` is configured."""

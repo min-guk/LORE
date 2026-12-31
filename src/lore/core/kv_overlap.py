@@ -1,0 +1,332 @@
+"""Finite-buffer timing for LORE's document reads and GPU admissions."""
+
+from __future__ import annotations
+
+import heapq
+import math
+from dataclasses import dataclass
+
+from lore.core.types import lore_env
+
+ALIGN = 4096
+MODES = ("legacy", "upload", "cost", "auto", "all")
+
+
+def mode():
+    """Keep external comparison policies independent of the native scheduler."""
+    path = lore_env("LORE_KV_OVERLAP_PATH")
+    if path:  # The benchmark driver switches at quiescent query boundaries.
+        import json
+
+        with open(path) as handle:
+            value = json.load(handle)["mode"]
+    else:
+        value = lore_env("LORE_KV_OVERLAP", "auto")
+    if value not in MODES:
+        raise ValueError(f"Unknown LORE_KV_OVERLAP {value!r}")
+    if lore_env("LORE_HYBRID_VARIANT") or lore_env("LORE_KV_SELECTOR", "native") != "native":
+        return "legacy"
+    return value
+
+
+def aligned(n):
+    return ((n + ALIGN - 1) // ALIGN) * ALIGN
+
+
+def upload_bytes(files, budget):
+    """Size staging for two large transfers within the post-workspace budget.
+
+    Round down the ceiling and round up each payload. Leave room for the
+    compressed decode scratch buffers and the destination page mapping.
+    """
+    limit = (int(0.60 * budget) // ALIGN) * ALIGN
+    sizes = [aligned(n) for n in files if 0 < aligned(n) <= limit]
+    if not sizes:
+        return 0
+    peak = max(sizes)
+    # A persistent first wave can have only one observed document.
+    target = max(64 << 20, peak * 2, min(sum(sizes), 256 << 20))
+    return min(limit, aligned(target))
+
+
+@dataclass(frozen=True)
+class Window:
+    engine: str
+    pinned: int
+    device: int
+    bandwidth: float
+    h2d: float
+    chunk: int
+    launch: float = 0.0
+    read_latency: float = 0.0
+    schedule: bool = True
+    initial_io: float = 0.0
+    # When the source has multiple tiers, model their independent queues.
+    tier_jobs: dict | None = None
+    # Quail times from the landed copy. vLLM profiles include the transfer.
+    landed: bool = False
+
+    def __post_init__(self):
+        if self.engine not in ("vllm", "quail"):
+            raise ValueError("Unknown KV execution engine")
+        if self.chunk <= 0 or self.pinned < 0 or self.device < 0:
+            raise ValueError("Invalid chunk or buffer budget")
+        if not all(math.isfinite(x) and x > 0 for x in (self.bandwidth, self.h2d)):
+            raise ValueError("Invalid transfer rate")
+
+
+class _Pool:
+    """Track when each byte reservation is released, in simulated seconds."""
+
+    def __init__(self, size):
+        self.free = size
+        self.events = []
+
+    def expire(self, now):
+        while self.events and self.events[0][0] <= now:
+            self.free += heapq.heappop(self.events)[1]
+
+    def available(self, size, now):
+        self.expire(now)
+        while self.free < size and self.events:
+            now = self.events[0][0]
+            self.expire(now)
+        return now if self.free >= size else math.inf
+
+    def hold(self, size, until):
+        self.free -= size
+        heapq.heappush(self.events, (until, size))
+
+
+def read_order(indices, sizes, lengths, window):
+    """Pair a large record with one that can share the pinned pool."""
+    order = sorted(indices, key=lambda i: (-lengths[i], i))
+    if not window.schedule or len(order) < 2:
+        return order
+    # Preserve descending order if the largest two can already coexist.
+    if aligned(sizes[order[0]]) + aligned(sizes[order[1]]) <= window.pinned:
+        return order
+    result = []
+    left, right = 0, len(order) - 1
+    while left <= right:
+        head = order[left]
+        result.append(head)
+        left += 1
+        if left <= right and aligned(sizes[head]) + aligned(sizes[order[right]]) <= window.pinned:
+            result.append(order[right])
+            right -= 1
+    return result
+
+
+def quail_budget(chunk, room_bytes, rate, seconds_per_token, knee=1):
+    """Keep Quail's next pass within the time until the readers run out of space."""
+    if rate <= 0 or seconds_per_token <= 0 or chunk <= 0:
+        return chunk
+    target = int(max(0, room_bytes) / rate / seconds_per_token)
+    return min(chunk, max(1, knee, target))
+
+
+def predict(order, sizes, restore, replay_s, replay_tokens, fixed, window):
+    """Estimate the finish time on an aggregate NVMe lane and a serial GPU.
+
+    A file takes pinned space before a read can start. An asynchronous copy
+    releases pinned bytes at DMA completion and retains device bytes through
+    installation. Otherwise the host allocation lives through installation.
+    The model ignores allocator fragmentation and aggregate-rate fluctuations.
+    """
+    host, device = _Pool(window.pinned), _Pool(window.device)
+    io = window.initial_io
+    lanes = {}
+    gaps = []
+    frontier = io
+    copy_end = idle = 0.0
+    chunk = window.chunk
+    if window.engine == "quail" and window.schedule and replay_tokens:
+        chunk = quail_budget(
+            chunk, window.pinned + window.device, window.bandwidth, replay_s / max(1, replay_tokens)
+        )
+    steps = math.ceil(replay_tokens / chunk)
+    work = replay_s + window.launch * max(0, steps - 1)
+    # Quail may interrupt at any pass. In vLLM a running long prefill
+    # consumes the token budget before waiting restores are admitted.
+    if steps == 1:
+        boundary = work
+    elif steps and window.engine == "vllm":
+        boundary = work * ((steps - 1) * chunk / replay_tokens)
+    elif steps:
+        boundary = work / steps
+    else:
+        boundary = 0.0
+    gpu = boundary
+    staged = 0
+    if not order:
+        return {
+            "makespan_s": max(io, work + fixed),
+            "gpu_s": work + fixed,
+            "io_s": io,
+            "buffer_gap_s": 0.0,
+            "read_stops_s": [],
+            "staged": 0,
+            "chunks": steps,
+            "chunk_tokens": chunk,
+        }
+    tail = work - boundary
+    for i in order:
+        n = aligned(sizes[i])
+        if window.tier_jobs:
+            lane, service = window.tier_jobs[i]
+        else:
+            lane, service = 0, window.read_latency + sizes[i] / window.bandwidth
+        # Allocate in queue order even if different drives finish out of order.
+        ready = max(frontier, lanes.get(lane, window.initial_io))
+        start = host.available(n, ready)
+        if not math.isfinite(start):
+            return None
+        frontier = start
+        if start > io:
+            idle += start - io
+            if len(gaps) < 32:
+                gaps.append((io, start))
+        done = start + service
+        lanes[lane] = done
+        io = max(done, io)
+        # In-order installation is conservative when tiers finish out of order.
+        device.expire(io)
+        dma = sizes[i] / window.h2d
+        install = restore[i] if window.landed else max(0.0, restore[i] - dma)
+        if n <= device.free:
+            copy_end = max(copy_end, io) + dma
+            host.hold(n, copy_end)
+            gpu = max(gpu, copy_end) + install
+            device.hold(n, gpu)
+            staged += 1
+        else:
+            gpu = max(gpu, io) + dma + install
+            host.hold(n, gpu)
+        # Model the next runnable prefill chunk interleaved with the restore.
+        if tail > 0:
+            step = min(tail, work / steps if window.engine == "quail" else tail)
+            gpu += step
+            tail -= step
+    gpu_work = work + fixed + sum(restore[i] for i in order)
+    return {
+        "makespan_s": max(gpu + tail, gpu_work, io + fixed / len(order)),
+        "gpu_s": gpu_work,
+        "io_s": io,
+        "buffer_gap_s": idle,
+        "read_stops_s": gaps,
+        "staged": staged,
+        "chunks": steps,
+        "chunk_tokens": chunk,
+    }
+
+
+def choose(
+    lengths,
+    sizes,
+    prefill,
+    restore,
+    prior,
+    fixed,
+    window,
+    *,
+    parents=None,
+    resident=(),
+    shared=None,
+    force_all=False,
+):
+    """Score feasible plans including every restorable file and zero reads."""
+    available = set(sizes)
+    resident = set(resident)
+    available -= resident
+    if parents is None:
+        parents = [None] * len(lengths)
+    if shared is None:
+        shared = [0] * len(lengths)
+    # An unavailable ancestor makes all dependent segments unavailable.
+    allowed = set()
+
+    def feasible(i):
+        path = set()
+        while i is not None and i not in resident and i not in allowed:
+            if i in path or i not in available:
+                return False
+            path.add(i)
+            i = parents[i]
+        allowed.update(path)
+        return True
+
+    full = {i for i in available if feasible(i)}
+    tree = any(parents[i] in full for i in full)
+    old = set(prior) & full
+    # An oversize document must not disqualify all smaller independent jobs.
+    fitting = {i for i in full if aligned(sizes[i]) <= window.pinned}
+    candidates = [("all", full), ("legacy", old), ("none", set())]
+    if not tree and not force_all:
+        rank = sorted(fitting, key=lambda i: (-(prefill[i] - restore[i]) / max(1, sizes[i]), i))
+        # Bound planning latency for stages with thousands of anchors.
+        n = len(rank)
+        cuts = (
+            set(range(1, n))
+            if n <= 32
+            else {
+                *range(max(1, len(old) - 3), min(n, len(old) + 4)),
+                *[n * j // 8 for j in range(1, 8)],
+                n - 1,
+            }
+        )
+        if fitting != full:
+            cuts.add(n)
+        candidates.extend(("prefix", set(rank[:k])) for k in sorted(cuts))
+    seen, scores = set(), {}
+    best = None
+    active = set(prefill) - resident
+    for name, selected in candidates:
+        key = frozenset(selected)
+        if key in seen or any(parents[i] in full and parents[i] not in key for i in key):
+            continue
+        seen.add(key)
+        if tree:
+            from lore.core.kv_store import topological_ancestors_first
+
+            order = topological_ancestors_first(sorted(selected), parents)
+        else:
+            order = read_order(selected, sizes, lengths, window)
+        fresh = sorted(active - selected)
+        stats = predict(
+            order,
+            sizes,
+            restore,
+            sum(prefill[i] for i in fresh),
+            sum(max(0, lengths[i] - shared[i]) for i in fresh),
+            fixed,
+            window,
+        )
+        if name != "prefix":
+            scores[name] = stats["makespan_s"] if stats is not None else None
+        if stats is None:
+            continue
+        if best is None or stats["makespan_s"] < best[0]:
+            best = (stats["makespan_s"], name, order, stats)
+        if force_all:
+            break
+    if best is None or (force_all and best[1] != "all"):
+        raise ValueError("Load All exceeds the pinned buffer")
+    _, name, order, stats = best
+    # Distinct plans can coincide, e.g. the existing selector loaded everything.
+    if old == full:
+        scores["legacy"] = scores["all"]
+    if not old and not force_all:
+        scores["none"] = scores["legacy"]
+    stats.update(
+        choice=name,
+        candidates=len(seen),
+        scores_s=scores,
+        engine=window.engine,
+        pinned_bytes=window.pinned,
+        upload_bytes=window.device,
+        planned_reads=len(order),
+        bandwidth_Bps=window.bandwidth,
+        h2d_Bps=window.h2d,
+    )
+    return order, stats

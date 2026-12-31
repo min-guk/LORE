@@ -131,6 +131,7 @@ import contextlib
 import hashlib
 import io
 import json
+import heapq
 import math
 import os
 import struct
@@ -140,7 +141,7 @@ from typing import Any, Iterable
 
 from lore.core.types import lore_env
 
-from lore.core import kv_policy
+from lore.core import kv_overlap, kv_policy
 
 MAGIC = b"QKV1"
 # chunked files: the prefix in token chunks, each its own payload, so a read of the
@@ -574,7 +575,8 @@ def fallback_mode() -> int:
     Off until the prefill time is measured on this GPU and model: a fallback
     weighs a document's prefill seconds against its read.
     """
-    if backend_mode() == "lmcache" or kv_policy.selector() != "native":
+    if (backend_mode() == "lmcache" or kv_policy.selector() != "native"
+            or kv_overlap.mode() == "all"):
         return 0
     # Enable live hysteresis fallback by default for calibrated/cost plans too;
     # keep OFF only for unconditional load-all / lmcache (and explicit FALLBACK=0).
@@ -2223,7 +2225,8 @@ def rebalance_rates(pf, *, withheld, pending):
 
 def replan_enabled() -> bool:
     """Whether online early-pass selectivity/limit replanning is enabled."""
-    return kv_policy.selector() == "native" and _env("QUAIL_KV_REPLAN") != "0"
+    return (kv_policy.selector() == "native" and _env("QUAIL_KV_REPLAN") != "0"
+            and kv_overlap.mode() != "all")
 
 
 def tree_plan_enabled() -> bool:
@@ -3729,6 +3732,12 @@ def record_hw_capabilities(**fields) -> None:
 
 def pcie_h2d_bps() -> float:
     """Profiled PCIe H2D DMA bandwidth (B/s), or link-width analytical bound."""
+    calibrated_bps = _env("QUAIL_KV_H2D_BPS")
+    if calibrated_bps is not None:
+        bps = float(calibrated_bps)
+        if not math.isfinite(bps) or bps <= 0:
+            raise ValueError("Invalid measured H2D bandwidth")
+        return bps
     entry = measured() or {}
     if entry.get("h2d_Bps"):
         return float(entry["h2d_Bps"])
@@ -3912,11 +3921,15 @@ class LocalSource:
     def __init__(self, root):
         self.root = os.fspath(root)
         self._segments = {}
+        self.staging_sizes = ()
         manifest = os.path.join(self.root, MANIFEST_NAME)
         if os.path.isfile(manifest):
             from lore.core.slab_store import index
             with open(manifest) as mf:
                 info = json.load(mf)
+            # Persistent vLLM prefetchers often start with a single, small request.
+            self.staging_sizes = tuple(heapq.nlargest(2, (
+                int(v) for k,v in info.get("files", {}).items() if k.endswith(".qkv"))))
             if info.get("slabs") or info.get("slab_only"):
                 for path, entries in index(info, require_all=bool(info.get("slab_only"))).items():
                     physical = os.path.join(self.root, path)
@@ -7579,7 +7592,25 @@ def batch_restore() -> bool:
     return _env("QUAIL_KV_BATCH_RESTORE") != "0"
 
 
-def _hbm_transfer_budget(torch, held_upload: int = 0) -> tuple[int, int]:
+def _releasable_cuda_bytes(torch):
+    """Completely inactive allocator segments, excluding split and active blocks.
+
+    The persistent connector keeps the PyTorch allocator warm. Driver free bytes
+    alone can shrink to zero after a few requests with no change in live tensors.
+    """
+    try:
+        stats = torch.cuda.memory_stats()
+        reserved = int(stats["reserved_bytes.all.current"])
+        active = int(stats["active_bytes.all.current"])
+        split = int(stats["inactive_split_bytes.all.current"])
+    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+        return 0
+    return max(0, reserved - active - split)
+
+
+def _hbm_transfer_budget(
+    torch, held_upload: int = 0, *, persistent=False, telemetry=None
+) -> tuple[int, int]:
     """Partition free GPU HBM into (compute_reserve, transfer_budget) without magic GB.
 
     Reserves at least 6% of total GPU HBM (or 45% of currently free HBM) for
@@ -7590,9 +7621,18 @@ def _hbm_transfer_budget(torch, held_upload: int = 0) -> tuple[int, int]:
         free_hbm, total_hbm = torch.cuda.mem_get_info()
     except Exception:
         return 0, 0
-    pool_free = int(free_hbm) + int(held_upload)
+    cached = _releasable_cuda_bytes(torch) if persistent and kv_overlap.mode() != "legacy" else 0
+    pool_free = min(int(total_hbm), int(free_hbm) + int(held_upload) + cached)
     compute_reserve = max(int(0.06 * total_hbm), int(0.45 * pool_free))
     transfer_budget = max(0, pool_free - compute_reserve)
+    if telemetry is not None:
+        telemetry.update(
+            driver_free_bytes=int(free_hbm),
+            allocator_releasable_bytes=cached,
+            prior_upload_bytes=held_upload,
+            reserve_bytes=compute_reserve,
+            transfer_bytes=transfer_budget,
+        )
     return compute_reserve, transfer_budget
 
 
@@ -8074,7 +8114,93 @@ class DeviceUploadPool:
         self.spans = merged
 
 
-def _ensure_upload_pool(torch, max_needed_bytes: int, owner=None):
+def overlap_enabled():
+    return kv_overlap.mode() in ("auto", "cost", "all")
+
+
+def _staging_size(budget, sizes, persistent=False, source=None):
+    limit = _env("QUAIL_KV_UPLOAD_GB")
+    if limit is not None:
+        return max(0, int(float(limit) * 1e9))
+    if kv_overlap.mode() == "legacy":
+        ceiling = min(int(budget * 0.40), 1024 << 20)
+        peak = max(sizes, default=0)
+        return ceiling if persistent or not peak else min(ceiling, max(256 << 20, _pad16(peak)))
+    if persistent and getattr(source, "staging_sizes", ()):
+        sizes = [*sizes, *source.staging_sizes]
+    return kv_overlap.upload_bytes(sizes, budget)
+
+
+def overlap_window(
+    torch,
+    engine,
+    sizes,
+    model,
+    chunk,
+    *,
+    source=None,
+    prefetcher=None,
+    initial_io_s=0.0,
+    tier_jobs=None,
+):
+    """Use allocated capacities when available, otherwise price the upcoming pool."""
+    persistent = engine == "vllm"
+    if prefetcher is not None and not prefetcher.closed:
+        pinned = prefetcher.pool.capacity
+        device = prefetcher.upload_capacity
+    else:
+        peak = max(sizes, default=0)
+        device = 0
+        if _cuda_ready(torch):
+            index = torch.cuda.current_device()
+            old = _UPLOAD.get(("buffer", index))
+            held = int(old.numel()) if old is not None else 0
+            _, budget = _hbm_transfer_budget(torch, held, persistent=persistent)
+            want = _staging_size(budget, sizes, persistent, source)
+            if want >= (64 << 20) and want + (64 << 20) <= budget:
+                device = want
+        if _env("QUAIL_KV_PINNED_GB") is not None:
+            pinned = int(float(_env("QUAIL_KV_PINNED_GB")) * 1e9)
+        else:
+            pinned = optimal_pinned_bytes(
+                torch,
+                model=model,
+                max_file_bytes=peak,
+                mean_file_bytes=int(sum(sizes) / max(len(sizes), 1)),
+                total_plan_bytes=sum(sizes),
+                upload_bytes=device,
+            )
+            if persistent:
+                pinned = max(pinned, host_pinned_ceiling())
+    bps = max(1.0, planned_bps(model))
+    return kv_overlap.Window(
+        engine,
+        pinned,
+        device,
+        bps,
+        max(pcie_h2d_bps(), 1e9),
+        max(1, int(chunk or 8192)),
+        pass_host_s() or 0.0,
+        float(model.get("file_alpha_s", 0.0)),
+        kv_overlap.mode() == "auto",
+        max(0.0, initial_io_s),
+        tier_jobs=tier_jobs,
+        landed=engine == "quail" and not _env("QUAIL_KV_TDEC_US"),
+    )
+
+
+def overlap_tiers(sizes, tiers, models, assignment):
+    """Preserve the existing placement, using the source tier for additional reads."""
+    if not models:
+        return None
+    jobs = {}
+    for a, size in sizes.items():
+        tier = assignment.get(a, tiers[a])
+        jobs[a] = (tier, tier_read_seconds(models[tier], size))
+    return jobs
+
+
+def _ensure_upload_pool(torch, max_needed_bytes: int, owner=None, *, sizes=None, source=None):
     """Allocate or reuse one static HBM upload buffer per CUDA device within free-VRAM bounds."""
     if not _cuda_ready(torch) or _env("QUAIL_KV_UPLOAD_GB") == "0":
         return None
@@ -8092,11 +8218,13 @@ def _ensure_upload_pool(torch, max_needed_bytes: int, owner=None):
     with _UPLOAD_LOCK:
         if owner is not None and _UPLOAD.get(own_k) not in (None, owner):
             return None
-        raw = _env("QUAIL_KV_UPLOAD_GB")
         buf = _UPLOAD.get(buf_k)
         held = int(buf.numel()) if buf is not None else 0
         compute_reserve, transfer_budget = _hbm_transfer_budget(
-            torch, held_upload=held
+            torch,
+            held_upload=held,
+            persistent=not max_needed_bytes,
+            telemetry=getattr(owner, "hbm_budget", None),
         )
         if compute_reserve <= 0:
             if buf is not None:
@@ -8106,13 +8234,9 @@ def _ensure_upload_pool(torch, max_needed_bytes: int, owner=None):
                 except Exception:
                     pass
             return None
-        ceiling = min(int(transfer_budget * 0.40), 1024 << 20)
-        if raw is not None:
-            want = int(float(raw) * 1e9)
-        else:
-            want = ceiling
-            if max_needed_bytes > 0:
-                want = min(ceiling, max(256 << 20, _pad16(max_needed_bytes)))
+        want = _staging_size(
+            transfer_budget, sizes or [max_needed_bytes], not max_needed_bytes, source
+        )
         if want < (64 << 20) or transfer_budget - want < (64 << 20):
             if buf is not None:
                 _clear_dev()
@@ -8122,9 +8246,10 @@ def _ensure_upload_pool(torch, max_needed_bytes: int, owner=None):
                     pass
             return None
         dev_str = f"cuda:{dev_idx}"
-        if buf is None or held < want:
+        if buf is None or held < want or held + (64 << 20) > transfer_budget:
             alloc = want
             _clear_dev()
+            del buf
             try:
                 with torch.inference_mode(False):
                     _UPLOAD[buf_k] = torch.empty(
@@ -8447,6 +8572,8 @@ class Prefetcher:
         self.uploaded = {}  # anchor -> (dslot, hdr, payload_bytes, pieces, h2d_event)
         self.upload_busy = {}  # dslot -> CUDA event releasing device staging
         self.uploaded_documents = 0
+        self.hbm_budget = {}
+        self.read_intervals = []
         self._uploading = 0
         sample_sizes = []
         for a, name in self.plan[:64]:
@@ -8469,7 +8596,8 @@ class Prefetcher:
             None
             if (self.decode_cpu or lore_env("QUAIL_KV_UPLOAD_GB") == "0")
             else _ensure_upload_pool(
-                torch, 0 if self.persistent else max_plan_bytes, owner=self
+                torch, 0 if self.persistent else max_plan_bytes, owner=self,
+                sizes=sample_sizes, source=remote,
             )
         )
         self.upload_capacity = (
@@ -8560,6 +8688,15 @@ class Prefetcher:
                 if a not in self.claimed and a not in self._started:
                     return True
             return False
+
+    def read_gap_seconds(self):
+        """Wall-clock gaps between nonoverlapping file reads across all readers."""
+        last = gap = 0.0
+        for start, end in sorted(self.read_intervals):
+            if last:
+                gap += max(0., start-last)
+            last = max(last, end)
+        return gap
 
     def _default_readers(self):
         """Analytical documents in flight from Little's Law and CPU core budget."""
@@ -9502,6 +9639,7 @@ class Prefetcher:
                 self.inflight.discard(anchor)
                 self.reading.discard(anchor)
                 self.read_s += dt
+                self.read_intervals.append((t0, t0 + dt))
                 self.last_ready_at = time.perf_counter()
                 if self.first_ready_s is None:
                     self.first_ready_s = self.last_ready_at - self.started
@@ -11591,11 +11729,70 @@ class KVStore:
                 initial_io_s=initial_io_s,
                 makespan_out=makespan_out,
             )
-        if _env("QUAIL_KV_TRACE_PLAN") == "1":
+        if overlap_enabled() and calibrated() and stored_active:
+            fresh = {
+                a: max(0.25, gpu_scale)
+                * incremental_prefill_seconds(effective_lengths[a], shared_tokens[a])
+                for a in active
+            }
+            restores = {
+                a: max(0, effective_lengths[a] - shared_tokens[a]) * decode_us() * 1e-6
+                + restore_overhead_s(effective_lengths[a])
+                for a in stored_active
+            }
+            window = overlap_window(
+                self.torch,
+                "quail",
+                list(sizes.values()),
+                model,
+                chunk_budget,
+                source=self.source,
+                initial_io_s=initial_io_s,
+                tier_jobs=overlap_tiers(sizes, tiers, models, assignment),
+            )
+            # Row-level borrowing of a system preamble does not require loading
+            # the other document's private body. Only true storage ancestors do.
+            storage_parents, _ = storage_tree_parents(
+                lengths,
+                getattr(prefix_tree, "parent", None),
+                shared_tokens,
+                getattr(self.arena, "page_tokens", 16),
+            )
+            chosen, detail = kv_overlap.choose(
+                effective_lengths,
+                sizes,
+                fresh,
+                restores,
+                chosen,
+                max(0.25, gpu_scale) * (decode_seconds() + total_suffix_s),
+                window,
+                parents=storage_parents,
+                resident=resident_anchors or (),
+                shared=shared_tokens,
+                force_all=kv_overlap.mode() == "all",
+            )
+            self.overlap_order = chosen
+            if tiers is not None:
+                for a in chosen:
+                    assignment.setdefault(a, tiers[a])
             self.policy_trace = dict(
-                selector="native", scope="stage_before_reads",
-                stored_active=stored_active, before_refine=before_refine,
-                chosen_ids=list(chosen), fixed_gpu_s=total_suffix_s + decode_seconds(),
+                selector="native",
+                scope="stage_before_reads",
+                chosen_ids=list(chosen),
+                before_refine=before_refine,
+                stored_active=stored_active,
+                overlap=detail,
+            )
+            if makespan_out is not None:
+                makespan_out.update({k: detail[k] for k in ("gpu_s", "io_s", "makespan_s")})
+        elif _env("QUAIL_KV_TRACE_PLAN") == "1":
+            self.policy_trace = dict(
+                selector="native",
+                scope="stage_before_reads",
+                stored_active=stored_active,
+                before_refine=before_refine,
+                chosen_ids=list(chosen),
+                fixed_gpu_s=total_suffix_s + decode_seconds(),
                 bandwidth_Bps=planned_bps(model),
             )
         if cache is not None:
@@ -14525,6 +14722,10 @@ class KVStore:
             close_wait_s=(p.close_wait_s if p else 0.0),
             slot_wait_s=(p.slot_wait_s if p else 0.0),
             uploaded_documents=(p.uploaded_documents if p else 0),
+            read_gap_s=(p.read_gap_seconds() if p else 0.),
+            overlap_read_order=getattr(self, "overlap_read_order", None),
+            overlap_caps=getattr(self, 'overlap_caps', 0),
+            pinned_capacity=(p.pool.capacity if p else 0),
             upload_capacity_gb=(
                 round(p.upload_capacity / 1e9, 3) if p and p.upload_capacity else 0.0
             ),
