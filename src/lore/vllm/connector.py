@@ -336,6 +336,7 @@ class _ConnectorHub:
         self.wait_s = 0.0
         self.copy_s = 0.0
         self.fallback_documents = 0
+        self.fallback_reasons = {}
         self.idle_fallback_documents = 0
         self.idle_io_waits = 0
         self.idle_io_wait_s = 0.0
@@ -633,6 +634,7 @@ class _ConnectorHub:
         self.wait_s = 0.0
         self.copy_s = 0.0
         self.fallback_documents = 0
+        self.fallback_reasons = {}
         self.idle_fallback_documents = 0
         self.idle_io_waits = 0
         self.idle_io_wait_s = 0.0
@@ -772,6 +774,7 @@ class _ConnectorHub:
                 uploaded_documents=uploaded_documents,
                 buffer_stats=self.buffer_stats,
                 fallback_documents=self.fallback_documents,
+                fallback_reasons=self.fallback_reasons,
                 idle_fallback_documents=self.idle_fallback_documents,
                 idle_io_waits=self.idle_io_waits,
                 idle_io_wait_s=self.idle_io_wait_s,
@@ -1170,6 +1173,17 @@ class _ConnectorHub:
 
 
 _HUB = _ConnectorHub()
+_IDLE_POLL_S = 0.005
+
+
+def _record_fallback(reason, count=1):
+    """Count abandoned load requests once, irrespective of segment count."""
+    if count:
+        if kv_overlap.mode() == "all":
+            raise RuntimeError(f"Load All would recompute {count} requests ({reason})")
+        _HUB.fallback_documents += count
+        reasons = _HUB.fallback_reasons
+        reasons[reason] = reasons.get(reason, 0) + count
 
 
 def flush_vllm_kv_stats() -> None:
@@ -1249,6 +1263,7 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         self._step_admitted: int = 0
         self._consecutive_empty_steps: int = 0
         self._idle_read_progress = None
+        self._step_waited_pf = None
         self._seen_epoch = -1
         self._first_arrived_t: float = 0.0
         self._last_wave_seq: int = -1
@@ -1299,6 +1314,7 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         self._pending_prefill = {}
         self._consecutive_empty_steps = 0
         self._idle_read_progress = None
+        self._step_waited_pf = None
 
     def _sync_epoch(self) -> None:
         if self._seen_epoch != _HUB.epoch:
@@ -1534,11 +1550,14 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                 and prompt_ids[:first_computed] == shared_sys_prefix
             ):
                 est_comp = first_computed
-            for seg_qkey, _seg_s, _seg_sp, seg_end, _seg_b in chain:
-                if seg_qkey in self._hbm_resident_stores and seg_end > est_comp:
-                    est_comp = seg_end
-                elif seg_end > est_comp:
-                    break
+            # The first request has an authoritative APC result. A prior
+            # allocation is only an estimate for other arrivals in this wave.
+            if r_id != first_req.request_id:
+                for seg_qkey, _seg_s, _seg_sp, seg_end, _seg_b in chain:
+                    if seg_qkey in self._hbm_resident_stores and seg_end > est_comp:
+                        est_comp = seg_end
+                    elif seg_end > est_comp:
+                        break
             if aligned_p <= est_comp:
                 _HUB.resident_skips += 1
                 self._decided[r_id] = ("recompute",)
@@ -1708,6 +1727,9 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                 _HUB.redundant_loads += len(seg_anchors)
                 for st_n in self._req_load_stores.get(req_id, ()):
                     self._hbm_resident_stores.add(st_n)
+            else:
+                self._active_recomputes.add(req_id)
+                _record_fallback("missing_prefetcher" if pf is None else "prefix_shortfall")
             return 0, False
 
         # Never stall the CPU scheduler thread if recomputes or live GPU requests run.
@@ -1726,6 +1748,17 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
             return aligned_tokens - num_computed_tokens, False
 
         if (gpu_busy_now and not naive_overlap) or (naive_overlap and self._alloc_loads):
+            return None, False
+
+        # vLLM can visit the entire queue in a single scheduler step. A
+        # first-arrival timeout covers all anchors of this prefetcher. Do not
+        # poll it again per request, but admit newly completed chains now.
+        if (getattr(self, "_step_waited_pf", None) is pf
+                and not pf.closed and (pf.reading or pf._uploading)):
+            if pf.error is not None:
+                raise pf.error
+            if ready_request:
+                return aligned_tokens - num_computed_tokens, False
             return None, False
 
         # GPU is currently idle (`gpu_busy_now == False`). Before admitting a tiny
@@ -1781,9 +1814,9 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                     demoted_this = False
                     for d_anc in demoted:
                         d_req_id = self._active_loads.pop(d_anc, None)
-                        pf.claim(d_anc)
-                        _HUB.fallback_documents += 1
                         if d_req_id is not None:
+                            pf.claim(d_anc)
+                            _record_fallback("slow_read")
                             for sib_a, _, _ in getattr(self, "_req_load_segs", {}).get(d_req_id, ()):
                                 if sib_a != d_anc:
                                     pf.claim(sib_a)
@@ -1840,17 +1873,27 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                     wait_limit = kv_store.suffix_wait_s(pf, staged_gpu_s=staged)
                     if not hold_idle:
                         wait_limit = min(wait_limit, 0.35 * (kv_store.pass_host_s() or 0.0))
+        # Yield to the scheduler even if no segment has arrived. Otherwise
+        # the idle guard never runs when the very first read stops progressing.
+        first_timeout = None
+        if self.connector_mode == "lore" and not naive_overlap:
+            first_timeout = 0.0 if self._consecutive_empty_steps >= 8 else _IDLE_POLL_S
         t_w0 = time.perf_counter()
         ready_now = pf.wait_ready(
             waiting_anchors or seg_anchors,
             block=True,
             min_ready=max(coal_target, len(seg_anchors)),
             coalesce_s=wait_limit if coal_target > 1 else 0.0,
+            first_timeout_s=first_timeout,
         )
         _HUB.dbg_wait_ready_s += time.perf_counter() - t_w0
+        if ready_now is None:
+            self._step_waited_pf = pf
+            return None, False
         if all((a_s in ready_now or a_s in pf.ready or a_s in pf.uploaded) for a_s in seg_anchors):
             return aligned_tokens - num_computed_tokens, False
         if not ready_now:
+            _record_fallback("no_pending_read")
             for a_s in seg_anchors:
                 pf.claim(a_s)
                 self._active_loads.pop(a_s, None)
@@ -2392,7 +2435,7 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
             self._req_load_segs.pop(rid, None)
             getattr(self, "_req_priced_start", {}).pop(rid, None)
             self._req_load_stores.pop(rid, None)
-            _HUB.fallback_documents += 1
+            _record_fallback("early_demotion")
             if _HUB.wave_plans:
                 trace = _HUB.wave_plans[-1]
                 trace["early_demotions"] = trace.get("early_demotions", 0) + 1
@@ -2459,7 +2502,8 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         Called only after eight empty scheduler steps. A ready segment can
         make wait_ready return immediately even though no whole request can
         run. Give the reader a bounded opportunity to finish, and retain the
-        64-step escape when neither bytes nor completions advance.
+        64-step escape for a stuck scheduler. Active I/O also gets the
+        shared no-progress interval before its requests can be cancelled.
         """
         step = self._consecutive_empty_steps
         pf = _HUB.prefetcher
@@ -2473,23 +2517,29 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
             # Do not delay a leader whose entire chain is available.
             missing = self._active_loads.keys() - pf.ready.keys() - pf.uploaded.keys()
             incomplete = {self._active_loads[a] for a in missing}
-            if (not pf.closed and (pf.reading or pf._uploading)
-                    and all(r in incomplete for r in self._active_loads.values())):
+            waiting = (not pf.closed and (pf.reading or pf._uploading)
+                       and all(r in incomplete for r in self._active_loads.values()))
+            if waiting:
                 start = time.perf_counter()
                 pf.cv.wait_for(
                     lambda: pf.closed or pf.error is not None
                     or any(a in pf.ready or a in pf.uploaded for a in missing),
-                    timeout=0.005,
+                    timeout=_IDLE_POLL_S,
                 )
                 _HUB.idle_io_wait_s += time.perf_counter() - start
                 _HUB.idle_io_waits += 1
+            if pf.error is not None:
+                raise pf.error
             marker = (pf.read_bytes, pf.last_ready_at)
-        previous, last_step = self._idle_read_progress or (marker, 0)
+            now = time.perf_counter()
+        previous, last_step, last_time = self._idle_read_progress or (marker, 0, now)
         if marker != previous:
-            last_step = step
+            last_step, last_time = step, now
             _HUB.idle_io_progress += 1
-        self._idle_read_progress = (marker, last_step)
-        return step - last_step >= 64
+        self._idle_read_progress = (marker, last_step, last_time)
+        if step - last_step < 64:
+            return False
+        return not waiting or now - last_time >= kv_store.io_stall_seconds(pf.model)
 
     def build_connector_meta(
         self,
@@ -2497,6 +2547,7 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
     ) -> KVConnectorMetadata:
         self._sync_epoch()
         self._step_admitted = self._step_prefill = 0
+        self._step_waited_pf = None
         if getattr(self, "_pending_prefill", None):
             self._pending_prefill.clear()
         _HUB.dbg_meta_calls += 1
@@ -2529,13 +2580,8 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                             self._decided[f_id] = ("recompute",)
             if self._consecutive_empty_steps >= 8 and self._idle_load_stalled():
                 cancelled = len(set(self._active_loads.values()))
-                if cancelled and self.connector_mode == "lore" and kv_overlap.mode() == "all":
-                    raise RuntimeError(
-                        f"Load All stalled with {cancelled} pending requests. "
-                        "Aborting the control instead of switching to recomputation."
-                    )
+                _record_fallback("idle_stall", cancelled)
                 _HUB.idle_fallback_documents += cancelled
-                _HUB.fallback_documents += cancelled
                 for anc, l_req_id in list(self._active_loads.items()):
                     pf_a = _HUB.anchor_pf.get(anc)
                     if pf_a is not None:

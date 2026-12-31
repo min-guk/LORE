@@ -107,7 +107,7 @@ def test_early_demotion_only_independent_unallocated_requests(monkeypatch):
         _req_enc_s={}, _active_recomputes=set(),
     )
     state._req_load_segs["multi"] = ((9, 0, 16), (10, 16, 32))
-    hub = SimpleNamespace(anchor_pf=dict.fromkeys(ids, pf), fallback_documents=0, wave_plans=[{}])
+    hub = SimpleNamespace(anchor_pf=dict.fromkeys(ids, pf), fallback_documents=0, fallback_reasons={}, wave_plans=[{}])
     monkeypatch.setattr(c, "_HUB", hub)
     monkeypatch.setattr(c.kv_store, "incremental_prefill_seconds", lambda *a: 1.0)
     monkeypatch.setattr(c.kv_store, "decode_us", lambda: 1.0)
@@ -315,11 +315,12 @@ def _partial_chain(monkeypatch):
         cv=threading.Condition(), closed=False, error=None,
         ready={1: object()}, uploaded={}, reading={2}, _uploading=0,
         read_bytes=0, last_ready_at=None, claim=claims.append,
+        model={"chunk": 1024, "agg_Bps": 1e6, "alpha_s": 0.001},
     )
     hub = SimpleNamespace(
         prefetcher=pf, anchor_pf={1: pf, 2: pf}, dbg_meta_calls=0, dbg_empty_steps=0,
         dbg_recomp_steps=0, fallback_documents=0, idle_fallback_documents=0,
-        idle_io_wait_s=0.0, idle_io_waits=0, idle_io_progress=0,
+        idle_io_wait_s=0.0, idle_io_waits=0, idle_io_progress=0, fallback_reasons={},
     )
     monkeypatch.setattr(c, "_HUB", hub)
     conn = object.__new__(c.LOREKVConnectorV1)
@@ -344,7 +345,10 @@ def _partial_chain(monkeypatch):
 @pytest.mark.parametrize("progress", ["bytes", "completion", "none"])
 def test_empty_scheduler_steps_only_abandon_a_stalled_chain(monkeypatch, progress):
     conn, step, hub, pf, claims = _partial_chain(monkeypatch)
+    import lore.vllm.connector as c
+
     waits = []
+    monkeypatch.setattr(c, "time", SimpleNamespace(perf_counter=lambda: len(waits) * 0.01))
 
     def wait(predicate, timeout):
         assert not predicate()
@@ -376,9 +380,9 @@ def test_empty_scheduler_steps_only_abandon_a_stalled_chain(monkeypatch, progres
 def test_stalled_load_all_cannot_be_timed_as_recompute(monkeypatch):
     conn, step, hub, pf, claims = _partial_chain(monkeypatch)
     monkeypatch.setenv("LORE_KV_OVERLAP", "all")
-    monkeypatch.setattr(pf.cv, "wait_for", lambda predicate, timeout: False)
+    pf.reading.clear()
     conn._consecutive_empty_steps = 63
-    with pytest.raises(RuntimeError, match="Load All stalled"):
+    with pytest.raises(RuntimeError, match="Load All.*idle_stall"):
         conn.build_connector_meta(step)
     assert not claims and hub.fallback_documents == hub.idle_fallback_documents == 0
     assert conn._decided["doc"] == ("load", 2, 32)
@@ -405,3 +409,159 @@ def test_idle_read_error_reaches_scheduler(monkeypatch):
     with pytest.raises(OSError, match="read failed"):
         conn.build_connector_meta(step)
     assert not claims
+
+
+@pytest.mark.parametrize(
+    "computed,has_reader,reason",
+    [(0, True, "prefix_shortfall"), (16, False, "missing_prefetcher"), (32, True, None)],
+)
+def test_rejected_load_accounting(monkeypatch, computed, has_reader, reason):
+    conn, _, hub, _, claims = _partial_chain(monkeypatch)
+    conn._arrived_reqs = {}
+    conn._active_loads = {2: "doc"}
+    conn._req_priced_start = {"doc": 16}
+    conn._req_load_segs = {"doc": ((2, 16, 32),)}
+    conn._req_load_stores = {"doc": ("store",)}
+    conn._hbm_resident_stores = set()
+    hub.redundant_loads = 0
+    if not has_reader:
+        hub.anchor_pf.clear()
+    assert conn.get_num_new_matched_tokens(SimpleNamespace(request_id="doc"), computed) == (0, False)
+    assert claims == ([2] if has_reader else [])
+    assert not conn._active_loads
+    assert hub.redundant_loads == int(reason is None)
+    assert hub.fallback_documents == int(reason is not None)
+    assert hub.fallback_reasons == ({reason: 1} if reason else {})
+    assert conn._hbm_resident_stores == (set() if reason else {"store"})
+
+
+@pytest.mark.parametrize("computed", [0, 16, 32])
+def test_arrival_uses_actual_apc_over_stale_residency(monkeypatch, computed):
+    conn, _, hub, _, _ = _partial_chain(monkeypatch)
+    import lore.vllm.connector as c
+
+    monkeypatch.setattr(c, "lore_env", lambda key, default="": default)
+    monkeypatch.setattr(c.kv_store, "apply_config_file", lambda: None)
+    monkeypatch.setattr(c, "_extract_mm_spans", lambda req: ())
+    req = SimpleNamespace(request_id="current", prompt_token_ids=list(range(33)))
+    conn._arrived_reqs = {"current": req}
+    conn._block_size = 16
+    conn._req_store_name = {}
+    conn._hbm_resident_stores = {"parent", "leaf"}
+    conn._plan_pending_wave = lambda: None
+    hub.dbg_match_calls = hub.dbg_match_s = hub.dbg_plan_s = hub.resident_skips = 0
+    chain = [("parent", 0, 16, 16, 128), ("leaf", 16, 32, 32, 128)]
+    hub.match_prompt_chain = lambda *a: chain
+    conn._ingest_arrived_wave(req, computed)
+    if computed == 32:
+        assert not conn._pending_wave and hub.resident_skips == 1
+    else:
+        assert conn._pending_wave["current"][1:3] == (computed, chain[computed // 16:])
+        assert not hub.resident_skips
+
+
+def test_incomplete_chain_does_not_bypass_io_stall_window(monkeypatch):
+    conn, step, hub, pf, claims = _partial_chain(monkeypatch)
+    import lore.vllm.connector as c
+
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(c, "time", SimpleNamespace(perf_counter=lambda: clock.now))
+    monkeypatch.setattr(pf.cv, "wait_for", lambda condition, timeout: condition())
+    for _ in range(80):
+        conn.build_connector_meta(step)
+    assert not claims
+    clock.now = 0.499
+    conn.build_connector_meta(step)
+    assert not claims
+    clock.now = 0.51
+    conn.build_connector_meta(step)
+    assert claims == [1, 2]
+    assert hub.fallback_reasons == {"idle_stall": 1}
+
+
+def test_first_segment_pending_yields_without_discarding_chain(monkeypatch):
+    conn, _, hub, pf, claims = _partial_chain(monkeypatch)
+    import lore.vllm.connector as c
+
+    monkeypatch.setattr(c.kv_store, "fallback_enabled", lambda: False)
+    monkeypatch.setattr(c.kv_store, "suffix_coalescing", lambda *a: (0, False))
+    conn._arrived_reqs = {}
+    conn._step_admitted = 0
+    conn._live_running_ids = set()
+    conn._req_load_segs = {"doc": ((1, 0, 16), (2, 16, 32))}
+    conn._req_priced_start = {"doc": 0}
+    hub.dbg_wait_ready_s = 0
+    pf.ready.clear()
+    pf.reading.add(1)
+    pf.wait_ready = c.kv_store.Prefetcher.wait_ready.__get__(pf)
+    pf._reap = lambda: None
+    pf._order_index = {}
+    req = SimpleNamespace(request_id="doc")
+    assert conn.get_num_new_matched_tokens(req, 0) == (None, False)
+    assert not claims and not hub.fallback_documents
+    pf.reading.clear()
+    assert conn.get_num_new_matched_tokens(req, 0) == (0, False)
+    assert claims == [1, 2]
+    assert hub.fallback_reasons == {"no_pending_read": 1}
+
+
+def test_wait_once_per_scheduler_step_and_admit_completed_sibling(monkeypatch):
+    conn, step, hub, pf, claims = _partial_chain(monkeypatch)
+    import lore.vllm.connector as c
+
+    monkeypatch.setattr(c.kv_store, "fallback_enabled", lambda: False)
+    monkeypatch.setattr(c.kv_store, "suffix_coalescing", lambda *a: (0, False))
+    conn._arrived_reqs = {}
+    conn._step_admitted = 0
+    conn._live_running_ids = set()
+    conn._active_loads = {i: f"doc{i}" for i in range(32)}
+    conn._req_load_segs = {r: ((a, 0, 16),) for a, r in conn._active_loads.items()}
+    conn._req_priced_start = {r: 0 for r in conn._active_loads.values()}
+    conn._decided = {r: ("load", a, 16) for a, r in conn._active_loads.items()}
+    reqs = [SimpleNamespace(request_id=r) for r in conn._active_loads.values()]
+    hub.anchor_pf = dict.fromkeys(conn._active_loads, pf)
+    hub.dbg_wait_ready_s = 0.0
+    pf.ready.clear()
+    pf.reading = set(conn._active_loads)
+    pf.full = lambda: False
+    waits = []
+    pf.wait_ready = lambda *a, **kw: waits.append(kw["first_timeout_s"])
+    for req in reqs[:-1]:
+        assert conn.get_num_new_matched_tokens(req, 0) == (None, False)
+    pf.ready[31] = object()
+    pf.reading.remove(31)
+    assert conn.get_num_new_matched_tokens(reqs[-1], 0) == (16, False)
+    assert waits == [0.005]
+    pf.error = OSError("read failed")
+    with pytest.raises(OSError, match="read failed"):
+        conn.get_num_new_matched_tokens(reqs[0], 0)
+    pf.error = None
+    pf.ready.clear()
+    pf.reading.add(31)
+    conn.build_connector_meta(step)
+    assert conn.get_num_new_matched_tokens(reqs[0], 0) == (None, False)
+    assert waits == [0.005, 0.005]
+    assert not claims and not hub.fallback_documents
+
+
+def test_slow_chain_demotion_counts_and_claims_each_once(monkeypatch):
+    conn, _, hub, pf, claims = _partial_chain(monkeypatch)
+    import lore.vllm.connector as c
+
+    monkeypatch.setattr(c.kv_store, "fallback_enabled", lambda: True)
+    monkeypatch.setattr(c.kv_store, "wave_setup_s", lambda: 0.0)
+    monkeypatch.setattr(c.kv_store, "plan_suffix", lambda: False)
+    conn._arrived_reqs = {}
+    conn._step_admitted = 0
+    conn._live_running_ids = set()
+    conn._req_load_segs = {"doc": ((1, 0, 16), (2, 16, 32))}
+    conn._req_priced_start = {"doc": 0}
+    pf.ready.clear()
+    pf.reading.add(1)
+    pf.slower_than_planned = lambda: True
+    pf.rebalance_plan = lambda **kw: {"demote": [1, 2]}
+    req = SimpleNamespace(request_id="doc")
+    assert conn.get_num_new_matched_tokens(req, 0) == (0, False)
+    assert claims == [1, 2] and not conn._active_loads
+    assert hub.fallback_documents == 1 and not hub.idle_fallback_documents
+    assert hub.fallback_reasons == {"slow_read": 1}

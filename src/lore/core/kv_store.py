@@ -1080,6 +1080,14 @@ def planned_bps(model):
     return min(model["agg_Bps"], limit) if limit else model["agg_Bps"]
 
 
+def io_stall_seconds(model, rate=None):
+    """No-progress window shared by the rate estimator and scheduler guard."""
+    if rate is None:
+        rate = model["agg_Bps"]
+    chunk_s = min(model["chunk"], 64 << 20) / max(rate, 1.0) + model["alpha_s"]
+    return max(0.5, 4 * chunk_s)
+
+
 def read_seconds(model, num_bytes):
     """Connection-seconds of one read: alpha per request plus bytes / conn rate."""
     if model.get("slab_coalesced"):
@@ -9104,7 +9112,7 @@ class Prefetcher:
             if hasattr(self, "reading")
             else True
         )
-        if io_active and now - last > max(0.5, 4 * chunk_s):
+        if io_active and now - last > io_stall_seconds(m, prior):
             return 1.0  # stalled
         if tot_seen <= 0 or not events:
             return prior
@@ -9291,7 +9299,7 @@ class Prefetcher:
             if hasattr(self, "reading")
             else True
         )
-        if io_active and now - last > max(0.5, 4 * chunk_s):
+        if io_active and now - last > io_stall_seconds(m):
             return 1.0  # stalled
         if self.read_bytes == 0:
             return m["agg_Bps"]
@@ -10251,12 +10259,16 @@ class Prefetcher:
             return self.upload_pool.slots[dslot], hdr, n, ("gpu", dslot, ev)
 
     def wait_ready(
-        self, among, block, *, min_ready: int = 1, coalesce_s: float = 0.0
+        self, among, block, *, min_ready: int = 1, coalesce_s: float = 0.0,
+        first_timeout_s: float | None = None,
     ):
-        """The anchors of `among` whose files are read; with block, wait for one
-        (and optionally coalesce up to `min_ready` anchors arriving within `coalesce_s`).
+        """Return ready anchors, optionally coalescing arrivals after the first.
+
+        With a bounded first wait, None means still pending at the deadline.
+        An empty list from a blocking wait means no read can deliver a payload.
         """
         with self.cv:
+            deadline = None if first_timeout_s is None else time.perf_counter() + first_timeout_s
             coal_deadline: float | None = None
             target = max(1, int(min_ready))
             while True:
@@ -10290,6 +10302,10 @@ class Prefetcher:
                     if coal_deadline is not None
                     else 0.005
                 )
+                if not got and deadline is not None:
+                    wait_dt = min(wait_dt, deadline - time.perf_counter())
+                    if wait_dt <= 0:
+                        return None
                 self.cv.wait(wait_dt)
 
     def release(self, slot, event):
