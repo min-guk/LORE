@@ -70,6 +70,42 @@ def verify_upstream(verbose: bool = False) -> str:
     return OFFICIAL_BUILD
 
 
+def cache_generation() -> str:
+    """Use one public LMCache salt throughout population and evaluation."""
+    salt = os.environ.get("LORE_LMCACHE_GENERATION", "").strip()
+    if salt and (len(salt) > 48 or not salt.isascii() or
+                 any(not (c.isalnum() or c in "-_") for c in salt)):
+        raise ValueError("Invalid LORE_LMCACHE_GENERATION")
+    if not salt and os.environ.get("LORE_LMCACHE_EXPECTED_COLD_CHUNKS"):
+        raise ValueError("Cold population requires LORE_LMCACHE_GENERATION")
+    return salt
+
+
+def check_cold_population(metrics: dict[str, float], expected: int) -> bool:
+    """Validate one cold seed on a new MP server before marking its store complete."""
+    if expected <= 0:
+        raise ValueError("Expected a positive number of unique LMCache chunks")
+
+    def count(name):
+        values = [v for k, v in metrics.items() if k.split("{")[0] == "lmcache_mp_l2_" + name]
+        if any(v < 0 or not float(v).is_integer() for v in values):
+            raise ValueError(f"Invalid LMCache count for {name}")
+        return sum(values) if values else None
+
+    lookups = count("prefetch_lookup_objects_chunks_total")
+    loaded = count("prefetch_load_submitted_objects_chunks_total")
+    submitted = count("store_submitted_objects_chunks_total")
+    completed = count("store_completed_objects_chunks_total")
+    if loaded:
+        raise RuntimeError(f"Cold LMCache population read {loaded} L2 chunks")
+    for n in (lookups, submitted, completed):
+        if n is not None and n > expected:
+            raise RuntimeError(f"Cold LMCache population exceeded {expected} chunks")
+    # MP omits some zero-valued counters. A complete one-for-one population
+    # still needs the exact lookup, submission and completion counts.
+    return lookups == submitted == completed == expected
+
+
 def find_free_port(host: str = "127.0.0.1") -> int:
     """Return an available TCP port on ``host``."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -336,8 +372,18 @@ class OfficialLMCacheServer:
     def drain_stores(self, timeout_s: float = 600.0, *, require_writes=False) -> dict[str, float]:
         """Do not mark a population complete while MP still has L2 writes pending."""
         start = time.monotonic()
+        expected = os.environ.get("LORE_LMCACHE_EXPECTED_COLD_CHUNKS")
+        if expected:
+            cache_generation()
         while time.monotonic() - start < timeout_s:
             metrics = self.cache_metrics()
+            if expected:
+                if check_cold_population(metrics, int(expected)):
+                    return metrics
+                if self._proc is not None and self._proc.poll() is not None:
+                    raise RuntimeError("LMCache MP exited during cold population")
+                time.sleep(0.5)
+                continue
             submitted = sum(v for k, v in metrics.items() if "l2_store_submitted_objects" in k)
             completed = sum(v for k, v in metrics.items() if "l2_store_completed_objects" in k)
             if submitted > 0 and completed >= submitted:
