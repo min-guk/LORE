@@ -4213,19 +4213,22 @@ class LocalSource:
                         )
                         if not r:
                             break
+                        # The planner watches live goodput, including while a
+                        # large slab record is still being striped across readers.
+                        if self.on_bytes is not None:
+                            self.on_bytes(name, min(r, length - rel - done))
                         done += r
                     return min(done, max(0, length - rel))
 
                 pool = _split_pool(parts)
-                got = sum(
-                    f.result()
-                    for f in [
-                        pool.submit(direct_piece, r)
-                        for r in range(0, rounded_total, step)
-                    ]
-                )
-                if self.on_bytes is not None and got > 0:
-                    self.on_bytes(name, got)
+                futures = [
+                    pool.submit(direct_piece, r)
+                    for r in range(0, rounded_total, step)
+                ]
+                # Keep the destination alive until every writer has stopped,
+                # including on a failed read or progress callback.
+                concurrent.futures.wait(futures)
+                got = sum(f.result() for f in futures)
             else:
                 got = 0
                 while got < length:
@@ -4241,39 +4244,31 @@ class LocalSource:
                     if self.on_bytes is not None:
                         self.on_bytes(name, r)
         else:
+            def buffered_piece(rel, end):
+                pos = rel
+                while pos < end:
+                    stop = end if self.on_bytes is None else min(end, pos + DIRECT_PIECE)
+                    r = os.preadv(fd, [view[pos:stop]], offset + pos)
+                    if not r:
+                        break
+                    if self.on_bytes is not None:
+                        self.on_bytes(name, r)
+                    pos += r
+                return pos - rel
+
             parts = optimal_local_io_threads(length)
             if parts > 1 and length >= (4 << 20):
                 step = -(-length // parts)
                 step = -(-step // _ALIGN) * _ALIGN
-
-                def piece(rel):
-                    done = 0
-                    end = min(length, rel + step)
-                    while rel + done < end:
-                        r = os.preadv(
-                            fd, [view[rel + done : end]], offset + rel + done
-                        )
-                        if not r:
-                            break
-                        done += r
-                    return done
-
                 pool = _split_pool(parts)
-                got = sum(
-                    f.result()
-                    for f in [pool.submit(piece, r) for r in range(0, length, step)]
-                )
-                if self.on_bytes is not None:
-                    self.on_bytes(name, got)
+                futures = [
+                    pool.submit(buffered_piece, r, min(length, r + step))
+                    for r in range(0, length, step)
+                ]
+                concurrent.futures.wait(futures)
+                got = sum(f.result() for f in futures)
             else:
-                got = 0
-                while got < length:
-                    r = os.preadv(fd, [view[got:length]], offset + got)
-                    if not r:
-                        break
-                    got += r
-                if self.on_bytes is not None:
-                    self.on_bytes(name, got)
+                got = buffered_piece(0, length)
         if got != length:
             raise IOError(f"short range read {got}/{length} from {name}@{offset}")
         return length
