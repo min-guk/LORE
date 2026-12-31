@@ -130,6 +130,7 @@ import concurrent.futures
 import contextlib
 import hashlib
 import io
+import itertools
 import json
 import math
 import os
@@ -1848,7 +1849,7 @@ def parents_first_mode() -> str:
     """Read order of planned loads when prefixes are shared (default: 'demand').
 
     demand (default): planned-load ancestors of queued recompute documents in queue
-        order, root first, then independent planned loads longest first.
+        order, root first, then an adjacent child run, then independent loads longest first.
     tree: prefix-tree admission order.
     0: longest first.
     """
@@ -1890,9 +1891,10 @@ def demand_order(loads, queue, parent, lengths):
 
     Walks the queue (the documents to prefill, in admission order); for each, its
     ancestors in the prefix tree that are planned loads not yet placed, root first,
-    so the head of the queue can run as soon as possible. The loads nothing queued
-    waits on follow, longest first, while pulling any loaded ancestor ahead of its
-    loaded descendant so bounded pinned staging never deadlocks waiting on unread parents.
+    so no independent read delays a queued dependency. Continue the last
+    path while consecutive planned loads are direct children. The remaining
+    loads follow longest first, with loaded ancestors before descendants
+    so bounded pinned staging never waits on an unread parent.
 
     Args:
         loads: Planned loads (anchors).
@@ -1912,6 +1914,14 @@ def demand_order(loads, queue, parent, lengths):
         for p in reversed(chain):
             placed.add(p)
             order.append(p)
+    if order and placed != wanted:
+        # Break ties only after all queued paths. The current prefix-tree
+        # traversal may already put a child right after its parent.
+        for prev, child in itertools.pairwise(loads):
+            if (prev == order[-1] and child not in placed
+                    and child < len(parent) and parent[child] == prev):
+                order.append(child)
+                placed.add(child)
     rest = sorted((a for a in loads if a not in placed), key=lambda a: -lengths[a])
     return topological_ancestors_first(order + rest, parent)
 
@@ -9515,8 +9525,15 @@ class Prefetcher:
                     self.uploaded_documents += 1
                 self.cv.notify_all()
 
+    def _reading_parents_locked(self):
+        """Full parent reads in this prefetcher, including reserved slab ranges."""
+        return {
+            self.names[a] for a in self.reading
+            if not self.limits.get(a) and self.names[a] in self._parents
+        }
+
     def _pick_next_locked(self, worker_tier: str | None):
-        """Select next unstarted, unclaimed (idx, anchor, name) for this worker tier in O(1) amortized."""
+        """Pick work for this tier, revisiting deferred parents on completion."""
         while self.next < len(self.plan) and (
             self.plan[self.next][0] in self.claimed
             or self.plan[self.next][0] in self._started
@@ -9540,6 +9557,11 @@ class Prefetcher:
                 self._ssd_write_epoch = wr_now
             start_idx = max(self.next, self._ssd_cursor)
 
+        # A new wave can arrive while a reader is still fetching its parent.
+        # Leave the duplicate unstarted. The next pass can alias the finished
+        # BF16 record or issue a read if the original did not publish one.
+        reading = self._reading_parents_locked() if self._parents and start_idx < limit else ()
+        revisit = None
         for idx in range(start_idx, limit):
             anchor, name = self.plan[idx]
             if anchor in self.claimed or anchor in self._started:
@@ -9550,17 +9572,23 @@ class Prefetcher:
                     continue
                 if worker_tier == "s3" and t == "ssd":
                     continue
-            if worker_tier == "s3":
-                self._s3_cursor = idx + 1
-            elif worker_tier == "ssd":
-                self._ssd_cursor = idx + 1
-            return idx, anchor, name
+            if name in reading and not self.limits.get(anchor) and name not in self.pool.parents:
+                if revisit is None:
+                    revisit = idx
+                continue
+            picked = (idx, anchor, name)
+            break
+        else:
+            picked = None
 
+        cursor = picked[0] + 1 if picked else limit
+        if revisit is not None:
+            cursor = revisit
         if worker_tier == "s3":
-            self._s3_cursor = max(self._s3_cursor, limit)
+            self._s3_cursor = max(self._s3_cursor, cursor)
         elif worker_tier == "ssd":
-            self._ssd_cursor = max(self._ssd_cursor, limit)
-        return None
+            self._ssd_cursor = max(self._ssd_cursor, cursor)
+        return picked
 
     def _run(self, worker_tier: str | None = None):
         while True:
@@ -9653,15 +9681,18 @@ class Prefetcher:
                     lo_scan = max(0, pos - max_docs - 8)
                     hi_scan = min(len(slab_list), pos + max_docs + 16)
                     cands = []
+                    reading = self._reading_parents_locked()
                     for off_j, full_sz_j, j, a_j, nm_j in slab_list[lo_scan:hi_scan]:
                         if a_j == anchor or j >= plan_cap:
                             continue
                         if a_j in self.claimed or a_j in self._started:
                             continue
-                        if nm_j in self.pool.parents and not self.limits.get(a_j):
-                            continue
                         if self.source.tier(nm_j) != "s3":
                             continue
+                        if nm_j in self._parents and not self.limits.get(a_j):
+                            if nm_j in self.pool.parents or nm_j in reading:
+                                continue
+                            reading.add(nm_j)
                         lim_j = self.limits.get(a_j)
                         want_j = min(full_sz_j, int(lim_j)) if lim_j else full_sz_j
                         cands.append((off_j, want_j, j, a_j, nm_j))

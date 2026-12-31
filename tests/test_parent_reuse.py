@@ -247,14 +247,17 @@ def test_coalesced_slab_replay_skips_cancelled_ranges(records, monkeypatch, canc
 
     src.client = SimpleNamespace(get_object=get)
     with ThreadPoolExecutor(1) as src.pool:
-        pf = kv.Prefetcher(t, list(enumerate(names)), src, parent_names=set(names), persistent=True)
+        plan = list(enumerate([*names, names[1]]))
+        pf = kv.Prefetcher(t, plan, src, parent_names=set(names), persistent=True)
         try:
             wait(pf, 2)
-            pf.append_plan([(3, names[1])])
             wait(pf, 3)
+            assert src.coalesced_docs == 3
+            pf.append_plan([(4, names[1])])
+            wait(pf, 4)
             assert pf.is_ready(0) != cancel_first
             assert requests == ["bytes=0-1727"]
-            assert pf.parent_reuse["prefetch_hits"] == 1
+            assert pf.parent_reuse["prefetch_hits"] == 2
             assert pf.take_payload(3)[0].view(t.bfloat16).eq(2).all()
             if cancel_first:
                 assert pf.take_parent(names[0], "prefix_gap") is None
@@ -571,3 +574,91 @@ def test_demand_staging_cannot_evict_a_pending_parent(records, monkeypatch):
     for slot in (b, c, new):
         pool.give(slot)
     assert pool.free_bytes() == pool.capacity
+
+
+def test_demand_keeps_an_adjacent_run_after_its_queued_dependency():
+    # Waiting 6 needs 3, waiting 5 needs 0. Continue 0 -> 1 -> 2 after both.
+    parent = [None, 0, 1, None, None, 0, 3]
+    loads = [0, 1, 2, 3, 4]
+    order = kv.demand_order(loads, [6, 5], parent, [16, 24, 32, 40, 200, 80, 96])
+    assert order == [3, 0, 1, 2, 4]
+    # Neither 1 nor 2 may delay a queued document waiting for 3.
+    assert kv.demand_order(loads, [5, 6], parent, [16, 24, 32, 40, 200, 80, 96]) == [0, 3, 4, 1, 2]
+
+
+def test_demand_never_splits_a_path_or_advances_another_queued_dependency():
+    # 5 needs 0 -> 2. 1 is adjacent to 0 but must not interrupt that path.
+    # 3 is adjacent to 2 but needed after 4. No other child is pulled in.
+    parent = [None, 0, 0, 2, None, 2, 4, 3]
+    loads = [0, 1, 2, 3, 4]
+    order = kv.demand_order(loads, [5, 6, 7], parent, [16, 24, 32, 40, 8, 80, 96, 112])
+    assert order == [0, 2, 4, 3, 1]
+
+
+@pytest.mark.parametrize("cancel", [None, "leader", "follower"])
+def test_arrived_wave_can_pass_a_busy_parent(records, monkeypatch, cancel):
+    import threading
+
+    t, source, (parent, _, other), reads = records
+    monkeypatch.setenv("LORE_KV_READERS", "2")
+    started, finish = threading.Event(), threading.Event()
+    read = source.read_into
+
+    def delayed(name, *args):
+        if name == parent and not started.is_set():
+            started.set()
+            assert finish.wait(5)
+            if cancel == "leader":
+                raise kv.ReadCancelledError(name)
+        return read(name, *args)
+
+    monkeypatch.setattr(source, "read_into", delayed)
+    pf = kv.Prefetcher(t, [(0, parent)], source, persistent=True, parent_names={parent})
+    try:
+        assert started.wait(5)
+        pf.append_plan([(1, parent), (2, other)])
+        wait(pf, 2)
+        with pf.cv:
+            assert pf.reading == {0} and 1 not in pf._started
+            assert not pf.is_ready(1) and parent not in pf.pool.parents
+        if cancel:
+            pf.claim(0 if cancel == "leader" else 1)
+        finish.set()
+        anchors = [a for a in (0, 1) if a not in pf.claimed]
+        for a in anchors:
+            wait(pf, a)
+        payloads = [pf.take_payload(a) for a in anchors]
+        assert reads == [other, parent]
+        assert pf.parent_reuse["prefetch_hits"] == int(cancel is None)
+        assert len({p[0].data_ptr() for p in payloads}) == 1
+        assert len({p[-1] for p in payloads}) == len(payloads)
+        for p in payloads:
+            assert p[0].view(t.bfloat16).eq(1).all()
+            pf.release(p[-1], None)
+        assert not pf._pending_parents
+    finally:
+        finish.set()
+        pf.close()
+
+
+@pytest.mark.parametrize("tier", ["s3", "ssd", None])
+def test_worker_revisits_deferred_parent_without_skipping_partial_reads(tier):
+    pf = object.__new__(kv.Prefetcher)
+    pf.plan = [(0, "parent"), (1, "parent"), (2, "parent"), (3, "next")]
+    pf.names = dict(pf.plan)
+    pf.next = pf._s3_cursor = pf._ssd_cursor = pf._s3_evict_epoch = pf._ssd_write_epoch = 0
+    pf.planned = len(pf.plan)
+    pf.reading, pf._started, pf.inflight, pf.claimed = {0}, {0}, {0}, set()
+    pf.limits, pf._parents = {2: 128}, {"parent"}
+    pf.pool = SimpleNamespace(parents={})
+    pf.source = SimpleNamespace(tier=lambda _: tier)
+    for i in (2, 3):
+        assert pf._pick_next_locked(tier) == (i, *pf.plan[i])
+        pf._started.add(i)
+    assert pf._pick_next_locked(tier) is None
+    pf.reading.clear()
+    assert pf._pick_next_locked(tier) == (1, *pf.plan[1])
+    # A partial leader cannot satisfy a complete read.
+    pf.reading.add(2)
+    pf._s3_cursor = pf._ssd_cursor = 0
+    assert pf._pick_next_locked(tier) == (1, *pf.plan[1])
