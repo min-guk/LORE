@@ -1,0 +1,155 @@
+{
+  "inputs": {
+    "bf16_bytes": 57672384,
+    "documents": 11,
+    "max_prompt": {
+      "FEV-7": 1096
+    },
+    "model": "Qwen/Qwen3-14B@40c069824f4251a91eefaf281ebe4c544efd3e18",
+    "prefixes_sha256": "837210f367ddf825febba424730a1b13a7bb4c8070dc2e191d9e3d07801da4a9",
+    "queries": [
+      "FEV-7"
+    ],
+    "smoke": true,
+    "tokenizer_sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
+  },
+  "kind": "cpu_replay",
+  "multi_pairs": {
+    "cf": 2048,
+    "cf_resume": 1264,
+    "joint_resume": 1264,
+    "matched_resume": 1264
+  },
+  "queries": {
+    "FEV-7": {
+      "cf": {
+        "calls": {
+          "join-1": 1024,
+          "join-2": 1024
+        },
+        "pairs": 2048,
+        "phases": {
+          "full": 2048
+        },
+        "pilots": 0,
+        "resumes": 0,
+        "rows": 737,
+        "support_sha256": "c56e82739bde431782614c66c6b770d705acd1d4d146c8b717b926815fd97b74",
+        "support_sizes": [
+          53,
+          73
+        ],
+        "switches": 0,
+        "waves": 1
+      },
+      "cf_resume": {
+        "calls": {
+          "join-1": 912,
+          "join-2": 352
+        },
+        "pairs": 1264,
+        "phases": {
+          "other": 352,
+          "probe": 808,
+          "resume": 104
+        },
+        "pilots": 0,
+        "resumes": 6,
+        "rows": 737,
+        "support_sha256": "c56e82739bde431782614c66c6b770d705acd1d4d146c8b717b926815fd97b74",
+        "support_sizes": [
+          53,
+          73
+        ],
+        "switches": 0,
+        "waves": 1
+      },
+      "joint_resume": {
+        "calls": {
+          "join-1": 912,
+          "join-2": 352
+        },
+        "pairs": 1264,
+        "phases": {
+          "other": 352,
+          "probe": 808,
+          "resume": 104
+        },
+        "pilots": 0,
+        "resumes": 6,
+        "rows": 737,
+        "support_sha256": "c56e82739bde431782614c66c6b770d705acd1d4d146c8b717b926815fd97b74",
+        "support_sizes": [
+          53,
+          73
+        ],
+        "switches": 0,
+        "waves": 1
+      },
+      "matched_resume": {
+        "calls": {
+          "join-1": 912,
+          "join-2": 352
+        },
+        "pairs": 1264,
+        "phases": {
+          "other": 352,
+          "probe": 808,
+          "resume": 104
+        },
+        "pilots": 0,
+        "resumes": 6,
+        "rows": 737,
+        "support_sha256": "c56e82739bde431782614c66c6b770d705acd1d4d146c8b717b926815fd97b74",
+        "support_sizes": [
+          53,
+          73
+        ],
+        "switches": 0,
+        "waves": 1
+      }
+    }
+  },
+  "source": {
+    "label_set": "gt_349c059f13738eaeb76d230361f3c219",
+    "plans": {
+      "BIO-2": "b9138c3fb4fb94b4743901a5a9b8495e6ffe1f8f2ee53fda6a704fb7e77b6186",
+      "BIO-3": "a2e7ee44f181b046bdd7895b47349af56ddc21bd2b327d2dd7e901ff063f4b0d",
+      "BIO-4": "202fc07c3edba4dadc0537c530e1c93278853c159d0b02f67c48d6d0c8adecc4",
+      "BIO-6": "0acbc4d7f46ba4b368c64db73eec7e7a40cd5bf70db5b9fef36150a311d3a276",
+      "CUAD-13": "150b5ad78c783b9531b42ecc60fa01fd7812d50619eea655b17106a653715bdd",
+      "CUAD-14": "04f66e42b470fb9683f22e762b556e1665f63e46a3c62d47c802c94808dfaf29",
+      "FEV-10": "4b04bd8d4bab2f606c05043e2146fceade13e7d7602850211553e49e7426a5b2",
+      "FEV-2": "246e9279bf58fbf3e64aee8133b079dff7516761ad46a890d330bc89c5e8ab9f",
+      "FEV-3": "d302ef455b96a4b71cb50b41d54c2dcd9c0cf280ad47e80066bc5fd23a25cc04",
+      "FEV-4": "c3bb8e9152d8613dde51e934189310ab282ad5667b74879af911414e2f97f88d",
+      "FEV-5": "4242ffdc9eb4591219d4ff645bbf1d981910918826f5ce25f3baf97912436a0d",
+      "FEV-6": "3ec9ee13881a34c783f3e1d621961117f0d0269395a7c6502b26413bd6322259",
+      "FEV-7": "c94736c9cad14d4aff63a52e2a448dc81d070d2dc97a59c646e58ee2139b1785",
+      "FEV-8": "71a30dce30fc0c1b8f0e35df00d082fa82c441117ed35ecae9483fec9fd27a53",
+      "FEV-9": "4c9a95d80a7ab1c4a2af14bb0fe1b49515328c42eff0b17470f7445a2fe7854f",
+      "IMDB-10": "fb17cef48de408770e44301fd0510c67e9dccfe833ccf94dcd10847e2df695ef",
+      "IMDB-13": "9df1d167d88d9ad58dca8c0d436b00719b5d55315a0a6ac1e5e7ec19a6c1f85d",
+      "IMDB-15": "351acf27170109d118028bfae531a7d80aecc3da36a9fc17cbc8a00bef9b349b",
+      "IMDB-2": "1f04d03534f011b7896f7169a0a946f54c80805a914044cd9ca82bbeeab2c414",
+      "IMDB-3": "bccee56bdf5c33bd12b16cbf4ea7b2ad73866c649b64c80c03a971a3be76199a",
+      "IMDB-4": "93a66a6b406abf9e37cea6549d19a4cfb6551d644f363fc9331b4862c40a2369",
+      "IMDB-5": "8e78527e54b4c41bacc535c479a8d3857f3163f1aa11e08f0bbd766348f2ab36",
+      "IMDB-8": "db12928dbbb7a38bfd36b3d4552ebf75883f94998b6cc099f9268ef5db8abd4f",
+      "IMDB-9": "8b89f4ded4f76ee0eccc8c67b0d2cdfa12752ff564cd2b081d378de5d6c4389e",
+      "LEP-2": "94a813716cfa49c656c2862c5aa21e77ef99f9428a6e5742d2a205301802a6bd",
+      "LEP-3": "15d6975aba4a7450ebb9c2d9123029e8f2608786fc8e8fa2f67e6481568b00dc",
+      "LEP-4": "88204f8a177f237455abee47144b0881bd268f220f2b4e0f914a5291ace9421d",
+      "LEP-5": "3345b26d7c38d8a85f1fedded0d3023688d1d08e1f5e6295cbfc15ad6e2185b0",
+      "LEP-6": "572144302cb8d66780a5876e2967a7dfe42237fc9127cb4c97f93a114fdcec34",
+      "RUNS-3": "3045b55d665abfedc570396f053ba4c94cbe49ffb4105b3dba924e977bbb9d6c",
+      "SALES-3": "466ab8b7d0f343e9c83354cefb905831e776f0e7d50580cf314c490104008b2c",
+      "SUPPORT-2": "fd806c1908dbfffcf4844e2782f97512cc5b4c1f84d648520d1b9870699a5330",
+      "SUPPORT-3": "a0b56a88368c36ac0420f5b7a4648571f5571c26c49285e37f3455d0768b0eee",
+      "SUPPORT-5": "c8234687fd2f8a293dfb654122c4f2f735f98a9792a7bc875b33d0a39869617f"
+    },
+    "prior_set": "gt_77bb8b128743a79aedddaa24c808c3f8",
+    "tokenizer": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+    "version": "0.7.0"
+  }
+}
