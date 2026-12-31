@@ -336,6 +336,10 @@ class _ConnectorHub:
         self.wait_s = 0.0
         self.copy_s = 0.0
         self.fallback_documents = 0
+        self.idle_fallback_documents = 0
+        self.idle_io_waits = 0
+        self.idle_io_wait_s = 0.0
+        self.idle_io_progress = 0
         self.wave_plans = []
         self.partial_stats = dict(requests=0, loaded_layer_tokens=0, recomputed_layer_tokens=0,
                                   read_bytes=0, reads=0, verified_layer_tokens=0,
@@ -541,7 +545,8 @@ class _ConnectorHub:
             hw = kv_store.hardware_name(torch, self.device)
             kv_store.set_hardware(
                 f"{self.model_spec} {hw} "
-                f"{self.layers}x{self.heads}x{self.dim} {self.dtype}"
+                f"{self.layers}x{self.heads}x{self.dim} {self.dtype}",
+                engine="vllm", layout=self.kv_strides,
             )
 
     def close_prefetchers(self) -> tuple[float, float, float, int, dict, dict, dict | None]:
@@ -567,6 +572,7 @@ class _ConnectorHub:
         self.prefetcher = None
         self.older_pfs.clear()
         self.anchor_pf.clear()
+        self.parent_reuse = {}
         for pf in all_pfs:
             pf.close()
             self.buffer_stats.append(
@@ -577,6 +583,11 @@ class _ConnectorHub:
                     gap_s=getattr(pf, "read_gap_seconds", lambda: 0.0)(),
                 )
             )
+            for key, count in getattr(pf, "parent_reuse", {}).items():
+                previous = self.parent_reuse.get(key, 0)
+                self.parent_reuse[key] = (
+                    max(previous, count) if key == "peak_pinned_bytes" else previous + count
+                )
             read_s += pf.read_s
             slot_wait_s += pf.slot_wait_s
             blocked_s += sum(b - a for a, b in getattr(pf, "blocked", ()))
@@ -622,6 +633,10 @@ class _ConnectorHub:
         self.wait_s = 0.0
         self.copy_s = 0.0
         self.fallback_documents = 0
+        self.idle_fallback_documents = 0
+        self.idle_io_waits = 0
+        self.idle_io_wait_s = 0.0
+        self.idle_io_progress = 0
         self.wave_plans = []
         self.partial_stats = dict(requests=0, loaded_layer_tokens=0, recomputed_layer_tokens=0,
                                   read_bytes=0, reads=0, verified_layer_tokens=0,
@@ -731,6 +746,7 @@ class _ConnectorHub:
         if stats_path and out_store and has_activity:
             record = dict(
                 label=f"vllm_{self.mode}",
+                calibration=kv_store.calibration_evidence(),
                 loaded_documents=self.loaded_documents,
                 loaded_tokens=self.loaded_tokens,
                 loaded_bytes=self.loaded_bytes,
@@ -751,10 +767,15 @@ class _ConnectorHub:
                 store=out_store,
                 wait_s=self.wait_s + self.dbg_wait_ready_s,
                 prefetch_read_s=pf_read_s,
+                parent_reuse=self.parent_reuse,
                 slot_wait_s=slot_wait_s,
                 uploaded_documents=uploaded_documents,
                 buffer_stats=self.buffer_stats,
                 fallback_documents=self.fallback_documents,
+                idle_fallback_documents=self.idle_fallback_documents,
+                idle_io_waits=self.idle_io_waits,
+                idle_io_wait_s=self.idle_io_wait_s,
+                idle_io_progress=self.idle_io_progress,
                 wave_plans=self.wave_plans,
                 partial=self.partial_stats,
                 restore_waves=self.restore_waves,
@@ -867,6 +888,7 @@ class _ConnectorHub:
                     except (ValueError, KeyError, TypeError):
                         continue
                 self.meta_index = idx
+                self.parent_links = kv_store.parent_record_links(idx)
                 self.stored_b16_prefixes = b16_pref
                 self.has_delta_segments = has_delta
                 self._trie_root = None
@@ -1226,6 +1248,7 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         self._pending_prefill: dict[str, int] = {}
         self._step_admitted: int = 0
         self._consecutive_empty_steps: int = 0
+        self._idle_read_progress = None
         self._seen_epoch = -1
         self._first_arrived_t: float = 0.0
         self._last_wave_seq: int = -1
@@ -1275,6 +1298,7 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         self._step_admitted = self._pass_cap = self._step_prefill = 0
         self._pending_prefill = {}
         self._consecutive_empty_steps = 0
+        self._idle_read_progress = None
 
     def _sync_epoch(self) -> None:
         if self._seen_epoch != _HUB.epoch:
@@ -2316,6 +2340,7 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                     _HUB.source,
                     planned=len(load_plan),
                     persistent=True,
+                    parent_links=getattr(_HUB, "parent_links", None) if _HUB.mode == "lore" else None,
                 )
                 _HUB.prefetcher = pf
             for anchor, _ in load_plan:
@@ -2428,6 +2453,44 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
             trace = _HUB.wave_plans[-1]
             trace["promotions"] = trace.get("promotions", 0) + len(accepted)
 
+    def _idle_load_stalled(self) -> bool:
+        """Distinguish a partial chain still arriving from a stuck scheduler.
+
+        Called only after eight empty scheduler steps. A ready segment can
+        make wait_ready return immediately even though no whole request can
+        run. Give the reader a bounded opportunity to finish, and retain the
+        64-step escape when neither bytes nor completions advance.
+        """
+        step = self._consecutive_empty_steps
+        pf = _HUB.prefetcher
+        if (self.connector_mode != "lore" or not self._active_loads or pf is None
+                or lore_env("QUAIL_KV_NAIVE_OVERLAP", "0") == "1"):
+            return step >= 64
+
+        with pf.cv:
+            if pf.error is not None:
+                raise pf.error
+            # Do not delay a leader whose entire chain is available.
+            missing = self._active_loads.keys() - pf.ready.keys() - pf.uploaded.keys()
+            incomplete = {self._active_loads[a] for a in missing}
+            if (not pf.closed and (pf.reading or pf._uploading)
+                    and all(r in incomplete for r in self._active_loads.values())):
+                start = time.perf_counter()
+                pf.cv.wait_for(
+                    lambda: pf.closed or pf.error is not None
+                    or any(a in pf.ready or a in pf.uploaded for a in missing),
+                    timeout=0.005,
+                )
+                _HUB.idle_io_wait_s += time.perf_counter() - start
+                _HUB.idle_io_waits += 1
+            marker = (pf.read_bytes, pf.last_ready_at)
+        previous, last_step = self._idle_read_progress or (marker, 0)
+        if marker != previous:
+            last_step = step
+            _HUB.idle_io_progress += 1
+        self._idle_read_progress = (marker, last_step)
+        return step - last_step >= 64
+
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,
@@ -2451,6 +2514,7 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
             self._promote_pending(scheduled_now | set(scheduler_output.finished_req_ids))
         if scheduled_now:
             self._consecutive_empty_steps = 0
+            self._idle_read_progress = None
         else:
             self._consecutive_empty_steps += 1
             if self._consecutive_empty_steps >= 8:
@@ -2463,7 +2527,15 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                             and p_id not in self._active_loads.values()
                         ):
                             self._decided[f_id] = ("recompute",)
-            if self._consecutive_empty_steps >= 64:
+            if self._consecutive_empty_steps >= 8 and self._idle_load_stalled():
+                cancelled = len(set(self._active_loads.values()))
+                if cancelled and self.connector_mode == "lore" and kv_overlap.mode() == "all":
+                    raise RuntimeError(
+                        f"Load All stalled with {cancelled} pending requests. "
+                        "Aborting the control instead of switching to recomputation."
+                    )
+                _HUB.idle_fallback_documents += cancelled
+                _HUB.fallback_documents += cancelled
                 for anc, l_req_id in list(self._active_loads.items()):
                     pf_a = _HUB.anchor_pf.get(anc)
                     if pf_a is not None:

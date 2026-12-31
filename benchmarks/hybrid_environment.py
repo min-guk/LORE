@@ -5,7 +5,6 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
-import math
 import os
 import platform
 import subprocess
@@ -18,21 +17,8 @@ from importlib import metadata
 from pathlib import Path
 
 from lore.config import primary_policy_env
+from lore.core.hybrid_calibration import CODECS, FIELDS, digest, validate
 
-CODECS = ("bf16", "bf16e8")
-FIELDS = (
-    "H2D_BPS",
-    "A1_MS",
-    "A2_MS",
-    "TDEC_US",
-    "RESTORE_OVERHEAD_US",
-    "WAVE_SETUP_MS",
-    "DECODE_STEP_MS",
-    "IMG_BASE_MS",
-    "IMG_TOK_MS",
-    "AUD_BASE_MS",
-    "AUD_TOK_MS",
-)
 ENGINE = {
     "dtype": "bfloat16",
     "max_model_len": 32768,
@@ -56,10 +42,6 @@ ENGINE = {
     "direct_io": False,
 }
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
 def write(path, data):
@@ -293,18 +275,6 @@ def probe_disks(roots):
     }
 
 
-def valid_profile(profile, model):
-    if profile.get("model") != model:
-        return False
-    for field in FIELDS:
-        value = profile.get("QUAIL_KV_" + field)
-        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
-            return False
-        if field in ("H2D_BPS", "A1_MS", "TDEC_US", "DECODE_STEP_MS") and not value:
-            return False
-    return True
-
-
 def probe_h2d():
     """Time pinned-to-device DMA without starting CUDA in the scheduler process."""
     script = """
@@ -374,18 +344,6 @@ def calibrate(args, directory):
         result["profiles"][codec] = json.loads(output.read_text())
         result["profiles"][codec]["QUAIL_KV_H2D_BPS"] = result["h2d"]["Bps"]
     return result
-
-
-def validate(bundle, identity, model):
-    if bundle.get("environment") != identity or bundle.get("fingerprint") != digest(identity):
-        return False
-    data = bundle.get("measurements", {})
-    if digest(data) != bundle.get("measurements_sha256"):
-        return False
-    rate = data.get("storage", {}).get("GBps", 0)
-    if type(rate) not in (float, int) or not math.isfinite(rate) or rate <= 0:
-        return False
-    return all(valid_profile(data.get("profiles", {}).get(c, {}), model) for c in CODECS)
 
 
 def ensure(args):

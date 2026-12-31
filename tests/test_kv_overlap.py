@@ -16,6 +16,33 @@ V = m.Window("vllm", 2 * MiB, 0, 2 * MiB, 20 * MiB, 1000)
 Q = replace(V, engine="quail")
 
 
+def test_close_keeps_both_upload_and_parent_reuse_metrics():
+    pytest.importorskip("vllm")
+    from lore.vllm.connector import _ConnectorHub
+
+    def reader(n):
+        return SimpleNamespace(
+            close=lambda: None,
+            pool=SimpleNamespace(capacity=4 * GiB),
+            upload_capacity=n * MiB,
+            read_gap_seconds=lambda: n / 10,
+            parent_reuse={"peak_pinned_bytes": n * MiB, "prefetch_hits": n},
+            read_s=0.0,
+            slot_wait_s=0.0,
+            tier_span={},
+        )
+
+    hub = _ConnectorHub()
+    hub.older_pfs.append(reader(2))
+    hub.prefetcher = reader(1)
+    hub.close_prefetchers()
+    assert [s["upload_bytes"] for s in hub.buffer_stats] == [2 * MiB, MiB]
+    assert [s["gap_s"] for s in hub.buffer_stats] == [0.2, 0.1]
+    assert hub.parent_reuse == {"peak_pinned_bytes": 2 * MiB, "prefetch_hits": 3}
+    hub.close_prefetchers()
+    assert hub.buffer_stats == [] and hub.parent_reuse == {}
+
+
 @pytest.fixture(autouse=True)
 def native(monkeypatch):
     for prefix in ("LORE_", "QUAIL_"):

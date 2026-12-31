@@ -478,3 +478,70 @@ def test_batch_sweep_uses_real_scheduler_sizes_and_profile(tmp_path):
     p.write_text(json.dumps(trial))
     with pytest.raises(ValueError, match="Batch probe"):
         list(batch_sweep_rows(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "changed", ["bundle", "gpu", "rate", "run", "coeff", "alias", "context", "engine"]
+)
+def test_measured_vllm_costs_are_bound_to_worker_and_store(tmp_path, monkeypatch, changed):
+    import json
+
+    from benchmarks.hybrid_environment import FIELDS, digest
+
+    for key in ("_FITS", "_FIT_CHECKED", "_FIT_SOLVED"):
+        monkeypatch.setattr(kv_store, key, {})
+    monkeypatch.setattr(kv_store, "_HARDWARE", {"key": None})
+    model = str(tmp_path.resolve())
+    env = {"model": {"path": model}, "env": {"CUDA_VISIBLE_DEVICES": digest("1")}}
+    measured = fake_calibration(model)
+    bundle = {
+        "environment": env,
+        "fingerprint": digest(env),
+        "measurements": measured,
+        "measurements_sha256": digest(measured),
+    }
+    run_id = digest(bundle)
+    bundle_path = tmp_path / "profile.json"
+    bundle_path.write_text(json.dumps(bundle))
+    store = tmp_path / run_id / "bf16e8"
+    store.mkdir(parents=True)
+    rate = {"GBps": 11.3}
+    probe = store / ".rate.json"
+    probe.write_text(json.dumps(rate))
+    for key, value in {
+        "MEASURED_PROFILE": str(bundle_path),
+        "RUN_FINGERPRINT": run_id,
+        "STORE": str(store),
+        "RATE_SHA256": digest(rate),
+        "SSD_PROFILE": str(probe),
+        "CODEC": "bf16e8",
+        "REQUIRE_PROFILE": "1",
+        "PROFILE": "0",
+    }.items():
+        monkeypatch.setenv("LORE_KV_" + key, value)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    for name in FIELDS:
+        for prefix in ("QUAIL_", "LORE_"):
+            monkeypatch.setenv(prefix + "KV_" + name, "1.0")
+    kv_store.set_hardware("test worker", engine="vllm", layout=(1, 16))
+    kv_store.require_profile()
+    assert kv_store.calibration_evidence() == {"measurement_sha256": run_id, "engine": "vllm"}
+    assert kv_store.read_model(str(store))["agg_Bps"] == pytest.approx(11.3e9)
+    kv_store.require_profile()
+    if changed == "bundle":
+        bundle_path.write_text("{}")
+    elif changed == "rate":
+        probe.write_text('{"GBps": 10}')
+    elif changed == "engine":
+        kv_store.set_hardware("test worker", engine="quail")
+    else:
+        name = {
+            "gpu": "CUDA_VISIBLE_DEVICES",
+            "run": "LORE_KV_RUN_FINGERPRINT",
+            "coeff": "QUAIL_KV_A1_MS",
+            "alias": "LORE_KV_RESTORE_OVERHEAD_US",
+            "context": "LORE_KV_PINNED_GB",
+        }[changed]
+        monkeypatch.setenv(name, "3")
+    with pytest.raises(RuntimeError):
+        kv_store.require_profile()

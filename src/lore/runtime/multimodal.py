@@ -726,6 +726,11 @@ class VLLMMultimodalBackend(MultimodalBackendBase):
                 f"{clean_sfx}{partner_body}{tail_turn}"
             )
         req: dict[str, Any] = {"prompt": full_prompt}
+        if self.mode == "lmcache_official":
+            from lore.vllm.official_lmcache import cache_generation
+
+            if generation := cache_generation():
+                req["cache_salt"] = generation
         mm_data: dict[str, Any] = {}
         mm_uuids: dict[str, list[str]] = {}
         if images:

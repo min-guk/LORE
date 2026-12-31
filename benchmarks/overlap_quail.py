@@ -173,6 +173,29 @@ def main(args):
     native.infer([prefixes[0][:8192]], suffix)
     print("Warmed", flush=True)
     os.environ.update(QUAIL_KV_PROFILE="1", QUAIL_KV_PLAN="all")
+    native.reset("dump")
+    native.infer(prefixes, suffix)
+    native.files = sorted(args.store.glob("*.qkv"))
+    print("Dumped", len(native.files), flush=True)
+    if len(native.files) != len(prefixes):
+        raise RuntimeError("Incomplete native KV store")
+    for path in native.files:
+        info = json.loads(path.with_suffix(".meta").read_text())
+        if path.stat().st_size != info["bytes"] or info["name"] != path.name:
+            raise ValueError(f"Invalid KV record {path}")
+        advise(path, sync=True)
+    kv_store.write_store_manifest(str(args.store))
+    if args.wait:
+        print("Waiting for isolated NVMe access", flush=True)
+        while not args.wait.exists():
+            time.sleep(2)
+    rate = read_profile(native.files)
+    save(args.store / ".rate.json", rate)
+    # Fit prefill and restore against the same immutable manifest and disk probe.
+    os.environ.update(
+        QUAIL_KV_PROFILE_STORE=str(args.store),
+        QUAIL_KV_SSD_PROFILE=str(args.store / ".rate.json"),
+    )
     # Short passes first, so CPU launch time is not polluted by a full GPU queue.
     native.reset("recompute")
     original_chunk = args.chunk
@@ -191,29 +214,11 @@ def main(args):
         intermediate_dim=config["intermediate_size"],
     )
     print("Profiled prefill", hw, kv_store.measured(), flush=True)
-    native.reset("dump")
-    native.infer(prefixes, suffix)
-    native.files = sorted(args.store.glob("*.qkv"))
-    print("Dumped", len(native.files), flush=True)
-    if len(native.files) != len(prefixes):
-        raise RuntimeError("Incomplete native KV store")
-    for path in native.files:
-        info = json.loads(path.with_suffix(".meta").read_text())
-        if path.stat().st_size != info["bytes"] or info["name"] != path.name:
-            raise ValueError(f"Invalid KV record {path}")
-        advise(path, sync=True)
-    kv_store.write_store_manifest(str(args.store))
-    if args.wait:
-        print("Waiting for isolated NVMe access", flush=True)
-        while not args.wait.exists():
-            time.sleep(2)
     native.reset("all")
     native.infer(prefixes, suffix)
     print("Load calibration", native.kv["loaded_documents"], kv_store.measured(), flush=True)
     if native.kv["loaded_documents"] != len(prefixes):
         raise RuntimeError("Incomplete restore calibration")
-    rate = read_profile(native.files)
-    save(args.store / ".rate.json", rate)
     os.environ.update(
         QUAIL_KV_PROFILE="0", QUAIL_KV_REQUIRE_PROFILE="1", QUAIL_KV_PLAN="calibrated"
     )

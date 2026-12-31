@@ -130,6 +130,7 @@ import concurrent.futures
 import contextlib
 import hashlib
 import io
+import itertools
 import json
 import heapq
 import math
@@ -776,6 +777,22 @@ def decode_qkv_file_bytes(t, raw_bytes: bytes | bytearray | memoryview, *, devic
 
 
 # ---------------------------------------------------------------- read cost model
+def _profile_required() -> bool:
+    required = _env("QUAIL_KV_REQUIRE_PROFILE")
+    if required is None:
+        plan = _env("QUAIL_KV_PLAN")
+        if plan is None and _env("QUAIL_KV_BF16_ONLY") == "1":
+            plan = "calibrated"
+        required = "1" if plan in ("cost", "calibrated", "adaptive") else "0"
+    return required == "1"
+
+
+def _bound_storage() -> bool:
+    """An environment-bound run must never inherit another run's disk rate."""
+    return bool(_profile_required() or _env("QUAIL_KV_RUN_FINGERPRINT")
+                or _env("QUAIL_KV_PROFILE_STORE"))
+
+
 def save_rate(store, loaded_tokens, loaded_bytes, reader_wall_s):
     """Remember a local store's measured read rate for the next query's plan.
 
@@ -784,6 +801,7 @@ def save_rate(store, loaded_tokens, loaded_bytes, reader_wall_s):
     """
     if (
         not profiling()
+        or _bound_storage()
         or loaded_tokens <= 0
         or reader_wall_s <= 0
         or _env("QUAIL_KV_EMULATE_GBPS")
@@ -939,6 +957,8 @@ def read_model(store):
                 + (" + online rate" if online else "")
                 + (" + slab" if slab_active else ""),
             )
+        if _profile_required() and not profiling():
+            raise RuntimeError("A calibrated S3 plan needs an explicit QUAIL_KV_IO_PROFILE")
         connections = optimal_s3_connections(0.025, 100e6, 2.5e9, chunk)
         return dict(
             alpha_s=0.025,
@@ -987,7 +1007,8 @@ def read_model(store):
             has_disk_rate = True
         except (OSError, ValueError, KeyError):
             pass
-    if not has_disk_rate:
+    bound = _bound_storage()
+    if not has_disk_rate and not bound:
         cur = os.path.abspath(store)
         for _ in range(5):
             cand = os.path.join(cur, ".rate.json")
@@ -1006,7 +1027,7 @@ def read_model(store):
             cur = parent
     profiled = reader_bps()
     if profiled:
-        if has_disk_rate or _env("QUAIL_KV_DIRECT") == "1":
+        if has_disk_rate or (not bound and _env("QUAIL_KV_DIRECT") == "1"):
             # ComputeProfile `reader_Bps` is a host-copy ceiling clamp, never
             # overwriting a slower physical NVMe/EBS device rate!
             if profiled < rate:
@@ -1123,7 +1144,8 @@ def cpu_name() -> str:
         pass
     import platform
     return platform.processor() or "cpu"
-_FITS = {}                 # key -> (file mtime, entry)
+_FITS = {}                 # key -> (root, validated entry)
+_FIT_LOCK = threading.RLock()
 MIN_FIT_PASSES = 4         # passes a fit needs
 MIN_FIT_TOKENS = 1024      # shorter passes are mostly launch overhead
 MIN_RESTORE_TOKENS = 256   # shorter restores time mostly their launches
@@ -1179,9 +1201,25 @@ def hardware_name(torch, device=None) -> str:
             f"gpu-{uuid} {cpu_name()} {cpus}cpu")
 
 
-def set_hardware(key) -> None:
+def set_hardware(key, *, engine="quail", layout=None) -> None:
     """Name the GPU and model whose time constants this process measures and uses."""
-    _HARDWARE["key"] = key
+    if (_HARDWARE.get("key"), _HARDWARE.get("engine"), _HARDWARE.get("layout")) != (
+            key, engine, layout):
+        _HARDWARE.pop("bundle_pin", None)
+    _HARDWARE.update(key=key, engine=engine, layout=layout, context=None, used=None)
+    _FITS.clear()
+    _FIT_CHECKED.clear()
+    _FIT_SOLVED.clear()
+
+
+def _profile_context():
+    from lore.core.profile_context import identify
+
+    if _HARDWARE.get("context") is None:
+        _HARDWARE["context"] = identify(
+            _HARDWARE["key"], _HARDWARE.get("engine", "quail"), _HARDWARE.get("layout"), codec()
+        )
+    return _HARDWARE["context"]
 
 
 def _fit_path(key):
@@ -1189,40 +1227,70 @@ def _fit_path(key):
         lore_env("QUAIL_CACHE_DIR") or os.path.expanduser("~/.cache/quail"),
         "kv_calibration")
     name = "".join(c if c.isalnum() or c in "._-" else "_" for c in key)
-    return os.path.join(root, name + ".json")
+    engine = _HARDWARE.get("engine", "quail")
+    return os.path.join(root, f"{name}.{engine}.json")
 
 
 _FIT_CHECKED = {}  # key -> when measured() last looked at the file
 _FIT_SOLVED = {}  # id(entry) -> (entry, fit_pass_seconds(entry))
 
 
-def measured():
+def measured(*, refresh=False):
     """This GPU and model's measured sums, or None before the first run with a store."""
     key = _HARDWARE["key"]
     if key is None:
         return None
-    # the planner asks for coefficients per document, thousands of times a query:
-    # look at the file at most once a second (this process's writes drop the entry)
+    if _env("QUAIL_KV_MEASURED_PROFILE"):
+        # Never mix the driver's measured bundle with a different local fit.
+        return None
+    # A required plan pins one fit across all its per-document cost calls.
+    # Unplanned diagnostics can look for a new fit once per second.
     now = time.monotonic()
     held = _FITS.get(key)
-    if held is not None and now - _FIT_CHECKED.get(key, -1.0) < 1.0:
-        entry = held[1]
-        return entry if entry.get("profiled") else None
-    _FIT_CHECKED[key] = now
-    path = _fit_path(key)
+    root = _env("QUAIL_KV_CALIBRATION") or lore_env("QUAIL_CACHE_DIR")
+    if (not refresh and held is not None and held[0] == root
+            and (_HARDWARE.get("used") or now - _FIT_CHECKED.get(key, -1.0) < 1.0)):
+        return held[1]
+    # Publish only the validated result. Readers must never observe a
+    # temporary miss while another thread refreshes an unchanged fit.
+    with _FIT_LOCK:
+        _HARDWARE["context"] = None
+        entry = _read_fit(key)
+        if entry and _HARDWARE.get("used") not in (None, _HARDWARE.get("verified")):
+            raise RuntimeError("calibration changed during the current query")
+        _FITS[key] = (root, entry)
+        _FIT_CHECKED[key] = now
+        return entry
+
+
+def _read_fit(key):
+    from lore.core.profile_context import digest
+
     try:
-        mtime = os.stat(path).st_mtime_ns
-    except OSError:
+        with open(_fit_path(key)) as f:
+            entry = json.load(f)
+    except (OSError, ValueError):
         return None
-    if _FITS.get(key, (None, None))[0] != mtime:
-        try:
-            with open(path) as f:
-                _FITS[key] = (mtime, json.load(f))
-        except (OSError, ValueError):
+    if not isinstance(entry, dict) or entry.get("key") != key or not entry.get("profiled"):
+        return None
+    if entry.get("environment") != _profile_context():
+        return None
+    checksum = entry.pop("measurement_sha256", None)
+    try:
+        if checksum != digest(entry):
             return None
-    entry = _FITS[key][1]
-    # sums a non-profiling run wrote (before 12/09) are not a profile
-    return entry if entry.get("profiled") else None
+    except ValueError:
+        return None
+    _HARDWARE["verified"] = checksum
+    return entry
+
+
+def calibration_evidence():
+    """Return the exact measured profile used by a required cost plan."""
+    used = _HARDWARE.get("used")
+    if not used:
+        return None
+    return {"measurement_sha256": used, "engine": _HARDWARE["engine"]}
 
 
 def fit_pass_seconds(sums):
@@ -1276,10 +1344,11 @@ def profile_complete(entry=None) -> bool:
     entry = measured() if entry is None else entry
     return bool(entry and entry.get("profiled")
                 and entry.get("passes", 0) >= MIN_FIT_PASSES
-                and entry.get("restore_tokens", 0) > 0
-                and math.isfinite(entry.get("host_min", math.inf))
-                and entry.get("reader_Bps")
-                and entry.get("start_n", 0) > 0)
+                and entry.get("restore_method") == RESTORE_METHOD
+                and entry.get("calibrated_codec") == codec()
+                and all(type(entry.get(k)) in (float, int) and math.isfinite(entry[k])
+                        and entry[k] > 0 for k in ("reader_Bps", "restore_tokens", "restore_s",
+                                                  "host_min", "start_n", "start_y")))
 
 
 def calibrated() -> bool:
@@ -1295,20 +1364,44 @@ def calibrated() -> bool:
 
 
 def require_profile() -> None:
-    """QUAIL_KV_REQUIRE_PROFILE=1: fail a run that reads a store without a profile.
+    """Reject missing or changed calibration for explicitly costed runs.
 
-    Without a profile of this hardware Quail loads every stored document and plans
-    nothing, silently; an experiment that means to measure the planned policy sets
-    this so that it cannot measure load-all instead.
+    Profiling and unplanned diagnostics can run before calibration. The primary
+    policy requires a measured fit on both engines.
     """
-    if _env("QUAIL_KV_REQUIRE_PROFILE") == "1" and not calibrated():
-        key = _HARDWARE["key"]
+    if profiling():
+        return
+    if not _profile_required():
+        return
+    bundle = _env("QUAIL_KV_MEASURED_PROFILE")
+    if bundle:
+        from lore.core.hybrid_calibration import verify_worker
+
+        if _HARDWARE.get("engine") != "vllm" or not _HARDWARE.get("key"):
+            raise RuntimeError("A measured vLLM bundle needs an initialized vLLM worker")
+        verified = verify_worker(bundle, codec())
+        _HARDWARE["context"] = None
+        context = _profile_context()
+        previous = _HARDWARE.get("bundle_pin")
+        if previous and previous != (verified, context):
+            raise RuntimeError("vLLM calibration or environment changed during the run")
+        _HARDWARE.update(bundle_pin=(verified, context), used=verified)
+        return
+    overrides = ("A1_MS", "A2_MS", "TDEC_US", "WAVE_SETUP_MS", "RESTORE_OVERHEAD_US")
+    if any(_env("QUAIL_KV_" + opt) for opt in overrides):
+        raise RuntimeError("a required profile cannot use manual cost coefficients")
+    # Validate again at planning boundaries, including rapid file replacements
+    # and environment changes within a long-lived engine.
+    key = _HARDWARE["key"]
+    measured(refresh=True)
+    if not calibrated():
         if not key:
             raise RuntimeError("no complete profile: hardware and model are not initialized")
         raise RuntimeError(
             f"no complete profile for {key!r} in {_fit_path(key)}: profile this "
             "hardware first (QUAIL_KV_PROFILE=1 runs; the benchmark's "
             "scripts/hw_profile.py)")
+    _HARDWARE["used"] = _HARDWARE["verified"]
 
 
 def record_measurements(passes, restores) -> None:
@@ -1399,7 +1492,12 @@ def record_reader_rate(nbytes, seconds) -> None:
 
 
 def _write_fit(key, entry):
+    from lore.core.profile_context import digest
+
     path = _fit_path(key)
+    entry = dict(entry, environment=_profile_context())
+    entry.pop("measurement_sha256", None)
+    entry["measurement_sha256"] = digest(entry)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w") as f:
@@ -1773,7 +1871,7 @@ def parents_first_mode() -> str:
     """Read order of planned loads when prefixes are shared (default: 'demand').
 
     demand (default): planned-load ancestors of queued recompute documents in queue
-        order, root first, then independent planned loads longest first.
+        order, root first, then an adjacent child run, then independent loads longest first.
     tree: prefix-tree admission order.
     0: longest first.
     """
@@ -1815,9 +1913,10 @@ def demand_order(loads, queue, parent, lengths):
 
     Walks the queue (the documents to prefill, in admission order); for each, its
     ancestors in the prefix tree that are planned loads not yet placed, root first,
-    so the head of the queue can run as soon as possible. The loads nothing queued
-    waits on follow, longest first, while pulling any loaded ancestor ahead of its
-    loaded descendant so bounded pinned staging never deadlocks waiting on unread parents.
+    so no independent read delays a queued dependency. Continue the last
+    path while consecutive planned loads are direct children. The remaining
+    loads follow longest first, with loaded ancestors before descendants
+    so bounded pinned staging never waits on an unread parent.
 
     Args:
         loads: Planned loads (anchors).
@@ -1837,6 +1936,14 @@ def demand_order(loads, queue, parent, lengths):
         for p in reversed(chain):
             placed.add(p)
             order.append(p)
+    if order and placed != wanted:
+        # Break ties only after all queued paths. The current prefix-tree
+        # traversal may already put a child right after its parent.
+        for prev, child in itertools.pairwise(loads):
+            if (prev == order[-1] and child not in placed
+                    and child < len(parent) and parent[child] == prev):
+                order.append(child)
+                placed.add(child)
     rest = sorted((a for a in loads if a not in placed), key=lambda a: -lengths[a])
     return topological_ancestors_first(order + rest, parent)
 
@@ -1898,6 +2005,8 @@ def _find_ssd_profile_path(hint_dir: str | None = None) -> str | None:
         return None
     if explicit and os.path.isfile(explicit):
         return explicit
+    if explicit and _bound_storage():
+        raise RuntimeError("The configured SSD profile is missing")
     io_prof = _env("QUAIL_KV_IO_PROFILE")
     if io_prof:
         io_abs = os.path.abspath(io_prof)
@@ -1913,6 +2022,8 @@ def _find_ssd_profile_path(hint_dir: str | None = None) -> str | None:
                     return io_abs
             except (OSError, ValueError):
                 pass
+        if _bound_storage():
+            return None
         if io_base.startswith("s3_profile_"):
             sib = os.path.join(io_dir, "ssd_profile_" + io_base[len("s3_profile_") :])
             if os.path.isfile(sib):
@@ -1920,6 +2031,8 @@ def _find_ssd_profile_path(hint_dir: str | None = None) -> str | None:
         sib_generic = os.path.join(io_dir, "ssd_profile.json")
         if os.path.isfile(sib_generic):
             return sib_generic
+    if _bound_storage():
+        return None
     for base_dir in (
         "/mnt/nvme/results",
         "/opt/dlami/nvme/results",
@@ -4226,19 +4339,22 @@ class LocalSource:
                         )
                         if not r:
                             break
+                        # The planner watches live goodput, including while a
+                        # large slab record is still being striped across readers.
+                        if self.on_bytes is not None:
+                            self.on_bytes(name, min(r, length - rel - done))
                         done += r
                     return min(done, max(0, length - rel))
 
                 pool = _split_pool(parts)
-                got = sum(
-                    f.result()
-                    for f in [
-                        pool.submit(direct_piece, r)
-                        for r in range(0, rounded_total, step)
-                    ]
-                )
-                if self.on_bytes is not None and got > 0:
-                    self.on_bytes(name, got)
+                futures = [
+                    pool.submit(direct_piece, r)
+                    for r in range(0, rounded_total, step)
+                ]
+                # Keep the destination alive until every writer has stopped,
+                # including on a failed read or progress callback.
+                concurrent.futures.wait(futures)
+                got = sum(f.result() for f in futures)
             else:
                 got = 0
                 while got < length:
@@ -4254,39 +4370,31 @@ class LocalSource:
                     if self.on_bytes is not None:
                         self.on_bytes(name, r)
         else:
+            def buffered_piece(rel, end):
+                pos = rel
+                while pos < end:
+                    stop = end if self.on_bytes is None else min(end, pos + DIRECT_PIECE)
+                    r = os.preadv(fd, [view[pos:stop]], offset + pos)
+                    if not r:
+                        break
+                    if self.on_bytes is not None:
+                        self.on_bytes(name, r)
+                    pos += r
+                return pos - rel
+
             parts = optimal_local_io_threads(length)
             if parts > 1 and length >= (4 << 20):
                 step = -(-length // parts)
                 step = -(-step // _ALIGN) * _ALIGN
-
-                def piece(rel):
-                    done = 0
-                    end = min(length, rel + step)
-                    while rel + done < end:
-                        r = os.preadv(
-                            fd, [view[rel + done : end]], offset + rel + done
-                        )
-                        if not r:
-                            break
-                        done += r
-                    return done
-
                 pool = _split_pool(parts)
-                got = sum(
-                    f.result()
-                    for f in [pool.submit(piece, r) for r in range(0, length, step)]
-                )
-                if self.on_bytes is not None:
-                    self.on_bytes(name, got)
+                futures = [
+                    pool.submit(buffered_piece, r, min(length, r + step))
+                    for r in range(0, length, step)
+                ]
+                concurrent.futures.wait(futures)
+                got = sum(f.result() for f in futures)
             else:
-                got = 0
-                while got < length:
-                    r = os.preadv(fd, [view[got:length]], offset + got)
-                    if not r:
-                        break
-                    got += r
-                if self.on_bytes is not None:
-                    self.on_bytes(name, got)
+                got = buffered_piece(0, length)
         if got != length:
             raise IOError(f"short range read {got}/{length} from {name}@{offset}")
         return length
@@ -8361,6 +8469,18 @@ class PinnedPool:
         self.held = {}  # id -> (offset, size) of a byte range
         self._refs = {}  # id -> refcount (supports zero-blocking off-path SSD copy)
         self.next_id = 0
+        self._aliases = {}
+        self._next_alias = -1
+        # Live records are already owned by a reader, DMA or cache writer.
+        # Only idle records can consume space that would otherwise be free.
+        self.parents = {}
+        self._parent_slots = {}
+        # Oldest first within each tier. Pending demand outranks fan-out.
+        self._idle = [{} for _ in range(4)]
+        self._demand = collections.Counter()
+        self.branch_names = frozenset()
+        self._idle_bytes = 0
+        self.parent_reuse = collections.Counter()
         if self.ranges:
             if gb is not None:
                 size = int(float(gb) * 1e9)
@@ -8394,15 +8514,68 @@ class PinnedPool:
         """Whether a file of size bytes can ever be held."""
         return size <= (self.capacity if self.ranges else self.largest)
 
-    def take(self, size):
-        """An id holding size bytes, or None while nothing that large is free."""
+    def take(self, size, *, protect_pending=False):
+        """Allocate a slot. Optional staging cannot displace a pending parent."""
+        slot = self._allocate(size)
+        if slot is not None or not self._idle_bytes or not self.fits(size):
+            return slot
+        # Do not discard a single record unless this allocation can progress.
+        victims = self._reclaimable(size) if self.ranges else [self._oldest()]
+        if not victims:
+            return None
+        if protect_pending and any(self._parent_slots[v] in self._demand for v in victims):
+            return None
+        for victim in victims:
+            self._drop_idle(victim, "pressure")
+        return self._allocate(size)
+
+    def _aligned(self, size):
+        # Only starts require alignment. The pool may end mid-page.
+        return min(self.capacity, -(-size // _ALIGN) * _ALIGN)
+
+    def _reclaimable(self, size):
+        """Find a contiguous window of free and idle bytes, never crossing a live slot."""
+        need = self._aligned(size)
+        if self.free_bytes() < need:
+            return ()
+        # Scan both ends once after ordering by offset. Minimize discarded
+        # bytes in the most valuable tier first. Free spans cost nothing.
+        spans = [(offset, n, None, 0) for offset, n in self.spans]
+        for tier, idle in enumerate(self._idle):
+            spans.extend((*self.held[slot], slot, tier) for slot in idle)
+        spans.sort()
+        best = None
+        left = end = 0
+        cost = [0] * len(self._idle)
+        for right, (offset, n, slot, tier) in enumerate(spans):
+            if offset != end:
+                left = right
+                cost = [0] * len(self._idle)
+            end = offset + n
+            if slot is not None:
+                cost[tier] += n
+            while left <= right and end - spans[left][0] >= need:
+                score = tuple(reversed(cost))
+                if best is None or score < best[0]:
+                    best = (score, left, right)
+                _, length, old, level = spans[left]
+                if old is not None:
+                    cost[level] -= length
+                left += 1
+        if best is None:
+            return ()
+        return [s for _, _, s, _ in spans[best[1] : best[2] + 1] if s is not None]
+
+    def _allocate(self, size):
         if not self.ranges:
             if not self.free:
                 return None
             slot = self.free.pop()
             self._refs[slot] = 1
             return slot
-        need = -(-size // _ALIGN) * _ALIGN
+        if size > self.capacity:
+            return None
+        need = self._aligned(size)
         for i, (offset, length) in enumerate(self.spans):
             if length >= need:
                 if length == need:
@@ -8417,6 +8590,73 @@ class PinnedPool:
                 return slot
         return None
 
+    def remember_parent(self, name, slot, hdr, n):
+        """Index immutable bytes without extending the lifetime of a live slot."""
+        if name not in self.parents:
+            self.parents[name] = (slot, hdr, n)
+            self._parent_slots[slot] = name
+
+    def _tier(self, name):
+        return 2 * (name in self._demand) + (name in self.branch_names)
+
+    def adjust_demand(self, name, delta, links):
+        """Track active subtrees, not copies of every root-to-leaf path.
+
+        Each child contributes one reference while its subtree has any
+        unconsumed plan entries. Stop at the first unchanged ancestor.
+        """
+        while name is not None:
+            before = self._tier(name)
+            self._demand[name] += delta
+            if not self._demand[name]:
+                del self._demand[name]
+            after = self._tier(name)
+            if before == after:
+                break
+            item = self.parents.get(name)
+            if item and item[0] in self._idle[before]:
+                slot = item[0]
+                self._idle[after][slot] = self._idle[before].pop(slot)
+            name = links.get(name)
+
+    def _oldest(self):
+        return next(next(iter(queue)) for queue in self._idle if queue)
+
+    def _drop_idle(self, slot, reason=None):
+        name = self._parent_slots.pop(slot)
+        self._idle_bytes -= self._idle[self._tier(name)].pop(slot)
+        del self.parents[name]
+        if reason:
+            self.parent_reuse["evicted"] += 1
+            self.parent_reuse["evicted_" + reason] += 1
+            if name in self._demand:
+                self.parent_reuse["evicted_pending"] += 1
+        self.give(slot)
+
+    def clear_parents(self):
+        while self._idle_bytes:
+            self._drop_idle(self._oldest())
+        self._demand.clear()
+        self.parents.clear()
+        self._parent_slots.clear()
+
+    def alias(self, slot):
+        """An independent release handle for one more DMA from immutable bytes."""
+        assert slot in self._refs and slot >= 0
+        alias = self._next_alias
+        self._next_alias -= 1
+        # Transfer an idle reference or add one to a live reader. In both
+        # cases the completion event belongs to the new alias alone.
+        idle = self._idle[self._tier(self._parent_slots.get(slot))]
+        if slot in idle:
+            self._idle_bytes -= idle.pop(slot)
+        else:
+            self.retain(slot)
+        self._aliases[alias] = slot
+        self.slots[alias] = self.slots[slot]
+        self._refs[alias] = 1
+        return alias
+
     def retain(self, slot):
         """Increment reference count of a held pinned slot."""
         if slot in self._refs:
@@ -8428,7 +8668,25 @@ class PinnedPool:
         if ref > 0:
             self._refs[slot] = ref
             return
+        if slot in self._parent_slots:
+            held = self.slots[slot].numel()
+            # Match the batched restore hold cap of half the pool. Any
+            # allocation (including a coalesced GET) can reclaim idle bytes.
+            if held <= self.capacity // 2:
+                self._idle[self._tier(self._parent_slots[slot])][slot] = held
+                self._idle_bytes += held
+                while self._idle_bytes > self.capacity // 2:
+                    self._drop_idle(self._oldest(), "budget")
+                self.parent_reuse["peak_pinned_bytes"] = max(
+                    self._idle_bytes, self.parent_reuse["peak_pinned_bytes"]
+                )
+                return
+            del self.parents[self._parent_slots.pop(slot)]
         self._refs.pop(slot, None)
+        if slot < 0:
+            del self.slots[slot]
+            self.give(self._aliases.pop(slot))
+            return
         if not self.ranges:
             self.free.append(slot)
             return
@@ -8446,8 +8704,8 @@ class PinnedPool:
 
     def free_bytes(self):
         if not self.ranges:
-            return sum(self.slots[s].numel() for s in self.free)
-        return sum(n for _, n in self.spans)
+            return self._idle_bytes + sum(self.slots[s].numel() for s in self.free)
+        return self._idle_bytes + sum(n for _, n in self.spans)
 
 
 _ACTIVE_PREFETCH_LOCK = threading.Lock()
@@ -8459,6 +8717,21 @@ def active_prefetch() -> bool:
     with _ACTIVE_PREFETCH_LOCK:
         pfs = tuple(_ACTIVE_PREFETCHERS)
     return any(pf.has_pending_io() for pf in pfs)
+
+
+def parent_record_links(index, leaves=None):
+    """Physical child -> parent. Include leaves hidden by an aligned digest."""
+    links = {}
+    for records in (index, leaves or {}):
+        for child in records.values():
+            parent = index.get(child[-1])
+            if parent and parent[0] != child[0] and parent[1] < parent[2] == child[1] < child[2]:
+                links[child[0]] = parent[0]
+    return links
+
+
+def parent_record_counts(index):
+    return collections.Counter(parent_record_links(index).values())
 
 
 class Prefetcher:
@@ -8473,6 +8746,8 @@ class Prefetcher:
         limits=None,
         persistent: bool = False,
         keep_alive: bool = False,
+        parent_names=(),
+        parent_links=None,
     ):
         """Start reading.
 
@@ -8490,6 +8765,8 @@ class Prefetcher:
                 waves can append reads without aliasing shared buffers.
             keep_alive: Keep reader threads alive until `release_keep_alive()` is
                 called (e.g. awaiting an online selectivity/limit replan).
+            parent_links: Physical child-to-parent edges for pending reuse hints.
+            parent_names: Eligible parents when no edge index is available.
         """
         self.limits = dict(limits or {})  # anchor -> bytes of its file to read
         self.persistent = bool(persistent)
@@ -8555,6 +8832,7 @@ class Prefetcher:
             self.stall = (self.bucket + begin, self.bucket + begin + length)
         self.progress = {}  # name -> bytes read
         self.read_bytes = 0
+        self.read_tokens = 0  # physical prefetch completions, excluding retained parents
         self.last_bytes_at = None
         self.recent = []  # (time, bytes) of finished chunks, for the read rate
         self.slot_waited_at = None  # when a reader last waited for a free slot
@@ -8614,6 +8892,20 @@ class Prefetcher:
             min_bytes=host_pinned_ceiling() if self.persistent else 0,
         )
         self.slots = self.pool.slots  # id -> tensor of a slot that holds a file
+        # Only immutable, complete BF16 parent records qualify. These references
+        # come out of the existing pinned pool, never a second host allocation.
+        self._parent_links = parent_links or {}
+        self._pending_parents = {}
+        candidates = self._parent_links.values() if self._parent_links else parent_names
+        self._parents = collections.Counter(candidates) if (
+            _env("QUAIL_KV_REUSE_PARENTS") != "0" and not self.decode_cpu
+            and not isinstance(source, (LMCacheSource, QcolRollingDocSource))
+        ) else {}
+        self.pool.branch_names = frozenset(name for name, n in self._parents.items() if n > 1)
+        self.parent_reuse = self.pool.parent_reuse
+        if self._parents:
+            for anchor, name in self.plan:
+                self._expect_parent(anchor, name)
         readers = _env("QUAIL_KV_READERS")
         num = int(readers) if readers is not None else self._default_readers()
         self.num_readers = num
@@ -9144,6 +9436,67 @@ class Prefetcher:
         """Bytes this prefetcher reads of the anchor's file."""
         return self.limits.get(anchor) or self.source.size(name)
 
+    def _expect_parent(self, anchor, name):
+        # A read can finish well before the scheduler actually restores it.
+        # Retire the hint on consumption or cancellation, never on I/O completion.
+        if self._parents and anchor not in self._pending_parents:
+            record = name if name in self._parents else self._parent_links.get(name)
+            if record is not None:
+                self._pending_parents[anchor] = record
+                self.pool.adjust_demand(record, 1, self._parent_links)
+
+    def _retire_parent(self, anchor):
+        record = getattr(self, "_pending_parents", {}).pop(anchor, None)
+        if record is not None:
+            self.pool.adjust_demand(record, -1, self._parent_links)
+
+    def _remember_parent(self, anchor, name, slot, hdr, n):
+        """Called with cv held, after the physical read and before upload."""
+        if (name not in self._parents or self.limits.get(anchor) or self.closed
+                or hdr[0] != MAGIC or hdr[5] not in (CODECS["bf16"], CODECS["bf16e8"])
+                or n <= 0):
+            return
+        self.pool.remember_parent(name, slot, hdr, n)
+
+    def _reuse_parent(self, name, reason):
+        """Never wait for a parent. Each consumer owns its own CUDA event."""
+        item = self.pool.parents.get(name)
+        if item is None or self.closed:
+            return None
+        slot, hdr, n = item
+        self.parent_reuse[reason + "_hits"] += 1
+        self.parent_reuse[reason + "_bytes"] += HEADER_BYTES + n
+        return self.pool.alias(slot), hdr, n
+
+    def take_parents(self, names, reason):
+        # Acquire the whole chain before the first DMA can displace the next
+        # parent. No lock is held across staging, I/O or a CUDA operation.
+        with self.cv:
+            items = [self._reuse_parent(name, reason) for name in names]
+        return [self._host_payload(None, *item) if item else None for item in items]
+
+    def take_parent(self, name, reason):
+        return self.take_parents([name], reason)[0]
+
+    def try_parent_slot(self, name, size):
+        """Use spare space for a demand miss without waiting or displacing future users."""
+        if name not in self._parents:
+            return None
+        with self.cv:
+            if self.closed or not self.pool.fits(size):
+                return None
+            self._reap_nonblocking()
+            return self.pool.take(size, protect_pending=True)
+
+    def finish_parent_slot(self, name, slot, hdr, n, event):
+        """Publish only successful full reads. The DMA still owns the original handle."""
+        with self.cv:
+            if hdr is not None:
+                self._remember_parent(None, name, slot, hdr, n)
+                self.parent_reuse["demand_staged"] += 1
+            self.busy[slot] = event
+            self.cv.notify_all()
+
     def _take_slot(self, name, anchor=None):
         try:
             size = self._bytes(anchor, name)
@@ -9329,8 +9682,15 @@ class Prefetcher:
                     self.uploaded_documents += 1
                 self.cv.notify_all()
 
+    def _reading_parents_locked(self):
+        """Full parent reads in this prefetcher, including reserved slab ranges."""
+        return {
+            self.names[a] for a in self.reading
+            if not self.limits.get(a) and self.names[a] in self._parents
+        }
+
     def _pick_next_locked(self, worker_tier: str | None):
-        """Select next unstarted, unclaimed (idx, anchor, name) for this worker tier in O(1) amortized."""
+        """Pick work for this tier, revisiting deferred parents on completion."""
         while self.next < len(self.plan) and (
             self.plan[self.next][0] in self.claimed
             or self.plan[self.next][0] in self._started
@@ -9354,6 +9714,11 @@ class Prefetcher:
                 self._ssd_write_epoch = wr_now
             start_idx = max(self.next, self._ssd_cursor)
 
+        # A new wave can arrive while a reader is still fetching its parent.
+        # Leave the duplicate unstarted. The next pass can alias the finished
+        # BF16 record or issue a read if the original did not publish one.
+        reading = self._reading_parents_locked() if self._parents and start_idx < limit else ()
+        revisit = None
         for idx in range(start_idx, limit):
             anchor, name = self.plan[idx]
             if anchor in self.claimed or anchor in self._started:
@@ -9364,17 +9729,23 @@ class Prefetcher:
                     continue
                 if worker_tier == "s3" and t == "ssd":
                     continue
-            if worker_tier == "s3":
-                self._s3_cursor = idx + 1
-            elif worker_tier == "ssd":
-                self._ssd_cursor = idx + 1
-            return idx, anchor, name
+            if name in reading and not self.limits.get(anchor) and name not in self.pool.parents:
+                if revisit is None:
+                    revisit = idx
+                continue
+            picked = (idx, anchor, name)
+            break
+        else:
+            picked = None
 
+        cursor = picked[0] + 1 if picked else limit
+        if revisit is not None:
+            cursor = revisit
         if worker_tier == "s3":
-            self._s3_cursor = max(self._s3_cursor, limit)
+            self._s3_cursor = max(self._s3_cursor, cursor)
         elif worker_tier == "ssd":
-            self._ssd_cursor = max(self._ssd_cursor, limit)
-        return None
+            self._ssd_cursor = max(self._ssd_cursor, cursor)
+        return picked
 
     def _run(self, worker_tier: str | None = None):
         while True:
@@ -9386,6 +9757,12 @@ class Prefetcher:
                     if picked is not None:
                         idx, anchor, name = picked
                         self._started.add(anchor)
+                        if self.pool.parents and not self.limits.get(anchor):
+                            item = self._reuse_parent(name, "prefetch")
+                            if item is not None:
+                                self.ready[anchor] = item
+                                self.cv.notify_all()
+                                continue
                         if idx < self.planned:
                             self.inflight.add(anchor)
                         self.reading.add(anchor)
@@ -9461,6 +9838,7 @@ class Prefetcher:
                     lo_scan = max(0, pos - max_docs - 8)
                     hi_scan = min(len(slab_list), pos + max_docs + 16)
                     cands = []
+                    reading = self._reading_parents_locked()
                     for off_j, full_sz_j, j, a_j, nm_j in slab_list[lo_scan:hi_scan]:
                         if a_j == anchor or j >= plan_cap:
                             continue
@@ -9468,6 +9846,10 @@ class Prefetcher:
                             continue
                         if self.source.tier(nm_j) != "s3":
                             continue
+                        if nm_j in self._parents and not self.limits.get(a_j):
+                            if nm_j in self.pool.parents or nm_j in reading:
+                                continue
+                            reading.add(nm_j)
                         lim_j = self.limits.get(a_j)
                         want_j = min(full_sz_j, int(lim_j)) if lim_j else full_sz_j
                         cands.append((off_j, want_j, j, a_j, nm_j))
@@ -9576,6 +9958,8 @@ class Prefetcher:
                             if has_cache:
                                 self.pool.retain(slot_g)
                                 to_offer.append((nm_g, vw_g, want_g, hdr_g[1], slot_g))
+                            self.read_tokens += hdr_g[1]
+                            self._remember_parent(a_g, nm_g, slot_g, hdr_g, n_g)
                             self.ready[a_g] = (slot_g, hdr_g, n_g)
                     self.cv.notify_all()
 
@@ -9595,6 +9979,8 @@ class Prefetcher:
                 limit = self.limits.get(anchor)
                 size = (self.source.read_into(name, view, limit) if limit
                         else self.source.read_into(name, view))
+                if name in self._parents and not limit and size != self.source.size(name):
+                    raise IOError("Short parent KV record")
                 hdr = parse_header(bytes(view[:HEADER_BYTES]))
                 n = size - HEADER_BYTES
                 if self.decode_cpu and hdr[5] != CODECS["bf16"]:
@@ -9651,6 +10037,8 @@ class Prefetcher:
                     if offer_ssd:
                         self.pool.retain(slot)
                         self._pending_ssd_copies += 1
+                    self.read_tokens += hdr[1]
+                    self._remember_parent(anchor, name, slot, hdr, n)
                     self.ready[anchor] = (slot, hdr, n)
                 self.cv.notify_all()
             if offer_ssd:
@@ -9736,6 +10124,7 @@ class Prefetcher:
                     insert_at = max(self.next, self.planned)
                     self.plan.insert(insert_at, (a, name))
                     self.names[a] = name
+                    self._expect_parent(a, name)
                     self.planned = insert_at + 1
                 promoted.append(a)
             if promoted:
@@ -9761,6 +10150,7 @@ class Prefetcher:
         if anchor in self.claimed:
             return
         self.claimed.add(anchor)
+        self._retire_parent(anchor)
         name = self.names.get(anchor)
         if (
             anchor not in self.ready
@@ -9802,6 +10192,7 @@ class Prefetcher:
                     )
                 self._reap()
                 self.cv.wait(0.005)
+            self._retire_parent(anchor)
             if anchor in self.uploaded:
                 dslot, hdr, n, pieces, ev = self.uploaded.pop(anchor)
                 return (
@@ -9812,7 +10203,10 @@ class Prefetcher:
                     ("gpu", dslot, ev),
                 )
             slot, hdr, n = self.ready.pop(anchor)
-            buf = self.slots[slot]
+        return self._host_payload(anchor, slot, hdr, n)
+
+    def _host_payload(self, anchor, slot, hdr, n):
+        buf = self.slots[slot]
         pieces = None
         if hdr[0] == MAGIC and hdr[5] in PIECE_TABLE_CODECS:
             head = buf[HEADER_BYTES : HEADER_BYTES + min(n, 4 + 8 * 4096)]
@@ -9849,6 +10243,7 @@ class Prefetcher:
                     raise self.error
                 self._reap()
                 self.cv.wait(0.01)
+            self._retire_parent(anchor)
             if anchor in self.ready:
                 slot, hdr, n = self.ready.pop(anchor)
                 return self.slots[slot], hdr, n, slot
@@ -9934,6 +10329,7 @@ class Prefetcher:
                 self._order_index[anchor] = idx_p
                 self.names[anchor] = name
                 self.plan.append((anchor, name))
+                self._expect_parent(anchor, name)
                 if slabs_dict:
                     si = slabs_dict.get(name)
                     if si is not None:
@@ -9953,6 +10349,8 @@ class Prefetcher:
         started = time.perf_counter()
         with self.cv:
             self.closed = True
+            self._pending_parents.clear()
+            self.pool.clear_parents()
             cancel = getattr(self.source, "cancel", None)
             if cancel is not None:
                 for a in self.inflight | self.reading:
@@ -11011,6 +11409,7 @@ class KVStore:
                     )
         self.wait_s = 0.0  # main thread blocked waiting for a prefetched file
         self.prefetched_documents = 0
+        self.direct_read_stats = {}
         self.fallback_documents = 0
         self.early_fallback_documents = 0
         self.loaded_lengths = []
@@ -13048,6 +13447,16 @@ class KVStore:
             return True
         return False
 
+    def _wait_direct_copy(self):
+        # The private staging buffer can be refilled after its DMA completes.
+        # GPU decode and scatter continue in stream order.
+        ev = getattr(self, "_direct_copy", None)
+        if ev is not None:
+            started = time.perf_counter()
+            ev.synchronize()
+            self.copy_s += time.perf_counter() - started
+            self._direct_copy = None
+
     def _buffer(self, nbytes):
         t = self.torch
         pin = _cuda_ready(t)
@@ -13149,6 +13558,9 @@ class KVStore:
             pf_items,
             self.source,
             pf_planned if planned is not None else None,
+            parent_links=parent_record_links(
+                getattr(self, "_seg_by_b16", {}), getattr(self, "_seg_by_full_sha", {})
+            ),
             limits=limits,
             keep_alive=keep_alive,
         )
@@ -13178,16 +13590,35 @@ class KVStore:
         for sid in self.anchor_sub_ids(anchor):
             self.prefetcher.claim(sid)
 
+    @staticmethod
+    def _valid_restore_length(start, length, end):
+        """Each stored segment must reach its planned exclusive end."""
+        return 0 <= start < end and length > 0 and (
+            start + length == end or (
+                start == 0 and length < end and backend_mode() == "lmcache"
+            )
+        )
+
+    def _restore_rows(self, key, start, length):
+        """Keep physical source offsets and mask destination pages owned by a parent."""
+        rows = self.arena.capacity_rows(key)[start : start + length]
+        if len(rows) != length:
+            raise ValueError("stored KV exceeds the reserved rows")
+        accounting = getattr(self.arena, "accounting", None)
+        borrowed = getattr(accounting, "borrowed_tokens", None)
+        skip = min(length, max(0, int(borrowed(key)) - start)) if borrowed else 0
+        if skip:
+            # Keep the arena's page table intact. The fused kernels skip -1.
+            rows = rows.clone()
+            rows[:skip] = -1
+        return rows, skip
+
     def _restore(self, buf, hdr, n, key, prefix_ids, began=None, start_off: int = 0):
         """H2D, decode and scatter a payload that sits after the header in `buf`."""
         magic, P, layers, heads, dim, cid, ext = hdr
         L, H, D = self._geometry()
-        s_off = max(0, int(start_off or 0))
-        length_ok = (s_off + P == len(prefix_ids)) or (
-            s_off > 0 and s_off + P <= len(prefix_ids)
-        ) or (
-            backend_mode() == "lmcache" and 0 < P <= len(prefix_ids)
-        )
+        s_off = int(start_off or 0)
+        length_ok = self._valid_restore_length(s_off, P, len(prefix_ids))
         if magic == MAGIC3:
             if not length_ok:
                 raise ValueError("stored QKV3 KV does not match prefix length")
@@ -13231,7 +13662,8 @@ class KVStore:
                 prefix_ids,
                 began=began,
             )
-        rows = self.arena.capacity_rows(key)[s_off : s_off + P].to(dev, non_blocking=True)
+        rows, skip = self._restore_rows(key, s_off, P)
+        rows = rows.to(dev, non_blocking=True)
         pieces = None
         if cid in PIECE_TABLE_CODECS:
             pieces = piece_table(
@@ -13241,6 +13673,9 @@ class KVStore:
         if cid in GPU_ANS_CODECS and sync_free():
             # the decode reads no header back: copy and decode in stream order
             g = buf[HEADER_BYTES : HEADER_BYTES + n].to(dev, non_blocking=True)
+            if magic == MAGIC and cid == CODECS["bf16e8"] and dev.type == "cuda":
+                self._direct_copy = t.cuda.Event()
+                self._direct_copy.record(t.cuda.current_stream(dev))
         elif cid in GPU_ANS_CODECS:
             # nvCOMP reads the compressed headers outside torch's stream order, so the
             # copy must have landed first: copy on a side stream and wait for it alone
@@ -13264,7 +13699,7 @@ class KVStore:
             join_scatter(t, lo, hi, rows, whole, P, e8=(cid == CODECS["bf16e8"]))
             return P
         kv = decode(t, g, cid, L, H, D, P, ext, pieces)
-        self._scatter(kv, rows)
+        self._scatter(kv[:, :, skip:], rows[skip:])
         return P
 
     def _restore_chunks(self, buf, hdr, n, key, began, arena_ready=None):
@@ -13443,12 +13878,8 @@ class KVStore:
         """Restore a payload slice (CPU pinned or already GPU-staged) into `key`."""
         magic, P, layers, heads, dim, cid, ext = hdr
         L, H, D = self._geometry()
-        s_off = max(0, int(start_off or 0))
-        length_ok = (s_off + P == len(prefix_ids)) or (
-            s_off > 0 and s_off + P <= len(prefix_ids)
-        ) or (
-            backend_mode() == "lmcache" and 0 < P <= len(prefix_ids)
-        )
+        s_off = int(start_off or 0)
+        length_ok = self._valid_restore_length(s_off, P, len(prefix_ids))
         if magic == MAGIC3:
             if not length_ok:
                 raise ValueError("stored QKV3 KV does not match prefix length")
@@ -13494,7 +13925,8 @@ class KVStore:
                 arena_ready=arena_ready,
             )
         dev = self.arena.k[0].device
-        rows = self.arena.capacity_rows(key)[s_off : s_off + P].to(dev, non_blocking=True)
+        rows, skip = self._restore_rows(key, s_off, P)
+        rows = rows.to(dev, non_blocking=True)
         if pieces is None and cid in PIECE_TABLE_CODECS:
             head = payload[: min(n, 4 + 8 * 4096)]
             pieces = piece_table(head.cpu().numpy().tobytes())
@@ -13527,13 +13959,15 @@ class KVStore:
         kv = decode(t, g, cid, L, H, D, P, ext, pieces)
         if arena_ready is not None:
             t.cuda.current_stream().wait_event(arena_ready)
-        self._scatter(kv, rows)
+        self._scatter(kv[:, :, skip:], rows[skip:])
         return P
 
-    def _load_prefetched(self, key, prefix_ids, anchor, start_off: int = 0):
+    def _load_prefetched(self, key, prefix_ids, anchor, start_off: int = 0, *, cached=None):
         t = self.torch
         t0 = time.perf_counter()
-        payload, hdr, n, pieces, handle = self.prefetcher.take_payload(anchor)
+        payload, hdr, n, pieces, handle = (
+            self.prefetcher.take_payload(anchor) if cached is None else cached
+        )
         t1 = time.perf_counter()
         use_cuda_events = (
             getattr(self, "_rstream", None) is not None
@@ -13590,7 +14024,8 @@ class KVStore:
         self.prefetcher.release(handle, event)
         self.wait_s += t1 - t0
         self.copy_s += host_s
-        self.prefetched_documents += 1
+        if cached is None:
+            self.prefetched_documents += 1
         self.loaded_documents += 1
         self.loaded_lengths.append(P)
         self.loaded_tokens += P
@@ -13734,7 +14169,7 @@ class KVStore:
                 magic == MAGIC
                 and cid in GPU_ANS_CODECS
                 and (layers, heads, dim) == (L, H, D)
-                and (s_off + P <= len(prefix_ids))
+                and self._valid_restore_length(s_off, P, len(prefix_ids))
                 and pieces is not None
                 and n <= max_batch_bytes
             ):
@@ -13845,7 +14280,7 @@ class KVStore:
                     key, _, _, hdr, n, _, _ = sub_it[:7]
                     s_off = sub_it[7] if len(sub_it) > 7 else 0
                     P, cid_sub, (hi_bytes, lo_bytes) = hdr[1], hdr[5], hdr[6]
-                    rows.append(self.arena.capacity_rows(key)[s_off : s_off + P])
+                    rows.append(self._restore_rows(key, s_off, P)[0])
                     table.append((g_at + hi_bytes, hi_at, P, row_at, 1 if cid_sub == CODECS["bf16e8"] else 0))
                     g_at += _pad16(n)
                     hi_at += _pad16(lo_bytes)
@@ -13907,38 +14342,38 @@ class KVStore:
             self.loaded_tokens += hdr[1]
             self.loaded_bytes += n + HEADER_BYTES
 
+    def _record_direct_read(self, reason, size, seconds):
+        """Separate synchronous reads from time spent waiting for prefetch."""
+        stats = self.direct_read_stats.setdefault(reason, {"records": 0, "bytes": 0, "seconds": 0.0})
+        stats["records"] += 1
+        stats["bytes"] += size
+        stats["seconds"] += seconds
+        self.read_s += seconds
+
     def load_into(self, key, prefix_ids, anchor=None, shared_off: int = 0) -> int:
         """Copy a stored prefix KV into the key's arena rows; returns tokens restored."""
         sub_plan = getattr(self, "_anchor_sub_plan", {}).get(anchor) if anchor is not None else None
         if sub_plan and self.prefetcher is not None and anchor not in self._consumed:
-            self._consumed.add(anchor)
             covered_end = shared_off
             first_sub_s = min(
                 (s_tok for _sid, _qn, s_tok, e_tok in sub_plan if e_tok > shared_off),
                 default=shared_off,
             )
-            if first_sub_s > shared_off and self._ensure_segment_index():
+            if first_sub_s > shared_off:
                 gap_chain = self.resolve_segment_chain(
                     prefix_ids[:first_sub_s], after_tok=shared_off
                 )
-                for qname, s_tok, e_tok, _sz in gap_chain or ():
-                    t0 = time.perf_counter()
-                    buf = self._buffer(self.source.size(qname))
-                    size = self.source.read_into(qname, memoryview(buf.numpy()))
-                    hdr = parse_header(bytes(buf[:HEADER_BYTES].numpy()))
-                    t1 = time.perf_counter()
-                    P = self._restore(
-                        buf, hdr, size - HEADER_BYTES, key, prefix_ids[:e_tok], start_off=s_tok
+                if not gap_chain:
+                    raise ValueError("missing stored prefix before a prefetched segment")
+                take = getattr(self.prefetcher, "take_parents", None)
+                cached = take((item[0] for item in gap_chain), "prefix_gap") if take else None
+                for i, (qname, s_tok, e_tok, _sz) in enumerate(gap_chain):
+                    P = self._load_record(
+                        qname, key, prefix_ids[:e_tok], s_tok, "prefix_gap",
+                        cached=cached[i] if cached else None,
                     )
-                    if self.arena.k[0].device.type == "cuda" and _cuda_ready(self.torch):
-                        self.torch.cuda.synchronize(self.arena.k[0].device)
-                    self.read_s += t1 - t0
-                    self.copy_s += time.perf_counter() - t1
-                    self.loaded_documents += 1
-                    self.loaded_lengths.append(P)
-                    self.loaded_tokens += P
-                    self.loaded_bytes += size
                     covered_end = max(covered_end, s_tok + P)
+            self._consumed.add(anchor)
             for sid, _qname, s_tok, e_tok in sub_plan:
                 if e_tok <= shared_off:
                     self.prefetcher.claim(sid)
@@ -13957,6 +14392,14 @@ class KVStore:
             self._consumed.add(anchor)
             return self._load_prefetched(key, prefix_ids, anchor)
         t = self.torch
+        if self.prefetcher is None:
+            reason = "no_prefetcher"
+        elif anchor in self._consumed:
+            reason = "already_consumed"
+        elif anchor in self.prefetcher.claimed:
+            reason = "claimed"
+        else:
+            reason = "unplanned"
         if self.columnar_index is not None:
             khex = self.key_hex(prefix_ids)
             if self.columnar_index.has_key(khex):
@@ -13970,7 +14413,7 @@ class KVStore:
                     t.cuda.synchronize(dev)
                 dt = time.perf_counter() - t0
                 size = self.columnar_index.total_bytes(khex)
-                self.read_s += dt
+                self._record_direct_read("columnar", size, dt)
                 self.copy_s += 0.0
                 self.loaded_documents += 1
                 self.loaded_lengths.append(P)
@@ -13981,32 +14424,48 @@ class KVStore:
         if chain:
             covered_end = shared_off
             for qname, s_tok, e_tok, _sz in chain:
-                t0 = time.perf_counter()
-                buf = self._buffer(self.source.size(qname))
-                size = self.source.read_into(qname, memoryview(buf.numpy()))
-                hdr = parse_header(bytes(buf[:HEADER_BYTES].numpy()))
-                t1 = time.perf_counter()
-                P = self._restore(buf, hdr, size - HEADER_BYTES, key, prefix_ids[:e_tok], start_off=s_tok)
-                if self.arena.k[0].device.type == "cuda" and _cuda_ready(t):
-                    t.cuda.synchronize(self.arena.k[0].device)
-                self.read_s += t1 - t0
-                self.copy_s += time.perf_counter() - t1
-                self.loaded_documents += 1
-                self.loaded_lengths.append(P)
-                self.loaded_tokens += P
-                self.loaded_bytes += size
+                P = self._load_record(qname, key, prefix_ids[:e_tok], s_tok, reason)
                 covered_end = max(covered_end, s_tok + P)
             return covered_end
-        name = self.name(prefix_ids)
+        return self._load_record(self.name(prefix_ids), key, prefix_ids, 0, reason)
+
+    def _load_record(self, name, key, prefix_ids, start, reason, *, cached=None):
+        """Try a retained parent before falling back to a blocking device read."""
+        take = getattr(self.prefetcher, "take_parent", None)
+        if cached is None and take is not None:
+            cached = take(name, reason)
+        if cached is not None:
+            return self._load_prefetched(key, prefix_ids, None, start, cached=cached)
+        self._wait_direct_copy()
         t0 = time.perf_counter()
-        buf = self._buffer(self.source.size(name))
-        size = self.source.read_into(name, memoryview(buf.numpy()))
-        hdr = parse_header(bytes(buf[:HEADER_BYTES].numpy()))
-        t1 = time.perf_counter()
-        P = self._restore(buf, hdr, size - HEADER_BYTES, key, prefix_ids)
-        if self.arena.k[0].device.type == "cuda" and _cuda_ready(t):
-            t.cuda.synchronize(self.arena.k[0].device)
-        self.read_s += t1 - t0
+        expected = self.source.size(name)
+        pf = self.prefetcher
+        reserve = getattr(pf, "try_parent_slot", None)
+        slot = reserve(name, expected) if reserve is not None and reason == "prefix_gap" else None
+        buf = pf.slots[slot][:expected] if slot is not None else self._buffer(expected)
+        dev = self.arena.k[0].device
+        gpu = dev.type == "cuda" and _cuda_ready(self.torch)
+        try:
+            size = self.source.read_into(name, memoryview(buf.numpy()))
+            if size != expected and not isinstance(self.source, LMCacheSource):
+                raise IOError(f"Short KV record: expected {expected}, got {size}")
+            hdr = parse_header(bytes(buf[:HEADER_BYTES].numpy()))
+            t1 = time.perf_counter()
+            P = self._restore(buf, hdr, size - HEADER_BYTES, key, prefix_ids, start_off=start)
+            if gpu and getattr(self, "_direct_copy", None) is None:
+                self.torch.cuda.synchronize(dev)
+        except BaseException:
+            if slot is not None:
+                # A failing decoder may already have scheduled an asynchronous copy.
+                if gpu:
+                    self.torch.cuda.synchronize(dev)
+                pf.finish_parent_slot(name, slot, None, 0, None)
+            raise
+        if slot is not None:
+            event = getattr(self, "_direct_copy", None)
+            pf.finish_parent_slot(name, slot, hdr, size - HEADER_BYTES, event)
+            self._direct_copy = None
+        self._record_direct_read(reason, size, t1 - t0)
         self.copy_s += time.perf_counter() - t1
         self.loaded_documents += 1
         self.loaded_lengths.append(P)
@@ -14042,6 +14501,7 @@ class KVStore:
         self.s3_upload_s += float(snap["s3_upload_s"])
 
     def close(self) -> None:
+        self._wait_direct_copy()
         self.flush_dumps()
         if self.prefetcher is not None:
             self.prefetcher.close()
@@ -14582,6 +15042,7 @@ class KVStore:
         }
 
     def write_stats(self, label, fresh_tokens):
+        self._wait_direct_copy()
         if async_dump_detach():
             dump_flush_wait_s = 0.0
         else:
@@ -14651,8 +15112,8 @@ class KVStore:
         if p is not None and self.load_dir is not None:
             save_rate(
                 self.load_dir,
-                self.loaded_tokens,
-                self.loaded_bytes,
+                p.read_tokens,
+                sum(n for _, _, n in p.tier_span.values()),
                 p.read_s / max(len(p.threads), 1),
             )
         if self.source is not None:
@@ -14685,6 +15146,7 @@ class KVStore:
         path = _env("QUAIL_KV_STATS")
         rec = dict(
             label=label,
+            calibration=calibration_evidence(),
             fresh_tokens=int(fresh_tokens),
             loaded_documents=self.loaded_documents,
             loaded_tokens=self.loaded_tokens,
@@ -14707,6 +15169,8 @@ class KVStore:
             dump=self.dump_to,
             wait_s=self.wait_s,
             prefetched_documents=self.prefetched_documents,
+            direct_reads=self.direct_read_stats,
+            parent_reuse=dict(getattr(p, "parent_reuse", {})),
             split=getattr(self, "split", None),
             prediction=getattr(self, "prediction", None),
             stage_wall_s=getattr(self, "stage_wall_s", None),

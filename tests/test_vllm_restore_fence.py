@@ -161,6 +161,7 @@ def test_common_policy_defaults_are_not_shared_mutable_state(monkeypatch):
     policy = primary_policy_env()
     for k, value in policy.items():
         monkeypatch.setenv(k, value)
+    assert policy["LORE_KV_REUSE_PARENTS"] == "1"
     policy["LORE_KV_SELECTOR"] = "batch_static"
     assert primary_policy_manifest()["settings"]["LORE_KV_SELECTOR"] == "native"
     assert kv_policy.selector() == "native"
@@ -300,3 +301,107 @@ def test_invalid_slot_bounds_fail_before_gpu_submission(monkeypatch, first):
     item = c._LoadSpec(1, 0, 16, torch.arange(first, first + 16))
     with pytest.raises(ValueError, match="outside registered KV cache"):
         conn._restore_items(c.LOREConnectorMetadata(loads=[item]), None, None)
+
+
+def _partial_chain(monkeypatch):
+    import threading
+
+    pytest.importorskip("vllm")
+    import lore.vllm.connector as c
+
+    monkeypatch.setenv("LORE_KV_NAIVE_OVERLAP", "0")
+    claims = []
+    pf = SimpleNamespace(
+        cv=threading.Condition(), closed=False, error=None,
+        ready={1: object()}, uploaded={}, reading={2}, _uploading=0,
+        read_bytes=0, last_ready_at=None, claim=claims.append,
+    )
+    hub = SimpleNamespace(
+        prefetcher=pf, anchor_pf={1: pf, 2: pf}, dbg_meta_calls=0, dbg_empty_steps=0,
+        dbg_recomp_steps=0, fallback_documents=0, idle_fallback_documents=0,
+        idle_io_wait_s=0.0, idle_io_waits=0, idle_io_progress=0,
+    )
+    monkeypatch.setattr(c, "_HUB", hub)
+    conn = object.__new__(c.LOREKVConnectorV1)
+    conn._sync_epoch = lambda: None
+    conn._promote_pending = lambda scheduled: None
+    conn._dispatched = set()
+    conn._promotable = {}
+    conn._active_recomputes = set()
+    conn._active_loads = {1: "doc", 2: "doc"}
+    conn._pending_wave = {}
+    conn._dump_reqs = {}
+    conn._consecutive_empty_steps = 0
+    conn._idle_read_progress = None
+    conn._decided = {"doc": ("load", 2, 32)}
+    step = SimpleNamespace(
+        num_scheduled_tokens={}, finished_req_ids=set(), scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=[]), total_num_scheduled_tokens=0,
+    )
+    return conn, step, hub, pf, claims
+
+
+@pytest.mark.parametrize("progress", ["bytes", "completion", "none"])
+def test_empty_scheduler_steps_only_abandon_a_stalled_chain(monkeypatch, progress):
+    conn, step, hub, pf, claims = _partial_chain(monkeypatch)
+    waits = []
+
+    def wait(predicate, timeout):
+        assert not predicate()
+        waits.append(timeout)
+        return False
+
+    monkeypatch.setattr(pf.cv, "wait_for", wait)
+    for i in range(1, 65):
+        if i == 50:
+            if progress == "bytes":
+                pf.read_bytes = 128
+            elif progress == "completion":
+                pf.last_ready_at = 1.25
+        conn.build_connector_meta(step)
+        if i < 64:
+            assert not claims
+    assert waits and max(waits) <= 0.005
+    if progress != "none":
+        assert not claims and hub.idle_io_progress == 1
+        for _ in range(49):
+            conn.build_connector_meta(step)
+        assert not claims
+        conn.build_connector_meta(step)
+    assert claims == [1, 2]
+    assert conn._decided["doc"] == ("recompute",)
+    assert hub.idle_fallback_documents == hub.fallback_documents == 1
+
+
+def test_stalled_load_all_cannot_be_timed_as_recompute(monkeypatch):
+    conn, step, hub, pf, claims = _partial_chain(monkeypatch)
+    monkeypatch.setenv("LORE_KV_OVERLAP", "all")
+    monkeypatch.setattr(pf.cv, "wait_for", lambda predicate, timeout: False)
+    conn._consecutive_empty_steps = 63
+    with pytest.raises(RuntimeError, match="Load All stalled"):
+        conn.build_connector_meta(step)
+    assert not claims and hub.fallback_documents == hub.idle_fallback_documents == 0
+    assert conn._decided["doc"] == ("load", 2, 32)
+
+
+def test_idle_observation_never_delays_ready_or_scheduled_work(monkeypatch):
+    conn, step, hub, pf, claims = _partial_chain(monkeypatch)
+    conn._consecutive_empty_steps = 62
+    pf.uploaded[2] = object()
+    conn.build_connector_meta(step)
+    assert not hub.idle_io_waits
+    pf.uploaded.clear()
+    step.num_scheduled_tokens = {"other": 16}
+    step.total_num_scheduled_tokens = 16
+    conn.build_connector_meta(step)
+    assert not claims and not hub.idle_io_waits
+    assert conn._consecutive_empty_steps == 0 and conn._idle_read_progress is None
+
+
+def test_idle_read_error_reaches_scheduler(monkeypatch):
+    conn, step, _, pf, claims = _partial_chain(monkeypatch)
+    pf.error = OSError("read failed")
+    conn._consecutive_empty_steps = 7
+    with pytest.raises(OSError, match="read failed"):
+        conn.build_connector_meta(step)
+    assert not claims

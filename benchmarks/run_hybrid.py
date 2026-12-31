@@ -664,6 +664,13 @@ def run(args):
             or record["rate"] != json.loads((args.store / ".rate.json").read_text())
         ):
             raise ValueError("Store was prepared for a different profiling environment")
+    if args.mode == "lore":
+        os.environ.update(
+            LORE_KV_MEASURED_PROFILE=str((args.out / "profile.json").resolve()),
+            LORE_KV_RUN_FINGERPRINT=run_id,
+            LORE_KV_SSD_PROFILE=str((args.store / ".rate.json").resolve()),
+            LORE_KV_RATE_SHA256=digest(record["rate"]),
+        )
     if args.overlap_rounds:
         from lore.core.kv_overlap import MODES
 
