@@ -10,12 +10,32 @@ import re
 import struct
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Sequence
 
 import numpy as np
 
 _PACK_16I = struct.Struct("<16i").pack
 _TRIE_MISSING = object()
+
+
+def _prefill_admission_cap(pf, primaries, chosen):
+    """Translate Quail's EOQ pass bound to the public vLLM admission boundary."""
+    fresh = sorted(
+        (end - start, kv_store.incremental_prefill_seconds(end, start))
+        for i, (_, _, _, end, _, start, _) in enumerate(primaries)
+        if i not in chosen and end > start
+    )
+    if not fresh:
+        return 0
+    seconds = pf.safe_buffer_seconds(recompute_s=sum(s for _, s in fresh))
+    top = fresh[int(0.75 * len(fresh)):]
+    per_token = sum(s for _, s in top) / sum(n for n, _ in top)
+    if not math.isfinite(seconds) or per_token <= 0:
+        return 0
+    p90 = fresh[int(0.90 * len(fresh))][0]
+    return kv_store.analytical_pass_cap(
+        seconds, per_token, knee_rows=max(kv_store.knee_tokens(), p90)
+    )
 
 
 class _LazyBlockTrieNode:
@@ -198,6 +218,19 @@ class _LoadSpec:
     segments: tuple[tuple[int, int, int], ...] = ()
 
 
+def _restore_blocks(ids, start, end, block_size, *, full_table):
+    """Translate the external interval into whole, distinct destination pages."""
+    if start < 0 or end <= start or start % block_size or end % block_size:
+        raise ValueError(f"Invalid LORE page interval [{start}, {end})")
+    first = start // block_size if full_table else 0
+    count = (end - start) // block_size
+    pages = ids[first:first + count]
+    if (len(pages) != count or len(set(pages)) != count or min(pages) < 0
+            or (first and not set(pages).isdisjoint(ids[:first]))):
+        raise ValueError(f"Invalid LORE page mapping for [{start}, {end})")
+    return pages
+
+
 @dataclass
 class _DumpSpec:
     """One offline KV materialization scheduled after the current forward step."""
@@ -269,6 +302,7 @@ class _ConnectorHub:
         self.layer_name_to_idx: dict[str, int] = {}
         self.qcol_index: Any | None = None
         self.layer_ptrs: torch.Tensor | None = None
+        self.slot_capacity: int | None = None
         self.kv_strides: tuple[int, int, int, int] | None = None
         self.prefetcher = None
         self.source = None
@@ -288,6 +322,7 @@ class _ConnectorHub:
         self.loaded_documents = 0
         self.loaded_tokens = 0
         self.loaded_bytes = 0
+        self.payload_codecs = {}
         self.dumped_documents = 0
         self.dumped_bytes = 0
         self.dump_s = 0.0
@@ -310,6 +345,8 @@ class _ConnectorHub:
         self.dbg_wait_ready_s = 0.0
         self.dbg_decode_s = 0.0
         self.dbg_scatter_s = 0.0
+        self.restore_waves = self.max_wave_segments = self.prefence_segments = 0
+        self.pacing_deferrals = 0
         self.dbg_meta_calls = 0
         self.dbg_match_calls = 0
         self.dbg_empty_steps = 0
@@ -319,7 +356,6 @@ class _ConnectorHub:
         self.trace_restore_wall: list[tuple[float, float]] = []
 
     def configure_worker(self, kv_caches: dict[str, torch.Tensor], block_size: int):
-        os.environ.setdefault("QUAIL_KV_UPLOAD_GB", "0")
         os.environ.setdefault("QUAIL_KV_CLOSE_EMPTY_CACHE", "0")
         if not kv_caches:
             return
@@ -330,6 +366,8 @@ class _ConnectorHub:
 
         sorted_kv = sorted(kv_caches.items(), key=_layer_order)
         ordered = [tensor for _, tensor in sorted_kv]
+        for tensor in ordered:
+            kv_store.validate_bf16_kv(tensor.dtype, kv_store.codec())
         self.layer_caches = ordered
         self.layer_name_to_idx = {name: idx for idx, (name, _) in enumerate(sorted_kv)}
         first = ordered[0]
@@ -337,11 +375,14 @@ class _ConnectorHub:
         self.layers = len(ordered)
         self.dtype = str(first.dtype).replace("torch.", "")
         self.elem_bytes = int(first.element_size())
+        self.slot_capacity = None
         if first.ndim == 4:
+            self.slot_capacity = int(first.shape[0]) * block_size
             # [num_blocks, num_kv_heads, block_size, 2 * head_size]
             self.heads = int(first.shape[1])
             self.dim = int(first.shape[3]) // 2
         elif first.ndim == 5 and first.shape[0] == 2:
+            self.slot_capacity = int(first.shape[1]) * block_size
             if int(first.shape[2]) == block_size:
                 self.heads = int(first.shape[3])
             else:
@@ -556,6 +597,7 @@ class _ConnectorHub:
         self.loaded_documents = 0
         self.loaded_tokens = 0
         self.loaded_bytes = 0
+        self.payload_codecs = {}
         self.dumped_documents = 0
         self.dumped_bytes = 0
         self.dump_s = 0.0
@@ -577,6 +619,8 @@ class _ConnectorHub:
         self.dbg_wait_ready_s = 0.0
         self.dbg_decode_s = 0.0
         self.dbg_scatter_s = 0.0
+        self.restore_waves = self.max_wave_segments = self.prefence_segments = 0
+        self.pacing_deferrals = 0
         self.dbg_meta_calls = 0
         self.dbg_match_calls = 0
         self.dbg_empty_steps = 0
@@ -687,6 +731,7 @@ class _ConnectorHub:
                 s3_upload_s=self.s3_upload_s,
                 write_through_s3=kv_store.write_through_s3_url(),
                 codec="bf16" if self.mode == "lmcache" else kv_store.codec(),
+                payload_codecs=dict(self.payload_codecs),
                 store=out_store,
                 wait_s=self.wait_s + self.dbg_wait_ready_s,
                 prefetch_read_s=pf_read_s,
@@ -694,6 +739,10 @@ class _ConnectorHub:
                 uploaded_documents=uploaded_documents,
                 fallback_documents=self.fallback_documents,
                 wave_plans=self.wave_plans,
+                restore_waves=self.restore_waves,
+                max_wave_segments=self.max_wave_segments,
+                prefence_segments=self.prefence_segments,
+                pacing_deferrals=self.pacing_deferrals,
                 resident_skips=self.resident_skips,
                 redundant_loads=self.redundant_loads,
                 tier_bytes=tier_bytes,
@@ -1105,7 +1154,6 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         kv_cache_config: KVCacheConfig,
     ) -> None:
         super().__init__(vllm_config, role, kv_cache_config)
-        os.environ.setdefault("QUAIL_KV_UPLOAD_GB", "0")
         os.environ.setdefault("QUAIL_KV_CLOSE_EMPTY_CACHE", "0")
         _HUB.mode = self.connector_mode
         self._block_size = int(vllm_config.cache_config.block_size)
@@ -1123,10 +1171,14 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         self._decided: dict[str, tuple[Any, ...]] = {}
         self._alloc_loads: dict[str, tuple[int, int, int, tuple[tuple[int, int, int], ...]]] = {}
         self._req_load_segs: dict[str, tuple[tuple[int, int, int], ...]] = {}
+        # File offsets in _req_load_segs never include APC hits or virtual
+        # tree edges. Those only limit the work priced by the scheduler.
+        self._req_priced_start: dict[str, int] = {}
         self._req_load_stores: dict[str, tuple[str, ...]] = {}
         self._req_prereq: dict[str, str | None] = {}
         self._req_enc_s: dict[int, float] = {}
         self._anchor_group_reqs: dict[int, int] = {}
+        self._anchor_suffix: dict[int, int] = {}
         self._anchor_gen_toks: dict[int, int] = {}
         self._req_store_name: dict[str, str] = {}
         self._hbm_resident_stores: set[str] = set()
@@ -1139,7 +1191,11 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         self._active_recomputes: set[str] = set()
         self._active_loads: dict[int, str] = {}
         self._recompute_prefix_end: dict[str, int] = {}
+        self._promotable: dict[str, tuple[str, int, float, int]] = {}
+        self._next_rebalance = 0.0
         self._live_running_ids: set[str] = set()
+        self._pass_cap = self._step_prefill = 0
+        self._pending_prefill: dict[str, int] = {}
         self._step_admitted: int = 0
         self._consecutive_empty_steps: int = 0
         self._seen_epoch = -1
@@ -1168,10 +1224,12 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         self._decided.clear()
         self._alloc_loads.clear()
         self._req_load_segs = {}
+        self._req_priced_start = {}
         self._req_load_stores = {}
         self._req_prereq = {}
         self._req_enc_s.clear()
         self._anchor_group_reqs = {}
+        self._anchor_suffix = {}
         self._anchor_gen_toks = {}
         self._req_store_name.clear()
         self._hbm_resident_stores.clear()
@@ -1182,8 +1240,11 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         self._active_recomputes.clear()
         self._active_loads.clear()
         self._recompute_prefix_end.clear()
+        self._promotable = {}
+        self._next_rebalance = 0.0
         self._live_running_ids.clear()
-        self._step_admitted = 0
+        self._step_admitted = self._pass_cap = self._step_prefill = 0
+        self._pending_prefill = {}
         self._consecutive_empty_steps = 0
 
     def _sync_epoch(self) -> None:
@@ -1524,6 +1585,18 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
 
         kind = state[0]
         if kind == "recompute":
+            # Pace *new* work only. vLLM owns chunking and previously admitted
+            # requests. Always allow the first prefix, even if larger than the cap.
+            cap = getattr(self, "_pass_cap", 0)
+            if cap and self._active_loads:
+                end = self._recompute_prefix_end.get(req_id, 0)
+                cost = max(0, end - num_computed_tokens)
+                if cost and self._step_prefill and self._step_prefill + cost > cap:
+                    _HUB.pacing_deferrals += 1
+                    return None, False
+                self._pending_prefill[req_id] = cost
+            # vLLM may admit this request immediately after we return.
+            getattr(self, "_promotable", {}).pop(req_id, None)
             st_name = self._req_store_name.get(req_id)
             if st_name:
                 self._hbm_resident_stores.add(st_name)
@@ -1555,7 +1628,7 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                 return None, False
         load_segs = req_load_segs.get(req_id) or ((anchor, 0, aligned_tokens),)
         seg_anchors = [s[0] for s in load_segs]
-        first_seg_start = load_segs[0][1]
+        first_seg_start = self._req_priced_start.get(req_id, load_segs[0][1])
         if any(a_s not in self._active_loads for a_s in seg_anchors):
             # Already dispatched/consumed (e.g., request later preempted or chunked).
             for a_s in seg_anchors:
@@ -1592,7 +1665,9 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
             or self._step_admitted > 0
         )
         naive_overlap = lore_env("QUAIL_KV_NAIVE_OVERLAP", "0") == "1"
-        if all((a_s in pf.ready or a_s in pf.uploaded) for a_s in seg_anchors):
+        ready_request = all(a in pf.ready or a in pf.uploaded for a in seg_anchors)
+        if ready_request and (gpu_busy_now or naive_overlap or self.connector_mode != "lore"
+                              or not getattr(pf, "reading", None) or pf.full()):
             return aligned_tokens - num_computed_tokens, False
 
         if (gpu_busy_now and not naive_overlap) or (naive_overlap and self._alloc_loads):
@@ -1602,9 +1677,9 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         # 1-doc trickle from a slow tier, evaluate batch slow-tier demotion first
         # so unstarted/stalled S3 tails demote cleanly onto the idle GPU.
         if (
-            self.connector_mode == "lore"
+            not ready_request and self.connector_mode == "lore"
             and kv_store.fallback_enabled()
-            and pf.slower_than_planned(settle_s=0.35)
+            and pf.slower_than_planned()
         ):
             unready_q = [
                 anc
@@ -1669,7 +1744,7 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                         return 0, False
                     return None, False
 
-        if any(
+        if not ready_request and any(
             all(
                 (a_s in pf.ready or a_s in pf.uploaded)
                 for a_s, _, _ in (getattr(self, "_req_load_segs", {}).get(r_cand) or ((anc_c, 0, 0),))
@@ -1686,31 +1761,36 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         waiting_anchors = [
             anc for anc in self._active_loads if _HUB.anchor_pf.get(anc) is pf
         ]
-        grp_map = getattr(self, "_anchor_group_reqs", {})
-        avg_grp = (
-            max(
-                1.0,
-                sum(int(grp_map.get(a, 1)) for a in waiting_anchors)
-                / float(len(waiting_anchors)),
-            )
-            if waiting_anchors
-            else 1.0
-        )
-        coal_target = (
-            1
-            if naive_overlap
-            else (
-                max(1, min(len(waiting_anchors), int(math.ceil(64.0 / avg_grp))))
-                if waiting_anchors
-                else 1
-            )
-        )
+        coal_target, wait_limit = 1, 0.0
+        if not naive_overlap and self.connector_mode == "lore" and waiting_anchors:
+            # Estimate the suffix work exposed by one ready leader. Followers
+            # can use the same prefix only after the engine registers its pages.
+            suffixes = getattr(self, "_anchor_suffix", {})
+            groups = getattr(self, "_anchor_group_reqs", {})
+            leaders = {self._active_loads[a] for a in waiting_anchors}
+            planned = [self._decided[r] for r in leaders if self._decided.get(r, (None,))[0] == "load"]
+            if planned:
+                mean_prefix = sum(d[2] for d in planned) / len(planned)
+                suffix = max(1, math.ceil(sum(
+                    suffixes.get(d[1], 1) * groups.get(d[1], 1) for d in planned
+                ) / len(planned)))
+                target, hold_idle = kv_store.suffix_coalescing(
+                    pf, mean_prefix, suffix, len(planned)
+                )
+                if (target > suffix and (hold_idle or getattr(pf, "reading", None))
+                        and not pf.full()):
+                    coal_target = min(len(planned), math.ceil(target / suffix))
+                    staged = (kv_store.document_suffix_seconds(mean_prefix, suffix)
+                              if kv_store.prefill_coefficients() is not None else 0.0)
+                    wait_limit = kv_store.suffix_wait_s(pf, staged_gpu_s=staged)
+                    if not hold_idle:
+                        wait_limit = min(wait_limit, 0.35 * (kv_store.pass_host_s() or 0.0))
         t_w0 = time.perf_counter()
         ready_now = pf.wait_ready(
             waiting_anchors or seg_anchors,
             block=True,
             min_ready=max(coal_target, len(seg_anchors)),
-            coalesce_s=0.004 if coal_target > 1 else 0.0,
+            coalesce_s=wait_limit if coal_target > 1 else 0.0,
         )
         _HUB.dbg_wait_ready_s += time.perf_counter() - t_w0
         if all((a_s in ready_now or a_s in pf.ready or a_s in pf.uploaded) for a_s in seg_anchors):
@@ -1734,11 +1814,15 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         del blocks
         self._step_admitted += 1
         req_id = request.request_id
+        if getattr(self, "_pending_prefill", None):
+            self._step_prefill += self._pending_prefill.pop(req_id, 0)
         state = self._decided.get(req_id)
         if num_external_tokens > 0 and state is not None and state[0] == "load":
             _, anchor, aligned_tokens = state
-            start_token = max(0, aligned_tokens - int(num_external_tokens))
-            load_segs = getattr(self, "_req_load_segs", {}).get(req_id) or ((anchor, start_token, aligned_tokens),)
+            start_token = aligned_tokens - int(num_external_tokens)
+            if start_token < 0:
+                raise ValueError("External KV allocation exceeds the matched prefix")
+            load_segs = getattr(self, "_req_load_segs", {}).get(req_id) or ((anchor, 0, aligned_tokens),)
             self._alloc_loads[req_id] = (anchor, start_token, aligned_tokens, load_segs)
             # vLLM allocate_slots(delay_cache_blocks=False) already registered
             # the restored blocks in BlockPool APC, so sibling join/tree followers
@@ -1753,9 +1837,13 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
     def _plan_pending_wave(self) -> None:
         if not self._pending_wave:
             return
+        # As in Quail, a required calibration cannot silently degrade to load-all.
+        if self.connector_mode == "lore" and kv_store.plan_mode() != "all":
+            kv_store.require_profile()
         wave = dict(self._pending_wave)
         self._pending_wave.clear()
         primaries: list[tuple[str, str, int, int, int, int, float]] = []
+        payload_origins: list[int] = []
         primary_sfx_s: list[float] = []
         primary_req_cnt: list[int] = []
         primary_foll_toks: list[int] = []
@@ -1769,7 +1857,6 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         plan_sfx = kv_store.plan_suffix()
         is_cal = self.connector_mode == "lore" and kv_store.calibrated()
         use_tree_plan = kv_store.tree_plan_enabled()
-        has_multi_seg_chain = False
 
         for req_id, (prompt_ids, computed, rem_chain, mm_spans, gen_toks) in wave.items():
             g_tok = int(gen_toks)
@@ -1782,8 +1869,6 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                 if (is_cal and plan_sfx)
                 else 0.0
             )
-            if len(rem_chain) > 1 or rem_chain[0][1] > 0:
-                has_multi_seg_chain = True
             p_chain: list[int] = []
             prev_pidx: int | None = None
             for seg_pos, (seg_qkey, seg_start, seg_stored_p, seg_end, seg_bytes) in enumerate(rem_chain):
@@ -1792,6 +1877,9 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                 if p_idx is None:
                     p_idx = len(primaries)
                     seen_names[seg_qkey] = p_idx
+                    # Store the on-disk origin before discounting local hits.
+                    # An inferred parent can later change primaries[i][5].
+                    payload_origins.append(int(seg_start))
                     eff_start = max(int(computed), int(seg_start))
                     enc_saved_s = kv_store.spans_encoder_seconds(
                         mm_spans, covered_until=seg_end, already_computed=eff_start
@@ -1933,342 +2021,50 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
             default_tier = next(iter(eff_models))
             assignment: dict[int, str] = {}
 
-            # Exact O(N) vLLM V1 wave makespan solver across k = 0..|eligible|
-            # along Proposition-1 pi* order (plus k = N 1-wave full load), accounting
-            # for discrete 256-sequence scheduler waves (`max_num_seqs = 256`) and
-            # join partner fanout (`primary_req_cnt`):
-            #   - k = 0 (pure recompute): sum(p_i + q_i) + waves(R_all) * w_step
-            #   - 0 < k < N (2-stage overlapped split):
-            #       Stage 1 runs recomputes bar_S overlapped with background I(S);
-            #       Stage 2 runs restore + suffix + decode of S after Stage 1 drains:
-            #       host_pf_s + max(W1(bar_S), I(S)) + W2(S) + pass_wave_s
-            #   - k = N (unsplit full load):
-            #       All N primaries load & restore in waves(R_all) continuous batches.
-            max_seqs_wave = 256
-            tot_reqs = max(1, sum(primary_req_cnt))
-            avg_reqs_per_prim = tot_reqs / float(max(1, n_prim))
-            d_ar_s = (
-                max(0, max_gen_wave - 1) * kv_store.decode_step_s()
-                if plan_sfx
-                else 0.0
-            )
-            pass_wave_s = max(0.012, kv_store.wave_setup_s())
-            per_wave_tail_s = d_ar_s + pass_wave_s
-            host_pf_s = (
-                kv_store.wave_setup_s()
-                if (_HUB.prefetcher is None or _HUB.prefetcher.closed)
-                else 0.0
-            )
-            waves_all = max(1, (tot_reqs + max_seqs_wave - 1) // max_seqs_wave)
-
-            def _item_tier_options(idx_item: int) -> list[str]:
-                t0 = (
-                    tiers.get(idx_item)
-                    if (tiers and tiers.get(idx_item) in eff_models)
-                    else default_tier
-                )
-                if t0 != "ssd" or len(eff_models) <= 1:
-                    return [t0]
-                sz_item = primaries[idx_item][4]
-                if sz_item < (32 << 20):
-                    return [t0]
-                return [t0] + [u for u in eff_models if u != t0]
-
-            def _tier_io_makespan(
-                t_name: str, cs_val: float, tb_val: int, chunks_val: int, max_b: int
-            ) -> float:
-                if tb_val <= 0:
-                    return 0.0
-                m_t = eff_models[t_name]
-                conns_t = max(1, int(m_t["connections"]))
-                reader_cap = (
-                    (16 if (m_t.get("slab_coalesced") and max_b >= (64 << 20)) else 64)
-                    if conns_t > 1
-                    else 1
-                )
-                k_eff = min(conns_t, reader_cap, max(1, chunks_val))
-                alpha_t = float(m_t["alpha_s"])
-                agg_s = alpha_t + max(
-                    cs_val / k_eff,
-                    tb_val / max(1.0, float(m_t["agg_Bps"])),
-                )
-                if conns_t > 1:
-                    alpha_p95 = max(alpha_t, float(m_t.get("alpha_p95_s", alpha_t)))
-                    chunk_b = max(1, int(m_t.get("chunk", 8 << 20)))
-                    single_floor = alpha_p95 + min(max_b, chunk_b) / max(
-                        1.0, float(m_t["conn_Bps"])
-                    )
-                    return max(agg_s, single_floor)
-                return agg_s
-
-            def _roi_key(idx_item: int) -> tuple[float, int]:
-                saved = p_costs[idx_item] - g_costs[idx_item]
-                sz_i = primaries[idx_item][4]
-                fastest_io = min(
-                    kv_store.tier_read_seconds(eff_models[t_opt], sz_i)
-                    for t_opt in _item_tier_options(idx_item)
-                )
-                return (-(saved / max(fastest_io, 1e-9)), -lengths[idx_item])
-
-            # When QUAIL_KV_TREE_PLAN is enabled (§5.3), build the 16-token
-            # prefix tree across eligible primaries and order them by exact
-            # Tree-DP priority `pi_tree` (ancestors before descendants) so vLLM
-            # APC deduplicates shared prefix blocks automatically.
-            prim_depth: dict[int, int] = {}
-            sorted_elig: list[int]
-            elig_set_local = set(eligible)
-            has_wave_tree = any(
-                (idx_e in prim_parent and prim_parent[idx_e] in elig_set_local)
-                for idx_e in eligible
-            )
-            if (use_tree_plan or has_multi_seg_chain) and len(eligible) > 1 and has_wave_tree:
-                if True:
-                    from lore.core.kv_branch_store import (
-                        solve_tree_lagrangian,
-                    )
-
-                    elig_list = list(eligible)
-                    e_pos = {idx_e: pos for pos, idx_e in enumerate(elig_list)}
-                    loc_parents = [
-                        e_pos.get(prim_parent[idx_e])
-                        if idx_e in prim_parent
-                        else None
-                        for idx_e in elig_list
-                    ]
-                    loc_deltas = [p_costs[idx_e] - g_costs[idx_e] for idx_e in elig_list]
-                    loc_io = [
-                        max(
-                            1,
-                            int(
-                                round(
-                                    min(
-                                        kv_store.tier_read_seconds(
-                                            eff_models[t_opt], primaries[idx_e][4]
-                                        )
-                                        for t_opt in _item_tier_options(idx_e)
-                                    )
-                                    * 1e9
-                                )
-                            ),
-                        )
-                        for idx_e in elig_list
-                    ]
-                    _, pi_tree_vals, tree_bundles = solve_tree_lagrangian(
-                        loc_parents, loc_deltas, loc_io
-                    )
-                    sorted_elig = [
-                        elig_list[pos]
-                        for b in tree_bundles
-                        for pos in b.node_ids
-                    ]
-                    for idx_e in elig_list:
-                        d = 0
-                        cur = prim_parent.get(idx_e)
-                        while cur is not None and d <= len(elig_list):
-                            d += 1
-                            cur = prim_parent.get(cur)
-                        prim_depth[idx_e] = d
-            else:
-                sorted_elig = sorted(
-                    (i for i in eligible if p_costs[i] > g_costs[i]),
-                    key=_roi_key,
-                )
-
-            total_p_q = float(getattr(self, "_unmatched_wave_gpu_s", 0.0)) + sum(
-                p_costs[i] + primary_sfx_s[i] for i in range(n_prim)
-            )
-            unmatched_wave_s = float(getattr(self, "_unmatched_wave_gpu_s", 0.0))
-            self._unmatched_wave_gpu_s = 0.0
-            makespan_rec = total_p_q + waves_all * per_wave_tail_s
-
-            best_k = 0
-            best_split_ms = makespan_rec
-            best_assign: dict[int, str] = {}
-
-            cs_acc = dict.fromkeys(eff_models, 0.0)
-            tb_acc = dict.fromkeys(eff_models, 0)
-            ch_acc = dict.fromkeys(eff_models, 0)
-            mb_acc = dict.fromkeys(eff_models, 0)
-            cur_assign: dict[int, str] = {}
-            rem_w1 = total_p_q
-            acc_w2 = 0.0
-            reqs_load_acc = 0
-
-            for k_step, idx_item in enumerate(sorted_elig, start=1):
-                sz_i = primaries[idx_item][4]
-                rem_w1 -= p_costs[idx_item] + primary_sfx_s[idx_item]
-                acc_w2 += g_costs[idx_item] + primary_sfx_s[idx_item]
-                reqs_load_acc += primary_req_cnt[idx_item]
-
-                opts = _item_tier_options(idx_item)
-                best_t_choice = None
-                orig_t = opts[0]
-                for t_cand in opts:
-                    m_c = eff_models[t_cand]
-                    c_sz = max(1, int(m_c.get("chunk", 8 << 20)))
-                    u_c = max(1, (sz_i + c_sz - 1) // c_sz) if int(m_c["connections"]) > 1 else 1
-                    cs_c = cs_acc[t_cand] + kv_store.read_seconds(m_c, sz_i)
-                    tb_c = tb_acc[t_cand] + sz_i
-                    ch_c = ch_acc[t_cand] + u_c
-                    mb_c = max(mb_acc[t_cand], sz_i)
-                    io_c = max(
-                        [_tier_io_makespan(t_cand, cs_c, tb_c, ch_c, mb_c)]
-                        + [
-                            _tier_io_makespan(
-                                u_t, cs_acc[u_t], tb_acc[u_t], ch_acc[u_t], mb_acc[u_t]
-                            )
-                            for u_t in eff_models
-                            if u_t != t_cand
-                        ]
-                    )
-                    spill_pen = (
-                        float(m_c.get("alpha_s", 0.025))
-                        if (orig_t == "ssd" and t_cand != "ssd")
-                        else 0.0
-                    )
-                    if best_t_choice is None or io_c + spill_pen < best_t_choice[0]:
-                        best_t_choice = (io_c, t_cand, cs_c, tb_c, ch_c, mb_c)
-
-                assert best_t_choice is not None
-                io_k, t_pick, cs_pick, tb_pick, ch_pick, mb_pick = best_t_choice
-                cs_acc[t_pick] = cs_pick
-                tb_acc[t_pick] = tb_pick
-                ch_acc[t_pick] = ch_pick
-                mb_acc[t_pick] = mb_pick
-                cur_assign[idx_item] = t_pick
-
-                if k_step < n_prim:
-                    reqs_rec_rem = max(1, tot_reqs - reqs_load_acc)
-                    waves_w1 = max(1, (reqs_rec_rem + max_seqs_wave - 1) // max_seqs_wave)
-                    waves_w2 = max(1, (reqs_load_acc + max_seqs_wave - 1) // max_seqs_wave)
-                    w1_s = rem_w1 + waves_w1 * per_wave_tail_s
-                    w2_s = acc_w2 + waves_w2 * per_wave_tail_s + pass_wave_s
-                    cand_ms = host_pf_s + max(w1_s, io_k) + w2_s
-                    if cand_ms < best_split_ms - 1e-12:
-                        best_split_ms = cand_ms
-                        best_k = k_step
-                        best_assign = dict(cur_assign)
-
-            # Evaluate unsplit full load (`k = n_prim`, continuous batching across waves_all)
-            cs_all = dict.fromkeys(eff_models, 0.0)
-            tb_all = dict.fromkeys(eff_models, 0)
-            ch_all = dict.fromkeys(eff_models, 0)
-            mb_all = dict.fromkeys(eff_models, 0)
-            cnt_all = dict.fromkeys(eff_models, 0)
-            all_assign: dict[int, str] = {}
-            for i in range(n_prim):
-                t_i = (
-                    tiers.get(i)
-                    if (tiers and tiers.get(i) in eff_models)
-                    else default_tier
-                )
-                m_i = eff_models[t_i]
-                sz_i = primaries[i][4]
-                c_sz = max(1, int(m_i.get("chunk", 8 << 20)))
-                u_i = max(1, (sz_i + c_sz - 1) // c_sz) if int(m_i["connections"]) > 1 else 1
-                cs_all[t_i] += kv_store.read_seconds(m_i, sz_i)
-                tb_all[t_i] += sz_i
-                ch_all[t_i] += u_i
-                mb_all[t_i] = max(mb_all[t_i], sz_i)
-                cnt_all[t_i] += 1
-                all_assign[i] = t_i
-
-            io_all = max(
-                _tier_io_makespan(t_k, cs_all[t_k], tb_all[t_k], ch_all[t_k], mb_all[t_k])
-                for t_k in eff_models
-            )
-            gpu_all_work = sum(g_costs[i] + primary_sfx_s[i] for i in range(n_prim))
-            coal_prim_target = max(
-                1, min(n_prim, int(math.ceil(64.0 / avg_reqs_per_prim)))
-            )
-            max_parallel_first = max(
-                min(64, max(1, int(m_v["connections"]))) if int(m_v["connections"]) > 1 else 16
-                for m_v in eff_models.values()
-            )
-            b_first_prim = max(1, min(n_prim, coal_prim_target, max_parallel_first))
-            if b_first_prim >= n_prim:
-                lead_all_s = io_all
-                tail_frac = 1.0
-            else:
-                lead_candidates = []
-                for t_k, cnt_k in cnt_all.items():
-                    if cnt_k <= 0 or tb_all[t_k] <= 0:
-                        continue
-                    m_k = eff_models[t_k]
-                    mean_b_k = tb_all[t_k] / float(cnt_k)
-                    b_k = min(cnt_k, b_first_prim)
-                    if int(m_k["connections"]) > 1:
-                        chunk_k = max(1, int(m_k.get("chunk", 8 << 20)))
-                        lead_k = float(m_k["alpha_s"]) + max(
-                            min(mean_b_k, float(chunk_k))
-                            / max(1.0, float(m_k["conn_Bps"])),
-                            (b_k * mean_b_k) / max(1.0, float(m_k["agg_Bps"])),
-                        )
-                    else:
-                        lead_k = float(m_k["alpha_s"]) + (b_k * mean_b_k) / max(
-                            1.0, float(m_k["agg_Bps"])
-                        )
-                    lead_candidates.append(lead_k)
-                lead_all_s = min(io_all, max(lead_candidates, default=io_all))
-                tail_frac = min(1.0, b_first_prim / float(n_prim))
-
-            makespan_all = (
-                host_pf_s
-                + max(
-                    lead_all_s + gpu_all_work,
-                    io_all + gpu_all_work * tail_frac,
-                )
-                + waves_all * per_wave_tail_s
-            )
-
-            if makespan_rec <= min(best_split_ms, makespan_all):
-                chosen_indices = set()
-            elif makespan_all <= best_split_ms:
-                chosen_indices = set(range(n_prim))
-                assignment = all_assign
-            else:
-                chosen_indices = set(sorted_elig[:best_k])
-                assignment = best_assign
-
+            # Price engine-specific costs here. The selector, tree bundles,
+            # tier assignment and materialization horizon are shared with Quail.
             policy = kv_store.kv_policy.selector()
             stats_path = lore_env("QUAIL_KV_STATS")
             warmup = bool(stats_path and os.path.exists(f"{stats_path}.warmup"))
-            if policy != "native" and not warmup:
-                if cache is not None:
-                    raise ValueError("KV selection requires one storage tier")
-                sizes = [p[4] for p in primaries]
-                batch = kv_store.kv_policy.Batch.price(
-                    p_costs, g_costs, sizes, [prim_parent.get(i) for i in range(n_prim)]
-                )
-                chosen_indices, trace = kv_store.select_batch(
-                    batch, range(n_prim), unmatched_wave_s + sum(primary_sfx_s), model, sizes,
-                    ids=[p[1] for p in primaries], prior=chosen_indices,
-                    setup_s=host_pf_s,
-                )
-                trace.update(
-                    scope="wave_before_reads", price_source="matched_segments",
-                    requests=tot_reqs, fixed_tail_s=waves_all * per_wave_tail_s,
-                    excluded_prefix_tokens=sum(p[5] for p in primaries),
-                )
-                _HUB.wave_plans.append(trace)
-            elif warmup and primaries:
+            if policy != "native" and cache is not None and not warmup:
+                raise ValueError("KV selection requires one storage tier")
+            sizes = {i: p[4] for i, p in enumerate(primaries)}
+            parents = [prim_parent.get(i) for i in range(n_prim)]
+            fixed = float(getattr(self, "_unmatched_wave_gpu_s", 0.0)) + sum(primary_sfx_s)
+            if plan_sfx:
+                fixed += max(0, max_gen_wave - 1) * kv_store.decode_step_s()
+            setup = (kv_store.wave_setup_s()
+                     if _HUB.prefetcher is None or _HUB.prefetcher.closed else 0.0)
+            trace: dict[str, Any] = {}
+            if warmup:
                 chosen_indices = {0}
                 assignment = {0: default_tier}
-            elif not warmup:
-                rec_trace = dict(
-                    scope="wave_before_reads",
-                    selector="native",
-                    requests=tot_reqs,
-                    recompute_s=round(float(makespan_rec), 6),
-                    split_s=round(float(best_split_ms), 6),
-                    load_all_s=round(float(makespan_all), 6),
-                    candidate_s=round(float(min(makespan_rec, best_split_ms, makespan_all)), 6),
-                    T_lore=round(float(min(makespan_rec, best_split_ms, makespan_all)), 6),
-                    chosen_count=len(chosen_indices),
-                )
-                if os.environ.get("QUAIL_KV_TRACE_PLAN") == "1":
-                    rec_trace["chosen_ids"] = [primaries[i][1] for i in sorted(chosen_indices)]
-                _HUB.wave_plans.append(rec_trace)
+            else:
+                prior = None
+                if policy in ("native", "guarded"):
+                    prior = kv_store.cost_plan(
+                        lengths, range(n_prim), sizes, model, tiers=tiers, models=models,
+                        assignment=assignment, suffix_s=fixed, parent=parents,
+                        shared_tokens=[p[5] for p in primaries],
+                        encoder_s=[p[6] for p in primaries], restore_costs=g_costs,
+                        makespan_out=trace,
+                    )
+                if policy == "native":
+                    chosen_indices = set(prior or ())
+                    trace.update(selector=policy, chosen_count=len(chosen_indices),
+                                 T_lore=trace["makespan_s"], candidate_s=trace["makespan_s"])
+                    if os.environ.get("QUAIL_KV_TRACE_PLAN") == "1":
+                        trace["chosen_ids"] = [primaries[i][1] for i in sorted(chosen_indices)]
+                else:
+                    batch = kv_store.kv_policy.Batch.price(p_costs, g_costs, list(sizes.values()), parents)
+                    chosen_indices, trace = kv_store.select_batch(
+                        batch, range(n_prim), fixed + kv_store.decode_seconds(), model, sizes,
+                        ids=[p[1] for p in primaries], prior=prior, setup_s=setup,
+                    )
+                trace.update(scope="wave_before_reads", price_source="matched_segments",
+                             requests=len(wave), fixed_tail_s=fixed,
+                             excluded_prefix_tokens=sum(p[5] for p in primaries))
+                _HUB.wave_plans.append(trace)
             if cache is not None:
                 _HUB.source.prefer = {
                     primaries[i][1]: t for i, t in assignment.items() if i in chosen_indices
@@ -2292,6 +2088,7 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                     valid_chosen.add(idx_c)
             chosen_indices = valid_chosen
 
+        dependent = set(explicit_parent.values())
         # Group wave requests by their deepest chosen segment `top_pidx`
         reqs_by_top: dict[int, list[tuple[int, int, str, list[int]]]] = {}
         for r_id, p_chain in req_chain_pidxs.items():
@@ -2305,6 +2102,14 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                 self._decided[r_id] = ("recompute",)
                 self._active_recomputes.add(r_id)
                 self._recompute_prefix_end[r_id] = primaries[p_chain[-1]][3]
+                # Only a whole, independent segment can change admission after
+                # planning. Never split a dependency or duplicate a sibling read.
+                i = p_chain[-1]
+                if (len(p_chain) == 1 and primaries[i][5] == 0 and primary_req_cnt[i] == 1
+                        and i not in dependent and self.connector_mode == "lore"
+                        and kv_store.fallback_mode() == 1):
+                    _, name, _, end, _, _, enc = primaries[i]
+                    self.__dict__.setdefault("_promotable", {})[r_id] = (name, end, enc, primary_gen_tok[i])
             else:
                 top_p = p_chain[top_pos]
                 is_exact_end = 0 if (top_pos == len(p_chain) - 1) else 1
@@ -2329,29 +2134,25 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                 self._decided[f_rid] = ("follow", lead_rid)
 
         load_plan: list[tuple[int, str]] = []
-        _depth_map = locals().get("prim_depth") or {}
-        ordered_tops = sorted(
-            leader_of_top.keys(),
-            key=lambda i: (
-                len(leader_of_top[i][1]),
-                int(_depth_map.get(i, 0)),
-                kv_store.slab_read_sort_key(
-                    _HUB.source,
-                    primaries[i][1],
-                    -(primaries[i][6] + primaries[i][3] * 1e-6),
-                ),
-            ),
+        ordered_tops = kv_store.prefetch_order(
+            list(leader_of_top),
+            [chain[-1] for chain in req_chain_pidxs.values()
+             if chain and chain[-1] not in chosen_indices],
+            [explicit_parent.get(i) for i in range(len(primaries))],
+            [item[3] for item in primaries], _HUB.source,
+            lambda i: primaries[i][1], shared=bool(explicit_parent),
         )
 
+        # A sibling can own the common ancestor even when no request ends there.
+        owner: dict[int, str] = {}
         for top_p in ordered_tops:
             lead_rid, lead_chain, grp_cnt = leader_of_top[top_p]
-            # Find nearest ancestor in `lead_chain[:-1]` that has its own leader request
             split_pos = 0
             prereq_rid: str | None = None
             for pos_a in range(len(lead_chain) - 2, -1, -1):
                 anc_p = lead_chain[pos_a]
-                if anc_p in leader_of_top:
-                    prereq_rid = leader_of_top[anc_p][0]
+                if anc_p in owner:
+                    prereq_rid = owner[anc_p]
                     split_pos = pos_a + 1
                     break
             owned_pidxs = lead_chain[split_pos:]
@@ -2360,22 +2161,27 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
             tot_enc_s = 0.0
             max_g_tok = 1
             for p_i in owned_pidxs:
-                _, s_name, _, s_end, _, s_start, s_enc = primaries[p_i]
+                owner[p_i] = lead_rid
+                _, s_name, _, s_end, _, _, s_enc = primaries[p_i]
                 anc_id = _HUB.next_anchor
                 _HUB.next_anchor += 1
-                seg_tuples.append((anc_id, s_start, s_end))
+                seg_tuples.append((anc_id, payload_origins[p_i], s_end))
                 seg_stores.append(s_name)
                 tot_enc_s += s_enc
                 max_g_tok = max(max_g_tok, primary_gen_tok[p_i])
                 self._req_enc_s[anc_id] = s_enc
                 if hasattr(self, "_anchor_group_reqs"):
                     self._anchor_group_reqs[anc_id] = grp_cnt
+                self.__dict__.setdefault("_anchor_suffix", {})[anc_id] = max(
+                    1, req_total_len[lead_rid] - primaries[top_p][3]
+                )
                 if hasattr(self, "_anchor_gen_toks"):
                     self._anchor_gen_toks[anc_id] = primary_gen_tok[p_i]
                 self._active_loads[anc_id] = lead_rid
                 load_plan.append((anc_id, s_name))
             head_anc = seg_tuples[-1][0]
             aligned_end = seg_tuples[-1][2]
+            self._req_priced_start[lead_rid] = primaries[owned_pidxs[0]][5]
             self.__dict__.setdefault("_req_load_segs", {})[lead_rid] = tuple(seg_tuples)
             self.__dict__.setdefault("_req_load_stores", {})[lead_rid] = tuple(seg_stores)
             self.__dict__.setdefault("_req_prereq", {})[lead_rid] = prereq_rid
@@ -2401,13 +2207,119 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                 _HUB.prefetcher = pf
             for anchor, _ in load_plan:
                 _HUB.anchor_pf[anchor] = pf
+            if (is_cal and kv_store.pass_cap_enabled()
+                    and kv_store.kv_policy.selector() == "native"
+                    and lore_env("QUAIL_KV_NAIVE_OVERLAP", "0") != "1"
+                    and hasattr(pf, "safe_buffer_seconds")):
+                self._pass_cap = _prefill_admission_cap(pf, primaries, chosen_indices)
+                if _HUB.wave_plans:
+                    _HUB.wave_plans[-1]["eoq_pass_cap"] = self._pass_cap
+
+    def _demote_pending(self, pf, scheduled) -> None:
+        """Reprice pending, independently owned loads before vLLM allocates blocks."""
+        protected = set(self._req_prereq.values()) | set(self._alloc_loads)
+        costs = {}
+        for anchor, rid in self._active_loads.items():
+            if (rid in scheduled or rid in self._dispatched or rid in protected
+                    or rid in self._live_running_ids or self._req_prereq.get(rid) is not None
+                    or self._anchor_group_reqs.get(anchor, 1) > 1
+                    or _HUB.anchor_pf.get(anchor) is not pf):
+                continue
+            chain = self._req_load_segs.get(rid, ())
+            if len(chain) != 1 or chain[0][0] != anchor:
+                continue
+            _, start, end = chain[0]
+            priced_start = getattr(self, "_req_priced_start", {}).get(rid, start)
+            costs[anchor] = kv_store.incremental_prefill_seconds(end, priced_start)
+        if not costs:
+            return
+        remaining = sum(kv_store.prefill_seconds(row[1]) + row[2]
+                        for row in self._promotable.values())
+        remaining += sum(kv_store.restore_overhead_s() + kv_store.decode_us() * 1e-6
+                         * self._req_load_segs[self._active_loads[a]][0][2] for a in costs)
+        plan = pf.rebalance_plan(
+            remaining_gpu_s=remaining, withheld=set(costs), pending_recompute=(),
+            prefill_fn=costs.__getitem__, encoder_fn=lambda a: self._req_enc_s.get(a, 0.0),
+        )
+        for a in plan["demote"]:
+            if a not in costs or a in pf.ready or a in pf.uploaded:
+                continue
+            rid = self._active_loads.pop(a)
+            pf.claim(a)
+            self._decided[rid] = ("recompute",)
+            self._active_recomputes.add(rid)
+            self._req_load_segs.pop(rid, None)
+            getattr(self, "_req_priced_start", {}).pop(rid, None)
+            self._req_load_stores.pop(rid, None)
+            _HUB.fallback_documents += 1
+            if _HUB.wave_plans:
+                trace = _HUB.wave_plans[-1]
+                trace["early_demotions"] = trace.get("early_demotions", 0) + 1
+
+    def _promote_pending(self, scheduled) -> None:
+        pending = self._promotable
+        for rid in scheduled:
+            pending.pop(rid, None)
+        now = time.perf_counter()
+        pf = _HUB.prefetcher
+        if (now < getattr(self, "_next_rebalance", 0.0) or pf is None or pf.closed
+                or now - pf.started < 0.5 or kv_store.fallback_mode() != 1):
+            return
+        self._next_rebalance = now + 0.25
+        _, _, slow, fast = kv_store.rebalance_rates(
+            pf, withheld=self._active_loads, pending=pending
+        )
+        if slow:
+            self._demote_pending(pf, scheduled)
+        if not fast or not pending:
+            return
+        used = set(self._hbm_resident_stores)
+        used.update(name for stores in self._req_load_stores.values() for name in stores)
+        choices = {}
+        for rid, (name, end, enc, gen) in pending.items():
+            if (rid in self._dispatched or rid not in self._active_recomputes
+                    or name in used or self._decided.get(rid) != ("recompute",)):
+                continue
+            used.add(name)
+            anchor = _HUB.next_anchor + len(choices)
+            choices[anchor] = (rid, name, end, enc, gen)
+        if not choices:
+            return
+        costs = {a: kv_store.prefill_seconds(row[2]) for a, row in choices.items()}
+        result = pf.rebalance_plan(
+            remaining_gpu_s=sum(costs[a] + row[3] for a, row in choices.items()),
+            withheld=set(), pending_recompute=[(a, row[1]) for a, row in choices.items()],
+            prefill_fn=costs.__getitem__, encoder_fn=lambda a: choices[a][3],
+        )
+        accepted = pf.promote(result["promote"]) if result["promote"] else []
+        if accepted:
+            _HUB.next_anchor += len(choices)
+        for a in accepted:
+            rid, name, end, enc, gen = choices[a]
+            pending.pop(rid)
+            self._active_recomputes.discard(rid)
+            self._recompute_prefix_end.pop(rid, None)
+            self._decided[rid] = ("load", a, end)
+            self._active_loads[a] = rid
+            self._req_load_segs[rid] = ((a, 0, end),)
+            self._req_load_stores[rid] = (name,)
+            self._req_prereq[rid] = None
+            self._req_enc_s[a] = enc
+            self.__dict__.setdefault("_anchor_group_reqs", {})[a] = 1
+            self.__dict__.setdefault("_anchor_gen_toks", {})[a] = gen
+            _HUB.anchor_pf[a] = pf
+        if accepted and _HUB.wave_plans:
+            trace = _HUB.wave_plans[-1]
+            trace["promotions"] = trace.get("promotions", 0) + len(accepted)
 
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,
     ) -> KVConnectorMetadata:
         self._sync_epoch()
-        self._step_admitted = 0
+        self._step_admitted = self._step_prefill = 0
+        if getattr(self, "_pending_prefill", None):
+            self._pending_prefill.clear()
         _HUB.dbg_meta_calls += 1
         for done_id in scheduler_output.finished_req_ids:
             self._active_recomputes.discard(done_id)
@@ -2418,6 +2330,9 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         # as ghost IDs in _live_running_ids.
         scheduled_now = set(scheduler_output.num_scheduled_tokens.keys())
         self._live_running_ids = scheduled_now - set(scheduler_output.finished_req_ids)
+        if (self.connector_mode == "lore" and (self._promotable or self._active_loads)
+                and lore_env("QUAIL_KV_NAIVE_OVERLAP", "0") != "1"):
+            self._promote_pending(scheduled_now | set(scheduler_output.finished_req_ids))
         if scheduled_now:
             self._consecutive_empty_steps = 0
         else:
@@ -2469,11 +2384,9 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
             anchor, start_token, aligned_tokens, load_segs = spec
             for a_s, _, _ in load_segs:
                 self._active_loads.pop(a_s, None)
-            start_block = start_token // self._block_size
-            end_block = aligned_tokens // self._block_size
-            blk_tensor = torch.tensor(
-                b_ids[start_block:end_block], dtype=torch.int64
-            )
+            pages = _restore_blocks(b_ids, start_token, aligned_tokens,
+                                    self._block_size, full_table=True)
+            blk_tensor = torch.tensor(pages, dtype=torch.int64)
             offsets = torch.arange(0, self._block_size, dtype=torch.int64)
             slots = (
                 blk_tensor.unsqueeze(1) * self._block_size + offsets.unsqueeze(0)
@@ -2503,12 +2416,12 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                 self._dispatched.add(req_id)
                 self._recompute_prefix_end.pop(req_id, None)
             new_blocks = cached_reqs.new_block_ids[idx]
+            is_resumed = (
+                (req_id in resumed_ids)
+                if resumed_ids is not None
+                else (bool(resumed_flags[idx]) if resumed_flags is not None else False)
+            )
             if req_id in self._dump_reqs and new_blocks:
-                is_resumed = (
-                    (req_id in resumed_ids)
-                    if resumed_ids is not None
-                    else (bool(resumed_flags[idx]) if resumed_flags is not None else False)
-                )
                 if is_resumed:
                     self._dump_blocks[req_id] = list(new_blocks[0])
                 else:
@@ -2523,10 +2436,11 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
             for a_s, _, _ in load_segs:
                 self._active_loads.pop(a_s, None)
             if not new_blocks:
-                continue
-            block_ids = list(new_blocks[0])
-            need_blocks = (aligned_tokens - start_token) // self._block_size
-            blk_tensor = torch.tensor(block_ids[:need_blocks], dtype=torch.int64)
+                raise ValueError(f"No destination blocks for scheduled LORE restore {req_id}")
+            # vLLM gives a resumed request its full table, including APC pages.
+            pages = _restore_blocks(list(new_blocks[0]), start_token, aligned_tokens,
+                                    self._block_size, full_table=is_resumed)
+            blk_tensor = torch.tensor(pages, dtype=torch.int64)
             offsets = torch.arange(0, self._block_size, dtype=torch.int64)
             slots = (
                 blk_tensor.unsqueeze(1) * self._block_size + offsets.unsqueeze(0)
@@ -2590,32 +2504,55 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         if not isinstance(metadata, LOREConnectorMetadata) or not metadata.loads:
             return
         if not _HUB.layer_caches:
-            return
+            raise RuntimeError("Scheduled LORE restore has no registered layer cache")
         dev = _HUB.layer_caches[0].device
         comp_stream = torch.cuda.current_stream(dev)
-        work_stream = comp_stream
+        work_stream = kv_store.restore_stream(torch, dev)
+        if work_stream is None:
+            self._restore_items(metadata, dev, comp_stream)
+            return
+        # Only writes to recycled pages depend on the prior forward. Slot
+        # mappings are built on CPU. Defend against a device mapping too.
+        previous = kv_store.prior_compute_event(torch, work_stream, comp_stream)
+        try:
+            with torch.cuda.stream(work_stream):
+                if any(item.slot_mapping.is_cuda for item in metadata.loads):
+                    work_stream.wait_event(previous)
+                    previous = None
+                self._restore_items(metadata, dev, work_stream, previous)
+        finally:
+            comp_stream.wait_stream(work_stream)
+
+    def _restore_items(self, metadata, dev, work_stream, previous=None):
 
         active_items: list[tuple[int, int, int, torch.Tensor, Any]] = []
         for item in metadata.loads:
             n_item_slots = int(item.slot_mapping.numel())
-            if n_item_slots <= 0:
-                continue
-            segs = item.segments or ((item.anchor, item.start_token, item.aligned_tokens),)
             base_tok = int(item.start_token)
+            if n_item_slots <= 0 or base_tok < 0 or base_tok + n_item_slots != item.aligned_tokens:
+                raise ValueError("Incomplete LORE destination slot mapping")
+            segs = item.segments or ((item.anchor, 0, item.aligned_tokens),)
+            cursor = base_tok
             for seg_anc, seg_s, seg_e in segs:
                 pf_s = _HUB.anchor_pf.get(seg_anc)
-                if pf_s is None:
-                    continue
+                if seg_s < 0 or seg_e <= seg_s:
+                    raise ValueError("Invalid LORE segment interval")
                 eff_s = max(base_tok, int(seg_s))
                 eff_e = min(base_tok + n_item_slots, int(seg_e))
                 if eff_e <= eff_s:
-                    pf_s.claim(seg_anc)
+                    if pf_s is not None:
+                        pf_s.claim(seg_anc)
                     continue
+                if pf_s is None or eff_s != cursor:
+                    raise ValueError("Missing or overlapping LORE segment in scheduled restore")
+                cursor = eff_e
                 sub_slots = item.slot_mapping[eff_s - base_tok : eff_e - base_tok]
-                # offset inside the stored segment payload (`0` when `seg` is a delta
-                # starting at `seg_s == eff_s`, or `eff_s` when `seg` is a full prefix `[0..seg_e)`)
-                payload_start = eff_s - int(seg_s) if int(seg_s) > 0 else eff_s
+                # For a full record seg_s is zero, including when APC owns
+                # its first blocks. Only a stored delta has a nonzero origin.
+                payload_start = eff_s - int(seg_s)
                 active_items.append((seg_anc, payload_start, eff_e - eff_s, sub_slots, pf_s))
+            if cursor != item.aligned_tokens:
+                raise ValueError("Incomplete LORE segment coverage")
         if not active_items:
             return
 
@@ -2630,6 +2567,11 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
             tl_ev_s.record(work_stream)
         slot_lens = [int(it[3].numel()) for it in active_items]
         all_slots_cpu = torch.cat([it[3] for it in active_items], dim=0)
+        capacity = getattr(_HUB, "slot_capacity", None)
+        if capacity is not None:
+            low, high = torch.aminmax(all_slots_cpu)
+            if int(low) < 0 or int(high) >= capacity:
+                raise ValueError("LORE destination slot outside registered KV cache")
         use_fused = (
             not naive_overlap
             and lore_env("QUAIL_KV_FUSED_SCATTER", "1") != "0"
@@ -2638,27 +2580,90 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         )
         all_slots_gpu = all_slots_cpu.to(dev, non_blocking=True)
 
+        # Hold decoded planes only to the same HBM / EOQ limit as Quail.
+        # The connector has no remaining-forward-time estimate. Use the common
+        # fallback window and never hold slots while blocking on another read.
+        wave = []
+        wave_bytes = 0
+        limit = 0
+        if use_fused and kv_store.batch_restore() and len(active_items) > 1:
+            first_pf = active_items[0][4]
+            estimated = getattr(first_pf, "_mean_file_bytes", lambda: 0)() or 0
+            _, limit = kv_store.restore_batch_bounds(
+                torch,
+                stage_bytes=getattr(first_pf, "upload_capacity", 0),
+                preuploaded=all(a in getattr(pf, "uploaded", {}) for a, *_, pf in active_items),
+                queued_bytes=int(estimated * len(active_items)),
+            )
+
+        def flush_planes():
+            nonlocal previous, wave_bytes
+            if not wave:
+                return
+            begin = time.perf_counter()
+            if previous is not None:
+                _HUB.prefence_segments = getattr(_HUB, "prefence_segments", 0) + len(wave)
+                work_stream.wait_event(previous)
+                previous = None
+            _HUB.restore_waves = getattr(_HUB, "restore_waves", 0) + 1
+            _HUB.max_wave_segments = max(getattr(_HUB, "max_wave_segments", 0), len(wave))
+            strides = _HUB.kv_strides
+            try:
+                for lo, hi, dst, p, off, layers, n, heads, dim, e8, _, _ in wave:
+                    _vllm_join_scatter_kernel[(layers * 2, n)](
+                        lo, hi, dst, _HUB.layer_ptrs, p, off, *strides, heads, dim,
+                        BLOCK_SIZE=self._block_size, H_PAD=triton.next_power_of_2(heads),
+                        D_PAD=triton.next_power_of_2(dim), E8=e8, num_warps=4,
+                    )
+            finally:
+                # A preuploaded low plane aliases its HBM slot through scatter.
+                if any(row[-1] is not None for row in wave):
+                    done = torch.cuda.Event()
+                    done.record(work_stream)
+                    for *_, owner, held in wave:
+                        if held is not None:
+                            owner.release(held, done)
+                wave.clear()
+                wave_bytes = 0
+                elapsed = time.perf_counter() - begin
+                _HUB.dbg_scatter_s += elapsed
+                _HUB.copy_s += elapsed
+
         slot_cursor = 0
         for idx_item, (seg_anc, payload_start, req_n_tok, _sub_cpu, pf) in enumerate(active_items):
             n_slots = slot_lens[idx_item]
             slots = all_slots_gpu[slot_cursor : slot_cursor + n_slots]
             slot_cursor += n_slots
 
+            if wave and hasattr(pf, "is_ready") and not pf.is_ready(seg_anc):
+                flush_planes()
             t0 = time.perf_counter()
             payload, hdr, nbytes, pieces, handle = pf.take_payload(seg_anc)
             t1 = time.perf_counter()
+            wait_s = t1 - t0
             _, p_hdr, layers, heads, dim, cid, ext = hdr
             h2d_ev = handle[2]
-            # Handle both delta segments (`p_hdr == seg_e - seg_s`) and legacy full snapshots (`p_hdr == seg_e`)
-            start = max(0, int(payload_start)) if int(p_hdr) < (int(payload_start) + int(req_n_tok) + 1) or int(payload_start) == 0 else max(0, int(payload_start))
-            if start + req_n_tok > int(p_hdr) and req_n_tok <= int(p_hdr):
-                start = int(p_hdr) - int(req_n_tok)
-            n_tok = min(
-                max(0, int(req_n_tok)),
-                n_slots,
-                max(0, int(p_hdr) - start),
-            )
-
+            start = int(payload_start)
+            if (start < 0 or start + req_n_tok > int(p_hdr) or n_slots != req_n_tok
+                    or layers != len(_HUB.layer_caches)
+                    or heads != _HUB.heads or dim != _HUB.dim):
+                # A truncated file or invalid mapping must not silently move
+                # the restore to another token range, or leave stale pages.
+                done_ev = torch.cuda.Event()
+                if h2d_ev is not None:
+                    work_stream.wait_event(h2d_ev)
+                done_ev.record(work_stream)
+                pf.release(handle, done_ev)
+                flush_planes()
+                raise ValueError(
+                    f"Invalid LORE KV span: offset={start}, tokens={req_n_tok}, "
+                    f"stored={p_hdr}, slots={n_slots}, shape={(layers, heads, dim)}"
+                )
+            n_tok = req_n_tok
+            padded = kv_store._pad16(nbytes)
+            if wave and wave_bytes + padded > limit:
+                flush_planes()
+                t1 = time.perf_counter()
             if h2d_ev is not None:
                 work_stream.wait_event(h2d_ev)
             if n_tok <= 0:
@@ -2680,35 +2685,21 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                 and layers == len(_HUB.layer_caches)
                 and cid in (kv_store.CODECS.get("bf16z", -1), kv_store.CODECS.get("bf16e8", -1))
             ):
+                if handle[0] == "cpu" and getattr(g, "is_cuda", False):
+                    copied = torch.cuda.Event()
+                    copied.record(work_stream)
+                    pf.release(handle, copied)
+                    handle = None
                 pcs = pieces if pieces is not None else kv_store._bf16z_pieces(g)
                 lo, hi = kv_store.decode_planes(torch, g, ext, pcs)
-                t_d1 = time.perf_counter()
-                _HUB.dbg_decode_s += t_d1 - t_d0
-                s_kv, s_blk, s_off, s_h = _HUB.kv_strides
-                h_pad = triton.next_power_of_2(heads)
-                d_pad = triton.next_power_of_2(dim)
-                _vllm_join_scatter_kernel[(layers * 2, n_tok)](
-                    lo,
-                    hi,
-                    slots,
-                    _HUB.layer_ptrs,
-                    p_hdr,
-                    start,
-                    s_kv,
-                    s_blk,
-                    s_off,
-                    s_h,
-                    heads,
-                    dim,
-                    BLOCK_SIZE=self._block_size,
-                    H_PAD=h_pad,
-                    D_PAD=d_pad,
-                    E8=(cid == kv_store.CODECS.get("bf16e8", -1)),
-                    num_warps=4,
-                )
+                _HUB.dbg_decode_s += time.perf_counter() - t_d0
+                wave.append((lo, hi, slots, p_hdr, start, layers, n_tok, heads, dim,
+                             cid == kv_store.CODECS.get("bf16e8", -1), pf, handle))
+                wave_bytes += padded
                 del lo, hi, g
-                _HUB.dbg_scatter_s += time.perf_counter() - t_d1
+                handle = None  # flush_planes now owns any unreleased slot.
             else:
+                flush_planes()
                 if magic_hdr == kv_store.MAGIC3:
                     from lore.core import kv_codec
 
@@ -2723,6 +2714,9 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                 del g
                 t_d1 = time.perf_counter()
                 _HUB.dbg_decode_s += t_d1 - t_d0
+                if previous is not None:
+                    work_stream.wait_event(previous)
+                    previous = None
                 elem_b = int(kv.element_size())
                 if (
                     use_fused
@@ -2809,16 +2803,21 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                                 )
                 del kv
                 _HUB.dbg_scatter_s += time.perf_counter() - t_d1
-            done_ev = torch.cuda.Event()
-            done_ev.record(work_stream)
-            if naive_overlap:
-                work_stream.synchronize()
-            pf.release(handle, done_ev)
-            _HUB.wait_s += t1 - t0
+            if handle is not None:
+                done_ev = torch.cuda.Event()
+                done_ev.record(work_stream)
+                if naive_overlap:
+                    work_stream.synchronize()
+                pf.release(handle, done_ev)
+            _HUB.wait_s += wait_s
             _HUB.copy_s += time.perf_counter() - t1
             _HUB.loaded_documents += 1
+            _HUB.payload_codecs[cid] = _HUB.payload_codecs.get(cid, 0) + 1
             _HUB.loaded_tokens += n_tok
             _HUB.loaded_bytes += nbytes + kv_store.HEADER_BYTES
+            if wave and wave_bytes >= limit:
+                flush_planes()
+        flush_planes()
         if trace_tl and tl_ev_s is not None:
             tl_ev_e = torch.cuda.Event(enable_timing=True)
             tl_ev_e.record(work_stream)

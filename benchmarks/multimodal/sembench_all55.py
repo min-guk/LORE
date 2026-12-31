@@ -1053,7 +1053,14 @@ def execute_sembench_query(
         raise ValueError(f"Unknown SemBench query_id: {query_id}")
 
     telemetry = rt.end_query()
+    # Hash after timing. A sample of five rows cannot establish output equivalence.
+    import hashlib
+    encoded = [hashlib.sha256(json.dumps(row, sort_keys=True, default=str,
+                                         ensure_ascii=False).encode()).digest()
+               for row in result_rows]
     return {
+        "output_ordered_sha256": hashlib.sha256(b"".join(encoded)).hexdigest(),
+        "output_multiset_sha256": hashlib.sha256(b"".join(sorted(encoded))).hexdigest(),
         "benchmark": "SemBench",
         "query_id": query_id,
         "scenario": sc,

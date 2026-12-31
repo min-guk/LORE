@@ -285,10 +285,20 @@ def backend_mode() -> str:
     return "lmcache" if _env("QUAIL_KV_BACKEND") == "lmcache" else "lore"
 
 
+def validate_bf16_kv(dtype, codec_name: str) -> None:
+    """Require native BF16 cache bits in the paper protocol, including before QKV3 dispatch."""
+    if lore_env("LORE_KV_BF16_ONLY") != "1":
+        return
+    if str(dtype).removeprefix("torch.").lower() not in ("bfloat16", "bf16"):
+        raise ValueError(f"Expected BF16 KV, got {dtype!s}. Refusing implicit conversion.")
+    if codec_name not in ("bf16", "bf16e8", "bf16z", "bf16zc", "raw"):
+        raise ValueError(f"Expected a lossless BF16 KV codec, got {codec_name!r}")
+
+
 def codec() -> str:
     if backend_mode() == "lmcache":
         return "bf16"
-    raw_c = lore_env("QUAIL_KV_CODEC", "bf16") or "bf16"
+    raw_c = lore_env("QUAIL_KV_CODEC", "bf16e8") or "bf16e8"
     if raw_c.lower() in ("rbp", "rbp_ans", "rbp-ans"):
         return "bf16e8"
     return raw_c
@@ -403,6 +413,33 @@ def auto_coalesce_tokens(
     if remaining_tokens is not None and remaining_tokens > 0:
         target = min(target, int(remaining_tokens))
     return target
+
+
+def suffix_coalescing(pf, mean_prefix, suffix, count, *, squares=None, knee=0):
+    """Return the suffix-token target and whether an idle GPU should wait."""
+    if not coalesce_auto():
+        target = coalesce_tokens()
+        return target, target > 0 and coalesce_when_idle()
+    if not count or not suffix:
+        return 0, False
+    mean_bytes = pf._mean_file_bytes()
+    reserved = int(pf.num_readers * max(mean_bytes, getattr(pf, "max_file_bytes", 0)))
+    target = auto_coalesce_tokens(
+        mean_prefix, suffix, squares, knee_rows=knee, remaining_tokens=count * suffix,
+        pinned_bytes=pf.pool.capacity + pf.upload_capacity,
+        mean_file_bytes=mean_bytes, inflight_bytes=reserved,
+    )
+    bps = pf.rate or planned_bps(pf.model)
+    return target, target > 0 and should_coalesce_idle(mean_bytes, bps)
+
+
+def suffix_wait_s(pf, *, gpu_rem_s=0.0, staged_gpu_s=0.0):
+    """Cap coalescing by free staging space and unamortized launch time."""
+    return coalesce_wait_s(
+        pf.pool.free_bytes() + pf.upload_capacity, pf.rate or planned_bps(pf.model),
+        gpu_rem_s=gpu_rem_s, total_pinned_bytes=pf.pool.capacity + pf.upload_capacity,
+        staged_gpu_s=staged_gpu_s,
+    )
 
 
 def should_coalesce_idle(mean_file_bytes: float, store_bps: float) -> bool:
@@ -532,7 +569,7 @@ def fallback_enabled() -> bool:
 def fallback_mode() -> int:
     """0 off; 1 when the GPU would wait; 2 also early, before it runs dry.
 
-    Default 0 with the calibrated plan (kept as made), 1 with the others.
+    Default 1 for calibrated native plans and 0 for load-all and other selectors.
 
     Off until the prefill time is measured on this GPU and model: a fallback
     weighs a document's prefill seconds against its read.
@@ -694,6 +731,8 @@ def parse_header(raw):
         from lore.core import kv_codec
 
         qhdr = kv_codec.parse_qkv3_header(bytes(raw[:HEADER_BYTES]))
+        if _env("LORE_KV_BF16_ONLY") == "1" and qhdr.primary_dtype_id != kv_codec.DTypeId.BF16:
+            raise ValueError(f"Expected BF16 KV in QKV3, got dtype id {qhdr.primary_dtype_id}")
         return (
             MAGIC3,
             qhdr.P,
@@ -704,6 +743,9 @@ def parse_header(raw):
             (qhdr.total_c_bytes, qhdr.total_r_bytes),
         )
     magic, P, L, H, D, cid = _HDR.unpack_from(raw)
+    if (_env("LORE_KV_BF16_ONLY") == "1" and magic in (MAGIC, MAGIC2)
+            and cid not in (CODECS["bf16"], *PIECE_TABLE_CODECS)):
+        raise ValueError(f"Expected a BF16 KV payload, got codec id {cid}")
     return magic, P, L, H, D, cid, _EXT.unpack_from(raw, _HDR.size)
 
 
@@ -1259,6 +1301,8 @@ def require_profile() -> None:
     """
     if _env("QUAIL_KV_REQUIRE_PROFILE") == "1" and not calibrated():
         key = _HARDWARE["key"]
+        if not key:
+            raise RuntimeError("no complete profile: hardware and model are not initialized")
         raise RuntimeError(
             f"no complete profile for {key!r} in {_fit_path(key)}: profile this "
             "hardware first (QUAIL_KV_PROFILE=1 runs; the benchmark's "
@@ -1795,6 +1839,17 @@ def demand_order(loads, queue, parent, lengths):
     return topological_ancestors_first(order + rest, parent)
 
 
+def prefetch_order(loads, queue, parent, lengths, source, name, *, shared):
+    """Prioritize dependencies of runnable work, grouping independent slab reads."""
+    mode = parents_first_mode()
+    if shared and mode == "demand":
+        return demand_order(loads, queue, parent, lengths)
+    if shared and mode == "tree":
+        return topological_ancestors_first(loads, parent)
+    ordered = sorted(loads, key=lambda a: slab_read_sort_key(source, name(a), -lengths[a]))
+    return topological_ancestors_first(ordered, parent) if shared else ordered
+
+
 def read_order_johnson() -> bool:
     """QUAIL_KV_ORDER=johnson: read planned loads in Johnson's two-stage order.
 
@@ -2016,6 +2071,49 @@ def _group_counts(group):
     return counts
 
 
+def _safe_stop_frontier(active, parents, groups, done):
+    """Avoid parking work behind a prefix that a different branch may cancel.
+
+    A parent can own deferred children only when at least one live stop key
+    is confined to that parent's subtree. Otherwise a sibling can satisfy
+    every key while I/O is in flight and strand the children. Defer that
+    subtree to normal admission. No input row is removed from the query.
+    Independent leaves have no followers and keep their original prices.
+    """
+    children = collections.defaultdict(list)
+    for node, parent in enumerate(parents):
+        children[parent].append(node)
+    if len(children) <= 1:
+        return active
+    # Iterative DFS gives a contiguous interval for each subtree, even for
+    # very deep trajectories. A key is contained iff both extremes are.
+    entry, end, bounds = {}, {}, {}
+    stack = [(a, False) for a in children[None]]
+    while stack:
+        a, leaving = stack.pop()
+        if leaving:
+            end[a] = len(entry)
+            continue
+        if a in entry:
+            continue
+        pos = entry[a] = len(entry)
+        for g in groups.get(a, ()):
+            if g not in done:
+                bounds.setdefault(g, [pos, pos])[1] = pos
+        stack.append((a, True))
+        stack.extend((b, False) for b in children.get(a, ()))
+    blocked = set()
+    for a, pos in entry.items():
+        if parents[a] in blocked:
+            blocked.add(a)
+        elif a in children and groups.get(a) and not any(
+            g in bounds and pos <= bounds[g][0] and bounds[g][1] < end[a]
+            for g in groups[a]
+        ):
+            blocked.add(a)
+    return active - blocked
+
+
 def active_limit_anchors(
     num_anchors,
     limit,
@@ -2107,7 +2205,20 @@ def active_limit_anchors(
             if parent is not None and parent not in active:
                 active.add(parent)
                 stack.append(parent)
+        if stop_groups is not None and kv_policy.selector() == "native":
+            active = _safe_stop_frontier(active, parents, anchor_groups, done)
     return sorted(active)
+
+
+def rebalance_rates(pf, *, withheld, pending):
+    """Use the same throughput thresholds and buffer checks in both schedulers."""
+    planned = max(planned_bps(pf.model), 1.0)
+    observed = pf.observed_tier_bps(None)
+    slow = (bool(withheld) and observed < 0.65 * planned
+            and not (pf.ready or getattr(pf, "uploaded", None))
+            and not pf.slot_limited(window=2.0))
+    fast = bool(pending) and observed > 1.35 * planned
+    return planned, observed, slow, fast
 
 
 def replan_enabled() -> bool:
@@ -2184,6 +2295,7 @@ def cost_plan(
     restore_ovh_s=None,
     parent=None,
     resident_anchors=None,
+    restore_costs=None,
 ):
     """Choose stored documents to load so the reads and the GPU finish together.
 
@@ -2250,6 +2362,8 @@ def cost_plan(
         return g_scale * incremental_prefill_seconds(lengths[a], shared_of[a]) + enc_of[a]
 
     def load_gpu_cost(a):
+        if restore_costs is not None:
+            return float(restore_costs[a])
         h2d_part = (0.5 * document_bytes[a] / h2d) if h2d > 0.0 else 0.0
         ovh = (
             float(restore_ovh_s)
@@ -2500,7 +2614,7 @@ def plan_contract_materialization(
     policy: str | None = None,
     seed: int = 0,
 ) -> set[int]:
-    """Heuristic-free, zero-loss offline KV materialization set S_mat subseteq {0..n-1}.
+    """Bounded offline KV materialization for the ordered candidate forest.
 
     Supports both Document-Major (`layout='row'`, default) and CLORE Layer-Major
     (`layout='columnar'` or `QUAIL_KV_DUMP_CONTRACT_LAYOUT=columnar`), where Row-Group
@@ -2575,7 +2689,6 @@ def plan_contract_materialization(
             for i in range(n)
         ]
 
-    sav = [p[i] - g[i] for i in range(n)]
     if anchor_bytes is not None:
         if len(anchor_bytes) != n:
             raise ValueError("anchor_bytes length must match lengths")
@@ -2615,57 +2728,16 @@ def plan_contract_materialization(
                     stack.append(par)
         return picked
 
-    if kv_policy.selector() != "native":
-        restore = [
-            max(0, length - sh[i]) * t_dec + restore_overhead_s(length)
-            for i, length in enumerate(lengths)
-        ]
-        batch = kv_policy.Batch.price(p, restore, b_est, parent)
-        keep = batch.materialize(q_contract + decode_seconds(), hw_bandwidth_cap_bps,
-                                 kv_policy.lookahead())
-        return _apply_same_byte_baseline(keep)
-
-    W, I = sum(p) + q_contract, 0.0
-    if (
-        tree_plan_enabled()
-        and parent is not None
-        and any(p_i is not None and sh[idx] > 0 for idx, p_i in enumerate(parent))
-    ):
-        from lore.core.kv_branch_store import solve_tree_lagrangian
-
-        byte_costs = [max(1, int(round(b_est[i]))) for i in range(n)]
-        _, _, bundles = solve_tree_lagrangian(parent, sav, byte_costs)
-        chosen: set[int] = set()
-        for b in bundles:
-            if b.delta_s <= 0.0:
-                continue
-            if I < W:
-                chosen.update(b.node_ids)
-                W -= b.delta_s
-                I += sum(r_hw[idx] for idx in b.node_ids)
-        return _apply_same_byte_baseline(chosen)
-
-    order = sorted(
-        (i for i in range(n) if sav[i] > 0.0),
-        key=lambda i: (-(sav[i] / max(r_hw[i], 1e-9)), -int(lengths[i])),
-    )
-    chosen = set()
-    for i in order:
-        if I < W:  # Include the crossing item.
-            chosen.add(i)
-            W -= sav[i]
-            I += r_hw[i]
-
-    # Shared-prefix tree ancestor closure
-    if parent is not None:
-        stack = list(chosen)
-        while stack:
-            cur = stack.pop()
-            par = parent[cur] if cur < len(parent) else None
-            if par is not None and par not in chosen:
-                chosen.add(par)
-                stack.append(par)
-    return _apply_same_byte_baseline(chosen)
+    # The same bounded candidate set feeds every engine. Only batch_static
+    # with the same prices, forest and budget is covered by the horizon proof.
+    restore = g if is_col else [
+        max(0, length - sh[i]) * t_dec + restore_overhead_s(length)
+        for i, length in enumerate(lengths)
+    ]
+    batch = kv_policy.Batch.price(p, restore, b_est, parent)
+    keep = batch.materialize(q_contract + decode_seconds(), hw_bandwidth_cap_bps,
+                             kv_policy.lookahead())
+    return _apply_same_byte_baseline(keep)
 
 
 def tree_shared_lengths(lengths, names, stored, prefix_tree=None):
@@ -3838,7 +3910,25 @@ class LocalSource:
     """KV files in a local directory; optionally behind an emulated object store."""
 
     def __init__(self, root):
-        self.root = root
+        self.root = os.fspath(root)
+        self._segments = {}
+        manifest = os.path.join(self.root, MANIFEST_NAME)
+        if os.path.isfile(manifest):
+            from lore.core.slab_store import index
+            with open(manifest) as mf:
+                info = json.load(mf)
+            if info.get("slabs") or info.get("slab_only"):
+                for path, entries in index(info, require_all=bool(info.get("slab_only"))).items():
+                    physical = os.path.join(self.root, path)
+                    if not os.path.isfile(physical):
+                        if info.get("slab_only"):
+                            raise IOError(f"Missing slab {physical}")
+                        continue
+                    end, length, _ = entries[-1]
+                    if os.path.getsize(physical) != end + length:
+                        raise IOError(f"Truncated slab {physical}")
+                    for offset, length, key in entries:
+                        self._segments[os.path.join(self.root, key)] = (physical, offset, length)
         self.emulated = _env("QUAIL_KV_EMULATE_S3") is not None
         self._fds = {}
         self._direct_fds = {}
@@ -3877,6 +3967,8 @@ class LocalSource:
 
     def exists(self, name):
         """Whether the file exists; a directory listing answers most lookups."""
+        if name in self._segments:
+            return True
         if self.__dict__.get("_listing") is None:
             try:
                 self._listing = {e.name: e for e in os.scandir(self.root)}
@@ -3888,12 +3980,16 @@ class LocalSource:
         return os.path.exists(name)
 
     def size(self, name):
+        if name in self._segments:
+            return self._segments[name][2]
         return os.path.getsize(name)
 
     def read_head(self, name, nbytes):
         """The file's first bytes (headers and chunk tables), read directly."""
-        with open(name, "rb") as f:
-            return f.read(nbytes)
+        path, offset, size = self._segments.get(name, (name, 0, nbytes))
+        with open(path, "rb") as f:
+            f.seek(offset)
+            return f.read(min(size, nbytes))
 
     def _emulated_chunk(self, fd, view, offset, length):
         start = time.perf_counter()
@@ -3920,6 +4016,9 @@ class LocalSource:
 
     def read_into(self, name, view, limit=None):
         """Read a file, or its first `limit` bytes, into `view`; returns bytes."""
+        if name in self._segments:
+            size = self.size(name)
+            return self.read_range_into(name, 0, min(size, limit) if limit is not None else size, view)
         size = os.path.getsize(name)
         if limit is not None:
             size = min(size, limit)
@@ -4026,8 +4125,7 @@ class LocalSource:
         return os.path.join(self.root, filename)
 
     def read_bytes(self, name):
-        with open(name, "rb") as f:
-            return f.read()
+        return self.read_head(name, self.size(name))
 
     def _emulated_range_chunk(self, fd, view, dst_off, file_off, length, name):
         if name in self.cancelled:
@@ -4056,7 +4154,13 @@ class LocalSource:
             raise ValueError(
                 f"{name}: range {length} bytes exceed {len(view)}-byte view"
             )
-        fd = self._get_cached_fd(name, direct=False)
+        path = name
+        if name in self._segments:
+            path, base, size = self._segments[name]
+            if offset < 0 or length < 0 or offset + length > size:
+                raise ValueError(f"Range outside slab record {name}")
+            offset += base
+        fd = self._get_cached_fd(path, direct=False)
         direct_fd = None
         if (
             _env("QUAIL_KV_DIRECT") == "1"
@@ -4069,7 +4173,7 @@ class LocalSource:
             rounded = -(-length // DIRECT_ALIGN) * DIRECT_ALIGN
             if address % DIRECT_ALIGN == 0 and rounded <= len(view):
                 try:
-                    direct_fd = self._get_cached_fd(name, direct=True)
+                    direct_fd = self._get_cached_fd(path, direct=True)
                 except OSError:
                     direct_fd = None
 
@@ -4100,7 +4204,7 @@ class LocalSource:
                 def direct_piece(rel):
                     done = 0
                     end = min(rounded_total, rel + step)
-                    while rel + done < end:
+                    while rel + done < min(length, end):
                         chunk_len = min(DIRECT_PIECE, end - (rel + done))
                         r = os.preadv(
                             direct_fd,
@@ -4178,6 +4282,9 @@ class LocalSource:
         """Read multiple `(file_offset, length, buf_offset)` spans concurrently."""
         if not ranges:
             return 0
+        if name in self._segments:
+            return sum(self.read_range_into(name, off, size, view[dst:dst + size])
+                       for off, size, dst in ranges)
         if len(ranges) == 1:
             foff, flen, boff = ranges[0]
             return self.read_range_into(name, foff, flen, view[boff : boff + flen])
@@ -4342,6 +4449,10 @@ def write_store_manifest(store_dir: str, *, write_through_s3: str | None = None)
                 prev = json.load(ef)
             if isinstance(prev.get("slabs"), dict):
                 existing_slabs = dict(prev["slabs"])
+                if prev.get("slab_only") or any(
+                    not os.path.isfile(os.path.join(store_dir, k)) for k in existing_slabs
+                ):
+                    raise RuntimeError("Unpack a staged store before rewriting its manifest")
                 existing_slab_order = prev.get("slab_order")
         except (OSError, ValueError):
             pass
@@ -4382,7 +4493,13 @@ def write_store_manifest(store_dir: str, *, write_through_s3: str | None = None)
     os.replace(tmp_path, out_path)
     s3_target = write_through_s3 if write_through_s3 is not None else write_through_s3_url()
     if s3_target:
-        _upload_dump_object_to_s3(s3_target, MANIFEST_NAME, local_path=out_path)
+        if any(n.endswith(".qkv") for n in files) and _env("QUAIL_KV_LAZY_SLABS") != "0":
+            from lore.core.slab_store import streaming_manifest
+            remote = streaming_manifest(payload)
+            _upload_dump_object_to_s3(s3_target, MANIFEST_NAME,
+                                      payload_bytes=json.dumps(remote, separators=(",", ":")).encode())
+        else:
+            _upload_dump_object_to_s3(s3_target, MANIFEST_NAME, local_path=out_path)
     return out_path
 
 
@@ -4393,15 +4510,23 @@ def pack_store_slabs(
     max_item_bytes: int = 256 << 20,
     order: str = "pi",
     seed: int = 0,
+    slab_only: bool = True,
 ) -> dict:
-    """Pack `< max_item_bytes` `.qkv` records into Theorem-1 pi*-ordered `.qkvpack` slabs.
+    """Pack KV files in priority order with a dedicated slab for large records.
 
-    By Theorem 1, LORE's load priority density `Delta_i / b_i` is invariant across
-    queries Q and bandwidths B. Packing small/medium `.qkv` objects in descending
-    pi* order into contiguous `512 MiB` S3 slab objects turns runtime load sets
-    `S*(q, B)` into contiguous byte-range spans, eliminating small-object TTFB storms
-    while leaving already-large (`>= 256 MiB`) objects in place without duplication.
+    The build directory retains its inputs for layout comparisons. Publish the
+    manifest and only the referenced slabs via lore.core.slab_store.publish.
+    slab_only=False reproduces the legacy mixed layout.
     """
+    if slab_max_bytes <= 0 or max_item_bytes <= 0:
+        raise ValueError("Slab and item sizes must be positive")
+    flush_async_dumps()
+    existing = os.path.join(store_dir, MANIFEST_NAME)
+    if os.path.isfile(existing):
+        with open(existing) as mf:
+            old_map = json.load(mf).get("slabs", {})
+        if any(not os.path.isfile(os.path.join(store_dir, key)) for key in old_map):
+            raise ValueError("Unpack a staged store before changing its layout")
     files: dict[str, int] = {}
     meta: dict[str, dict] = {}
     qkv_records: list[tuple[float, int, int, str, str]] = []
@@ -4424,7 +4549,9 @@ def pack_store_slabs(
         elif entry.name.endswith(".qkv"):
             sz = int(entry.stat(follow_symlinks=True).st_size)
             files[entry.name] = sz
-            if sz <= 0 or sz >= max_item_bytes:
+            if sz <= 0:
+                raise ValueError(f"Empty KV record: {entry.path}")
+            if not slab_only and sz >= max_item_bytes:
                 continue
             tokens = 0
             try:
@@ -4592,7 +4719,7 @@ def pack_store_slabs(
     try:
         for rank, (_dens, _tok, sz, fname, fpath) in enumerate(scored):
             aligned_off = -(-cur_off // SLAB_ALIGN) * SLAB_ALIGN if cur_f is not None else 0
-            if cur_f is None or (cur_off > 0 and aligned_off + sz > slab_max_bytes):
+            if cur_f is None or sz >= max_item_bytes or aligned_off + sz > slab_max_bytes:
                 _close_slab()
                 sname = f"slab_{slab_idx:04d}.qkvpack"
                 slab_idx += 1
@@ -4619,6 +4746,8 @@ def pack_store_slabs(
             slabs_map[fname] = [cur_rel, cur_off, sz, rank]
             cur_off += sz
             packed_bytes += sz
+            if sz >= max_item_bytes:
+                _close_slab()
         _close_slab()
     finally:
         if cur_f is not None:
@@ -4649,6 +4778,9 @@ def pack_store_slabs(
         "direct_large_files": sum(1 for k in files if k.endswith(".qkv")) - len(slabs_map),
         "num_slabs": slab_count,
         "packed_bytes": packed_bytes,
+        "slab_bytes": sum(e.stat().st_size for e in os.scandir(slab_dir)
+                          if e.name.endswith(".qkvpack")),
+        "manifest_bytes": os.path.getsize(out_path),
         "manifest": out_path,
     }
 
@@ -4858,6 +4990,10 @@ class S3Source:
         try:
             mbody = self.client.get_object(Bucket=self.bucket, Key=manifest_key)["Body"].read()
             mdata = json.loads(mbody)
+            if mdata.get("slab_only"):
+                from lore.core.slab_store import index
+                index(mdata)
+                use_slabs = True
             for fname, fsize in (mdata.get("files") or {}).items():
                 key = f"{self.prefix}/{fname}" if self.prefix else fname
                 self.index[key] = int(fsize)
@@ -4874,17 +5010,29 @@ class S3Source:
             self.manifest_meta = mdata.get("meta") or {}
             loaded_manifest = bool(self.index)
         except Exception:
+            if isinstance(locals().get("mdata"), dict) and mdata.get("slab_only"):
+                raise
             loaded_manifest = False
         if not loaded_manifest:
             pages = self.client.get_paginator("list_objects_v2").paginate(
                 Bucket=self.bucket, Prefix=self.prefix + "/" if self.prefix else ""
             )
+            direct_slabs = {}
+            base = self.prefix + "/" if self.prefix else ""
             for page in pages:
                 for obj in page.get("Contents", []):
                     k = obj["Key"]
+                    if k.startswith(f"{base}{SLAB_SUBDIR}/") and k.endswith(".qkvpack"):
+                        # Direct writers use the logical name plus 'pack'.
+                        direct_slabs[base + k.rsplit("/", 1)[-1][:-4]] = (k, obj["Size"])
+                        continue
                     if f"/{SLAB_SUBDIR}/" in k or k.endswith(".qkvpack"):
                         continue
                     self.index[k] = obj["Size"]
+            for name, (key, size) in direct_slabs.items():
+                if name[:-4] + ".meta" in self.index and name not in self.index:
+                    self.index[name] = size
+                    self.slabs[name] = (key, 0, size, len(self.slabs))
         if self.slabs:
             _SLAB_PREFIXES.add(self.url)
         else:
@@ -5308,6 +5456,11 @@ class S3Source:
         return f"{self.prefix}/{filename}" if self.prefix else filename
 
     def read_bytes(self, name):
+        if name in getattr(self, "slabs", {}):
+            buf = bytearray(self.size(name))
+            if self.read_into(name, memoryview(buf)) != len(buf):
+                raise IOError(f"Truncated record {name}")
+            return bytes(buf)
         body = self.client.get_object(Bucket=self.bucket, Key=name)["Body"]
         data = body.read()
         self._count(1, len(data))
@@ -5316,9 +5469,10 @@ class S3Source:
     def _get_range(self, name, view, dst_off, file_off, length):
         if name in self.cancelled:
             return 0
+        key, file_off = self._physical_range(name, file_off, length)
         body = self.client.get_object(
             Bucket=self.bucket,
-            Key=name,
+            Key=key,
             Range=f"bytes={file_off}-{file_off + length - 1}",
         )["Body"]
         raw = getattr(body, "_raw_stream", None)
@@ -5338,7 +5492,16 @@ class S3Source:
             self.on_bytes(name, got)
         return got
 
+    def _physical_range(self, name, offset, length):
+        if name not in getattr(self, "slabs", {}):
+            return name, offset
+        key, base, size, _ = self.slabs[name]
+        if offset < 0 or length < 0 or offset + length > size:
+            raise ValueError(f"Range outside slab record {name}")
+        return key, base + offset
+
     def _read_crt_range(self, name, view, start_offset, length):
+        key, start_offset = self._physical_range(name, start_offset, length)
         got = [0]
         unreported = [0]
         cb_lock = threading.Lock()
@@ -5376,7 +5539,7 @@ class S3Source:
                 self.on_bytes(name, report_now)
 
         make_kw = self._make_crt_get_kwargs(
-            name, on_body, (int(start_offset), int(length))
+            key, on_body, (int(start_offset), int(length))
         )
         s3_req = self.crt.make_request(**make_kw)
         req_holder[0] = s3_req
@@ -6503,10 +6666,10 @@ class LMCacheSource:
                     continue
                 qpath = os.path.join(root, qname)
                 try:
-                    qbytes = int(info.get("bytes") or os.path.getsize(qpath))
+                    qbytes = int(info.get("bytes") or raw.size(qpath))
                 except OSError:
                     continue
-                if qbytes <= HEADER_BYTES or not os.path.isfile(qpath):
+                if qbytes <= HEADER_BYTES or not raw.exists(qpath):
                     continue
                 b256 = info.get("b256") or (info.get("b16_chain") or [])[15::16]
                 for c_idx, dig in enumerate(b256):
@@ -7618,6 +7781,32 @@ def decode(t, g, cid, L, H, D, P, ext=(0, 0), pieces=None, piece_bytes=None):
 _SHARED_RESTORE_STREAMS: dict[tuple[int, bool], object] = {}
 
 
+def prior_compute_event(torch, stream, compute=None):
+    """Fence recycled pages at their first write, leaving H2D and decode independent."""
+    if stream is None:
+        return None
+    event = torch.cuda.Event(enable_timing=False)
+    if compute is None:
+        event.record()
+    else:
+        event.record(compute)
+    return event
+
+
+def restore_stream(torch, device):
+    """Share one restore stream per CUDA device and priority across adapters."""
+    if _env("QUAIL_KV_RESTORE_STREAM") == "0" or device.type != "cuda" or not _cuda_ready(torch):
+        return None
+    high = _env("QUAIL_KV_RESTORE_PRIORITY") != "0"
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (int(idx), high)
+    if key not in _SHARED_RESTORE_STREAMS:
+        with torch.cuda.device(idx):
+            _SHARED_RESTORE_STREAMS[key] = torch.cuda.Stream(priority=-1 if high else 0)
+    return _SHARED_RESTORE_STREAMS[key]
+
+
+
 def _parse_qcol_doc_headers(
     host_np, base_off: int, L: int, total_lo: int, cid: int
 ) -> tuple[list[int], list[int], list[int], list[int]]:
@@ -7723,6 +7912,7 @@ def _host_bytes(t, gpu_u8) -> bytes:
 def encode(t, kv, name):
     """Encode bf16 KV [L, 2, P, H, D] on the GPU; returns (payload bytes, (hi, lo))."""
     L, _, P, H, D = kv.shape
+    validate_bf16_kv(kv.dtype, name)
     if name in ("bf16z", "bf16zc", "bf16e8"):
         pairs = kv.contiguous().view(t.uint8).view(-1, 2)
         total_elems = int(pairs.shape[0])
@@ -8833,6 +9023,8 @@ class Prefetcher:
                 while True:
                     if self.closed:
                         return None
+                    if anchor in self.claimed:
+                        raise ReadCancelledError(name)
                     self._reap_nonblocking()
                     slot = self.pool.take(size)
                     if slot is not None:
@@ -9078,6 +9270,12 @@ class Prefetcher:
             w0 = time.perf_counter()
             try:
                 slot = self._take_slot(name, anchor)
+            except ReadCancelledError:
+                with self.cv:
+                    self.inflight.discard(anchor)
+                    self.reading.discard(anchor)
+                    self.cv.notify_all()
+                continue
             except RuntimeError as e:  # a file larger than the pinned memory
                 with self.cv:
                     self.inflight.discard(anchor)
@@ -9412,32 +9610,42 @@ class Prefetcher:
         return promoted
 
     def claim(self, anchor):
-        """Mark an anchor as prefilled by the GPU; its file is skipped or dropped."""
+        """Cancel one read or all private segment reads of an abandoned anchor."""
         with self.cv:
-            self.claimed.add(anchor)
-            name = self.names.get(anchor)
-            if (
-                anchor not in self.ready
-                and anchor not in self.uploaded
-                and name is not None
-            ):
-                still_needed = any(
-                    a2 != anchor and nm2 == name and a2 not in self.claimed
-                    for a2, nm2 in self.plan
-                )
-                cancel = getattr(self.source, "cancel", None)
-                if cancel is not None and not still_needed:
-                    cancel(name)
-            if anchor in self.ready:
-                slot, _, _ = self.ready.pop(anchor)
-                self.pool.give(slot)
-                self.wasted += 1
-                self.cv.notify_all()
-            if anchor in self.uploaded:
-                dslot, *_, ev = self.uploaded.pop(anchor)
-                self.upload_busy[dslot] = ev
-                self.wasted += 1
-                self.cv.notify_all()
+            # Replanning and LIMIT can cancel a document directly. Its earlier
+            # segments occupy independent slots and have no other consumer.
+            for sid in getattr(self, "_anchor_parts", {}).get(anchor, ()):
+                self._claim_locked(sid)
+            self._claim_locked(anchor)
+            self.cv.notify_all()
+
+    def _claim_locked(self, anchor):
+        if anchor in self.claimed:
+            return
+        self.claimed.add(anchor)
+        name = self.names.get(anchor)
+        if (
+            anchor not in self.ready
+            and anchor not in self.uploaded
+            and name is not None
+        ):
+            still_needed = any(
+                a2 != anchor and nm2 == name and a2 not in self.claimed
+                for a2, nm2 in self.plan
+            )
+            cancel = getattr(self.source, "cancel", None)
+            if cancel is not None and not still_needed:
+                cancel(name)
+        if anchor in self.ready:
+            slot, _, _ = self.ready.pop(anchor)
+            self.pool.give(slot)
+            self.wasted += 1
+            self.cv.notify_all()
+        if anchor in self.uploaded:
+            dslot, *_, ev = self.uploaded.pop(anchor)
+            self.upload_busy[dslot] = ev
+            self.wasted += 1
+            self.cv.notify_all()
 
     def is_ready(self, anchor) -> bool:
         """Whether `anchor`'s file is already in pinned DRAM or HBM upload pool."""
@@ -9923,6 +10131,17 @@ def _build_and_persist_lore_dump(
 
     if s3_url:
         t_s3 = time.perf_counter()
+        if _env("QUAIL_KV_LAZY_SLABS") != "0":
+            slab = f"_slabs/{qkv_name}pack"
+            if qkv_path is not None:
+                # The local manifest builder publishes all metadata in a single PUT.
+                uploaded = _upload_dump_object_to_s3(s3_url, slab, local_path=qkv_path)
+            else:
+                # A direct streaming writer has no local index. Publish metadata
+                # last so discovery can ignore incomplete or abandoned slabs.
+                uploaded = _upload_dump_object_to_s3(s3_url, slab, payload_bytes=b"".join(data_parts))
+                uploaded += _upload_dump_object_to_s3(s3_url, meta_name, payload_bytes=meta_bytes)
+            return host_write_s, 1, uploaded, time.perf_counter() - t_s3
         if qkv_path is not None and meta_path is not None:
             b_qkv = _upload_dump_object_to_s3(
                 s3_url, qkv_name, local_path=qkv_path
@@ -10231,7 +10450,7 @@ def dump_kv_tensor(
     prefix_ids,
     dump_to: str,
     model: str | None,
-    codec_name: str = "bf16z",
+    codec_name: str = "bf16e8",
     dump_mode: str = "lore",
     mm_spans=(),
     mm_meta: dict | None = None,
@@ -10246,6 +10465,10 @@ def dump_kv_tensor(
     `fp8_e4m3fn`, `fp8_e5m2`, `fp32`, `int8`, packed `nvfp4`/`int4` + optional `kv_scales`)
     into `dump_to` in LORE (`.qkv` + `.meta`) or LMCache (`.lmc` 256-token chunks) format.
     """
+    if dump_mode == "lore":
+        validate_bf16_kv(kv.dtype, codec_name)
+        if logical_dtype is not None:
+            validate_bf16_kv(logical_dtype, codec_name)
     eff_model = (
         model
         if dump_mode == "lmcache"
@@ -10531,6 +10754,8 @@ class KVStore:
         )
         self.dump_to = dump_dir()
         self.codec = codec()
+        if self.load_dir or self.dump_to:
+            validate_bf16_kv(arena_dt, self.codec)
         self.source = open_source(self.load_dir) if self.load_dir else None
         budget = _env("QUAIL_KV_DUMP_BUDGET_GB")
         self.dump_budget = None if budget is None else float(budget) * 1e9
@@ -12671,6 +12896,13 @@ class KVStore:
             keep_alive=keep_alive,
         )
 
+        # The final segment has the document ID. Earlier IDs are unique to
+        # this document even when another document reads the same file.
+        self.prefetcher._anchor_parts = {
+            a: tuple(part[0] for part in segments[:-1])
+            for a, segments in self._anchor_sub_plan.items() if len(segments) > 1
+        }
+
     def anchor_sub_ids(self, anchor: int) -> list[int]:
         subs = getattr(self, "_anchor_sub_plan", {}).get(anchor)
         return [s[0] for s in subs] if subs else [anchor]
@@ -12933,32 +13165,10 @@ class KVStore:
         return P
 
     def _restore_stream(self):
-        """Process-singleton CUDA restore stream per `(device_index, high_priority)`."""
         if _env("QUAIL_KV_RESTORE_STREAM") == "0":
             return None
-        if getattr(self, "_rstream", None) is not None:
-            return self._rstream
-        dev = self.arena.k[0].device
-        if dev.type != "cuda" or not _cuda_ready(self.torch):
-            return None
         if getattr(self, "_rstream", None) is None:
-            high = _env("QUAIL_KV_RESTORE_PRIORITY") != "0"
-            dev_idx = (
-                dev.index
-                if getattr(dev, "index", None) is not None
-                else self.torch.cuda.current_device()
-            )
-            skey = (int(dev_idx), bool(high))
-            stream = _SHARED_RESTORE_STREAMS.get(skey)
-            if stream is None:
-                with self.torch.cuda.device(dev_idx):
-                    stream = (
-                        self.torch.cuda.Stream(priority=-1)
-                        if high
-                        else self.torch.cuda.Stream()
-                    )
-                _SHARED_RESTORE_STREAMS[skey] = stream
-            self._rstream = stream
+            self._rstream = restore_stream(self.torch, self.arena.k[0].device)
         return self._rstream
 
     def _restore_payload(
@@ -13073,10 +13283,7 @@ class KVStore:
             or (self.arena.k[0].device.type == "cuda" and _cuda_ready(t))
         )
         stream = self._restore_stream() if use_cuda_events else None
-        prev_compute = None
-        if stream is not None:
-            prev_compute = t.cuda.Event(enable_timing=False)
-            prev_compute.record()
+        prev_compute = prior_compute_event(t, stream)
         began = t.cuda.Event(enable_timing=True) if use_cuda_events else None
         event = t.cuda.Event(enable_timing=True) if use_cuda_events else None
         h2d_ev = handle[2]
@@ -13297,10 +13504,7 @@ class KVStore:
         # forward pass is still reading them on stream 0. H2D copy and nvCOMP ANS
         # decode overlap freely with stream 0, and `_restore_stream` waits on
         # `prev_compute` right before writing into `arena.kv_all`.
-        prev_compute = None
-        if stream is not None:
-            prev_compute = t.cuda.Event(enable_timing=False)
-            prev_compute.record()
+        prev_compute = prior_compute_event(t, stream)
         began = t.cuda.Event(enable_timing=True)
         event = t.cuda.Event(enable_timing=True)
         ctx = t.cuda.stream(stream) if stream is not None else contextlib.nullcontext()

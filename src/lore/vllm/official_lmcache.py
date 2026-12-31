@@ -24,6 +24,52 @@ from typing import Any, Literal
 L2Tier = Literal["nvme", "fs", "s3", "s3express"]
 
 
+OFFICIAL_BUILD = "lmcache-0.5.9-mp-upstream-cuda"
+
+
+def verify_upstream(verbose: bool = False) -> str:
+    """Require unmodified installed files and a working native CUDA extension."""
+    import base64
+    import hashlib
+    from importlib.metadata import distribution
+    from importlib.util import find_spec
+
+    # The paper runners can use a wheel built against their locked torch ABI.
+    # Select it before importing LMCache, also for MP workers and the server.
+    site = os.environ.get("LORE_LMCACHE_SITE")
+    if not site and os.environ.get("LORE_RUN_ROOT"):
+        site = os.path.join(os.environ["LORE_RUN_ROOT"], "lm-build", "clean")
+    if site and os.path.isdir(site):
+        if site not in sys.path:
+            sys.path.insert(0, site)
+        inherited = os.environ.get("PYTHONPATH", "").split(os.pathsep)
+        os.environ["PYTHONPATH"] = os.pathsep.join(dict.fromkeys([site, *filter(None, inherited)]))
+    for package, pinned in (("vllm", "0.29.0"), ("lmcache", "0.5.9")):
+        dist = distribution(package)
+        spec = find_spec(package)
+        if (dist.version != pinned or not spec or not spec.origin
+                or Path(spec.origin).resolve() != dist.locate_file(f"{package}/__init__.py").resolve()):
+            raise RuntimeError(f"Expected upstream {package}=={pinned} with matching package metadata")
+        files = [f for f in dist.files or () if str(f).startswith(package + "/")
+                 and (f.suffix == ".py" or package == "lmcache" and f.suffix == ".so")]
+        if not files:
+            raise RuntimeError(f"Missing wheel RECORD for {package}")
+        for f in files:
+            if not f.hash or f.hash.mode != "sha256":
+                raise RuntimeError(f"Missing SHA256 for {f}")
+            with dist.locate_file(f).open("rb") as handle:
+                digest = hashlib.file_digest(handle, "sha256").digest()
+            if base64.urlsafe_b64encode(digest).decode().rstrip("=") != f.hash.value:
+                raise RuntimeError(f"Modified {f}. Use an unmodified upstream installation.")
+        if verbose:
+            print(f"[verify] {package}=={pinned} verified {len(files)} files at {spec.origin}")
+
+    import torch  # noqa: F401
+    import lmcache.cuda_ops  # noqa: F401
+    from lmcache.integration.vllm.lmcache_mp_connector import LMCacheMPConnector  # noqa: F401
+    return OFFICIAL_BUILD
+
+
 def find_free_port(host: str = "127.0.0.1") -> int:
     """Return an available TCP port on ``host``."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -272,6 +318,36 @@ class OfficialLMCacheServer:
             except Exception:
                 continue
         return False
+
+    def cache_metrics(self) -> dict[str, float]:
+        """Return cache and I/O counters from the live MP process."""
+        counters = {}
+        for line in self.fetch_metrics().splitlines():
+            if not line or line.startswith("#"):
+                continue
+            key, _, value = line.rpartition(" ")
+            if any(word in key.lower() for word in ("l2", "hit", "retrieve", "store", "prefetch", "lookup")):
+                try:
+                    counters[key] = float(value)
+                except ValueError:
+                    continue
+        return counters
+
+    def drain_stores(self, timeout_s: float = 600.0, *, require_writes=False) -> dict[str, float]:
+        """Do not mark a population complete while MP still has L2 writes pending."""
+        start = time.monotonic()
+        while time.monotonic() - start < timeout_s:
+            metrics = self.cache_metrics()
+            submitted = sum(v for k, v in metrics.items() if "l2_store_submitted_objects" in k)
+            completed = sum(v for k, v in metrics.items() if "l2_store_completed_objects" in k)
+            if submitted > 0 and completed >= submitted:
+                return metrics
+            if submitted == 0 and metrics and not require_writes and time.monotonic() - start >= 2:
+                return metrics
+            if self._proc is not None and self._proc.poll() is not None:
+                raise RuntimeError("LMCache MP exited while draining stores")
+            time.sleep(0.5)
+        raise TimeoutError("LMCache L2 writes did not complete or metrics were unavailable")
 
     def fetch_metrics(self) -> str:
         """Return Prometheus metrics text from the server's HTTP endpoint."""

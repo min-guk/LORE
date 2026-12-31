@@ -14,6 +14,10 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+# Connector provenance is distinct from the shared cost and admission policy.
+# v3 keeps the physical start of a record separate from its priced start.
+VLLM_RESTORE_VERSION = "bounded-wave-v3"
+
 CodecName = Literal[
     "bf16e8",
     "bf16z",
@@ -32,6 +36,40 @@ PlanPolicy = Literal["cost", "all", "none"]
 ColumnarPolicy = Literal["off", "auto", "force"]
 ColumnarExecMode = Literal["auto", "fast", "memory_efficient"]
 EarlyExitPolicy = Literal["off", "auto", "logit_lens", "pilot_ltt", "pilot_crc"]
+
+
+def primary_policy_env() -> dict[str, str]:
+    """Shared BF16 LORE settings for the primary Quail and vLLM comparisons.
+
+    ADAPTIVE enables speculative reads for *all* planned prefills. Throughput-
+    driven promotion of pending work uses the normal native replanning path.
+    """
+    return {
+        "LORE_KV_SELECTOR": "native",
+        "LORE_KV_BF16_ONLY": "1",
+        "LORE_KV_CONTRACT_LOOKAHEAD": "1",
+        "QUAIL_KV_PLAN": "calibrated",
+        "QUAIL_KV_PLAN_SUFFIX": "1",
+        "QUAIL_KV_REPLAN": "1",
+        "QUAIL_KV_PREFETCH": "1",
+        "QUAIL_KV_ADAPTIVE": "0",
+        "QUAIL_KV_FALLBACK": "1",
+        "QUAIL_KV_NAIVE_OVERLAP": "0",
+        "QUAIL_KV_RESTORE_STREAM": "1",
+        "QUAIL_KV_CODEC": "bf16e8",
+    }
+
+
+def primary_policy_manifest() -> dict[str, Any]:
+    """Make the shared policy reproducible independently of block layouts."""
+    import hashlib
+
+    root = Path(__file__).parent / "core"
+    hashes = {
+        name: hashlib.sha256((root / name).read_bytes()).hexdigest()
+        for name in ("kv_policy.py", "kv_store.py")
+    }
+    return {"settings": primary_policy_env(), "sources": hashes}
 
 
 @dataclass(frozen=True)
@@ -57,7 +95,7 @@ class PlannerConfig:
 
     mode: PlanPolicy = "cost"
     enable_tree_dp: bool = True
-    enable_join_anchor_flip: bool = True
+    enable_join_anchor_flip: bool = False
     min_join_reuse_degree: int = 2
     contract_max_suffix_tokens: int = 256
     hbm_headroom_gb: float = 6.25
@@ -77,9 +115,9 @@ class EarlyExitConfig:
 
 @dataclass(frozen=True)
 class CLOREConfig:
-    """Columnar Layer-Major (`QCOL2`) O(1) 2-layer execution configuration."""
+    """Columnar Layer-Major (`QCOL2`) O(1) 2-layer execution configuration (disabled by default)."""
 
-    policy: ColumnarPolicy = "auto"
+    policy: ColumnarPolicy = "off"
     execution_mode: ColumnarExecMode = "auto"
     layer_slab_gb: float = 2.0
     hbm_cache_gb: float = 0.0
@@ -107,7 +145,7 @@ class LOREConfig:
         dump_dir: str | None = None,
         codec: CodecName = "bf16e8",
         plan_mode: PlanPolicy = "cost",
-        columnar: ColumnarPolicy = "auto",
+        columnar: ColumnarPolicy = "off",
         columnar_exec_mode: ColumnarExecMode = "auto",
         layer_slab_gb: float = 2.0,
         hbm_cache_gb: float = 0.0,

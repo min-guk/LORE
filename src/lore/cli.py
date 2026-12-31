@@ -245,7 +245,7 @@ def main(argv: list[str] | None = None) -> int:
     p_exp.add_argument("--hbm-gb", type=float, default=4.0, help="Available KV HBM budget in GiB")
     p_exp.add_argument("--slab-gb", type=float, default=1.0, help="Per-slot CLORE 2-layer slab GiB")
     p_exp.add_argument("--suffix-tokens", type=int, default=32)
-    p_exp.add_argument("--qcol2", action="store_true", default=True, help="Assume QCOL2 dataset is available")
+    p_exp.add_argument("--qcol2", action="store_true", default=False, help="Assume QCOL2 dataset is available")
     p_exp.add_argument("--no-qcol2", action="store_false", dest="qcol2")
     p_exp.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 

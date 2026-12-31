@@ -34,6 +34,11 @@ from lore.runtime.multimodal import (
     qwen_omni_audio_tokens,
     qwen_omni_image_tokens,
 )
+# Executed by absolute path from the paper launcher, outside the LORE checkout.
+if not __package__:
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 from benchmarks.multimodal.sembench_all55 import (
     SemBenchLoader,
     execute_sembench_query,
@@ -1016,6 +1021,10 @@ def main() -> None:
         help="Print resolved execution / ablation plan and env overrides without running",
     )
     args = parser.parse_args()
+    if (args.benchmark == "sembench" and args.action == "run"
+            and (os.environ.get("LORE_SEMBENCH_MAIN") == "1" or args.mode == "lmcache_official")
+            and os.environ.get("VLLM_BATCH_INVARIANT", "0") != "0"):
+        parser.error("SemBench main measurements require VLLM_BATCH_INVARIANT=0")
     initial_join_flip = os.environ.get("QUAIL_LORE_JOIN_FLIP")
     initial_kv_codec = os.environ.get("QUAIL_KV_CODEC")
 
@@ -1088,79 +1097,6 @@ def main() -> None:
     os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
     os.environ.pop("PYTORCH_ALLOC_CONF", None)
     os.makedirs(args.output_dir, exist_ok=True)
-    if (
-        ("fig12d_sembench_scale" in str(args.output_dir) or "vl_32b" in str(args.output_dir))
-        and not os.path.isfile("/mnt/nvme/results/v2_node1/fig1c_vllm_s3_motivation/done.marker")
-    ):
-        fig1c_py = "/mnt/nvme/repos/VLDB-Paper-KVReuse/scripts/aws_launch/run_fig1c_vllm_motivation.py"
-        if os.path.isfile(fig1c_py):
-            import subprocess
-            import sys
-
-            print(
-                "=== [T-Fig1c Priority Hook] VL-32B ecomm complete! Running Fig. 1(c) vLLM V1 4-Way Cold S3 Motivation before mmqa ===",
-                flush=True,
-            )
-            clean_env = dict(os.environ)
-            for _k in ("QUAIL_KV_HEADROOM_GB", "QUAIL_LMC_SKIP_DISK_CONVERT", "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
-                clean_env.pop(_k, None)
-            subprocess.call(
-                [
-                    sys.executable,
-                    fig1c_py,
-                    "--device",
-                    "h100-sxm",
-                    "--model",
-                    "qwen3-14b-bf16",
-                    "--sf",
-                    "0.1",
-                    "--queries",
-                    "IMDB-1,SALES-1,CUAD-5,SUPPORT-1",
-                    "--warmup",
-                    "1",
-                    "--repeats",
-                    "3",
-                    "--s3-bf16z-root",
-                    "s3://lore-vldb-us-east-2-625915740367/quail-b-14b/bf16z",
-                    "--lmcache-s3-bucket",
-                    "lore-vldb-us-east-2-625915740367",
-                    "--s3-region",
-                    "us-east-2",
-                    "--io-profile",
-                    "/mnt/nvme/results/v2_node1/s3_profile_v2_node1_crt.json",
-                    "--gpu-mem-util",
-                    "0.88",
-                    "--lmcache-l1-gb",
-                    "48.0",
-                    "--output-dir",
-                    "/mnt/nvme/results/v2_node1/fig1c_vllm_s3_motivation",
-                ],
-                env=clean_env,
-            )
-            subprocess.call(
-                [
-                    "aws",
-                    "s3",
-                    "sync",
-                    "/mnt/nvme/results/v2_node1/",
-                    "s3://lore-vldb-us-east-2-625915740367/results/v2_node1/",
-                    "--region",
-                    "us-east-2",
-                    "--only-show-errors",
-                ]
-            )
-            subprocess.call(
-                [
-                    "aws",
-                    "s3",
-                    "sync",
-                    "/mnt/nvme/results/v2_node2/",
-                    "s3://lore-vldb-us-east-2-625915740367/results/v2_node2/",
-                    "--region",
-                    "us-east-2",
-                    "--only-show-errors",
-                ]
-            )
     if (
         args.action == "run"
         and args.mode == "load_all"
@@ -1241,6 +1177,11 @@ def main() -> None:
         run_store: str | None,
         extra_env: dict[str, str] | None = None,
     ) -> list[dict[str, Any]]:
+        shared_policy = None
+        if os.environ.get("LORE_SEMBENCH_MAIN") == "1" and run_mode == "lore":
+            from lore.config import primary_policy_manifest
+            shared_policy = primary_policy_manifest()
+            extra_env = {**(extra_env or {}), **shared_policy["settings"], "LORE_KV_PLAN": "calibrated"}
         for k in _ABLATION_RESET_KEYS:
             os.environ.pop(k, None)
         if initial_join_flip is not None:
@@ -1347,11 +1288,44 @@ def main() -> None:
                             drop_os_page_cache(
                                 run_store, drop_system_caches=args.drop_system_caches
                             )
+                srv = getattr(backend, "_official_lmcache_server", None)
                 for qid in qids:
+                    if srv is not None:
+                        srv.drain_stores()
+                        if not srv.clear_l1():
+                            raise RuntimeError(f"Cannot clear LMCache L1 before {qid}")
+                        before = srv.cache_metrics()
                     rec = execute_sembench_query(rt, sb_loader, qid)
+                    if srv is not None:
+                        after = srv.drain_stores()
+                        rec["lmcache_l2_metrics"] = {
+                            k: value - before.get(k, 0) for k, value in after.items()
+                            if value != before.get(k, 0)
+                        }
+                        rec["lmcache_l2_tier"] = os.environ["LMCACHE_L2_TIER"]
+                        if not rec["lmcache_l2_metrics"]:
+                            raise RuntimeError(f"No MP activity for {qid}")
                     rec["mode"] = run_tag
+                    if srv is not None:
+                        from lore.vllm.official_lmcache import OFFICIAL_BUILD
+                        rec["implementation"] = OFFICIAL_BUILD
+                    elif os.environ.get("LORE_SEMBENCH_MAIN") == "1":
+                        rec["implementation"] = "shared-v2"
+                        if shared_policy is not None:
+                            rec["shared_policy"] = shared_policy
+                            from lore.config import VLLM_RESTORE_VERSION
+                            rec["restore"] = VLLM_RESTORE_VERSION
+                    rec["batch_invariant"] = os.environ.get("VLLM_BATCH_INVARIANT", "0") == "1"
                     rec["benchmark"] = "sembench"
                     recs.append(rec)
+                    if srv is not None or os.environ.get("LORE_SEMBENCH_MAIN") == "1":
+                        # Checkpoint only complete, measured queries for selective resume.
+                        cache = Path(args.output_dir) / f"sembench_{run_tag}_results.json"
+                        by_id = {r["query_id"]: r for r in json.loads(cache.read_bytes())} if cache.exists() else {}
+                        by_id[qid] = rec
+                        temp = cache.with_suffix(".tmp")
+                        temp.write_text(json.dumps(list(by_id.values()), indent=2))
+                        temp.replace(cache)
 
             if args.benchmark in ("udabench", "all"):
                 u_loader = UDABenchLoader()
@@ -1397,8 +1371,9 @@ def main() -> None:
                     recs = merged
             except Exception:
                 pass
-        with open(out_path, "w") as f:
+        with open(out_path + ".tmp", "w") as f:
             json.dump(recs, f, indent=2)
+        os.replace(out_path + ".tmp", out_path)
         print(f"Saved {len(recs)} query records -> {out_path}", flush=True)
         return recs
 
@@ -1474,6 +1449,56 @@ def main() -> None:
             flush=True,
         )
         return
+
+    main_run = (os.environ.get("LORE_SEMBENCH_MAIN") == "1"
+                and args.mode in ("recompute", "lore"))
+    official_run = args.mode == "lmcache_official" and os.environ.get("LMCACHE_L2_TIER")
+    if official_run:
+        from lore.vllm.official_lmcache import verify_upstream
+        verify_upstream(verbose=True)
+    if args.benchmark == "sembench" and (main_run or official_run):
+        import subprocess
+        import sys
+
+        tier = os.environ.get("LMCACHE_L2_TIER")
+        result_file = Path(args.output_dir) / f"sembench_{args.mode}_results.json"
+        existing = json.loads(result_file.read_bytes()) if result_file.exists() else []
+        from lore.vllm.official_lmcache import OFFICIAL_BUILD
+        expected = OFFICIAL_BUILD if official_run else "shared-v2"
+        primary = None
+        if main_run and args.mode == "lore":
+            from lore.config import VLLM_RESTORE_VERSION, primary_policy_manifest
+            primary = primary_policy_manifest()
+        done = {r["query_id"] for r in existing if r.get("implementation") == expected and r.get("output_multiset_sha256")
+                if r.get("mode") == args.mode and r.get("batch_invariant", False) is False
+                and float(r.get("wall_s") or 0) > 0
+                and not r.get("error") and (primary is None or (
+                    r.get("shared_policy") == primary and r.get("restore") == VLLM_RESTORE_VERSION))
+                and (main_run or (r.get("lmcache_l2_tier") == tier
+                                  and any((r.get("lmcache_l2_metrics") or {}).values())))}
+        needed = [q for q in list_all_55_queries()
+                  if not args.scenario or q.lower().startswith(args.scenario.lower())]
+        if args.queries:
+            needed = [q for q in needed if q in args.queries.split(",")]
+        if args.max_queries > 0:
+            needed = needed[:args.max_queries]
+        if not needed:
+            raise ValueError("No matching SemBench queries")
+        missing = [q for q in needed if q not in done]
+        if not missing:
+            return
+        if official_run and not os.environ.get("LORE_LMC_POPULATE"):
+            # Use a fresh server for the measurement, with only persistent L2 shared.
+            populate = Path(args.output_dir) / "populate"
+            if tier in ("nvme", "fs") and not any(Path(os.environ["LMCACHE_L2_PATH"]).iterdir()):
+                (populate / result_file.name).unlink(missing_ok=True)
+            subprocess.run(
+                [sys.executable, *sys.argv, "--output-dir", str(populate),
+                 "--queries", ",".join(missing)], check=True,
+                env=dict(os.environ, LORE_LMC_POPULATE="1"),
+            )
+        args.queries = ",".join(missing)
+        args.patch_existing = True
 
     out_cand_mode = os.path.join(args.output_dir, f"{args.benchmark}_{args.mode}_results.json")
     if (
