@@ -858,7 +858,7 @@ class _ConnectorHub:
                     except (ValueError, KeyError, TypeError):
                         continue
                 self.meta_index = idx
-                self.parent_names = kv_store.parent_record_counts(idx)
+                self.parent_links = kv_store.parent_record_links(idx)
                 self.stored_b16_prefixes = b16_pref
                 self.has_delta_segments = has_delta
                 self._trie_root = None
@@ -2213,7 +2213,7 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                     _HUB.source,
                     planned=len(load_plan),
                     persistent=True,
-                    parent_names=getattr(_HUB, "parent_names", ()) if _HUB.mode == "lore" else (),
+                    parent_links=getattr(_HUB, "parent_links", None) if _HUB.mode == "lore" else None,
                 )
                 _HUB.prefetcher = pf
             for anchor, _ in load_plan:

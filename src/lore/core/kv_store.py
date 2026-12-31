@@ -8320,8 +8320,9 @@ class PinnedPool:
         # Only idle records can consume space that would otherwise be free.
         self.parents = {}
         self._parent_slots = {}
-        self._idle = collections.OrderedDict()
-        self._branch_idle = collections.OrderedDict()
+        # Oldest first within each tier. Pending demand outranks fan-out.
+        self._idle = [{} for _ in range(4)]
+        self._demand = collections.Counter()
         self.branch_names = frozenset()
         self._idle_bytes = 0
         self.parent_reuse = collections.Counter()
@@ -8358,14 +8359,57 @@ class PinnedPool:
         """Whether a file of size bytes can ever be held."""
         return size <= (self.capacity if self.ranges else self.largest)
 
-    def take(self, size):
-        """An id holding size bytes, or None while nothing that large is free."""
+    def take(self, size, *, protect_pending=False):
+        """Allocate a slot. Optional staging cannot displace a pending parent."""
         slot = self._allocate(size)
-        while slot is None and self._idle_bytes:
-            self._drop_idle()
-            self.parent_reuse["evicted"] += 1
-            slot = self._allocate(size)
-        return slot
+        if slot is not None or not self._idle_bytes or not self.fits(size):
+            return slot
+        # Do not discard a single record unless this allocation can progress.
+        victims = self._reclaimable(size) if self.ranges else [self._oldest()]
+        if not victims:
+            return None
+        if protect_pending and any(self._parent_slots[v] in self._demand for v in victims):
+            return None
+        for victim in victims:
+            self._drop_idle(victim, "pressure")
+        return self._allocate(size)
+
+    def _aligned(self, size):
+        # Only starts require alignment. The pool may end mid-page.
+        return min(self.capacity, -(-size // _ALIGN) * _ALIGN)
+
+    def _reclaimable(self, size):
+        """Find a contiguous window of free and idle bytes, never crossing a live slot."""
+        need = self._aligned(size)
+        if self.free_bytes() < need:
+            return ()
+        # Scan both ends once after ordering by offset. Minimize discarded
+        # bytes in the most valuable tier first. Free spans cost nothing.
+        spans = [(offset, n, None, 0) for offset, n in self.spans]
+        for tier, idle in enumerate(self._idle):
+            spans.extend((*self.held[slot], slot, tier) for slot in idle)
+        spans.sort()
+        best = None
+        left = end = 0
+        cost = [0] * len(self._idle)
+        for right, (offset, n, slot, tier) in enumerate(spans):
+            if offset != end:
+                left = right
+                cost = [0] * len(self._idle)
+            end = offset + n
+            if slot is not None:
+                cost[tier] += n
+            while left <= right and end - spans[left][0] >= need:
+                score = tuple(reversed(cost))
+                if best is None or score < best[0]:
+                    best = (score, left, right)
+                _, length, old, level = spans[left]
+                if old is not None:
+                    cost[level] -= length
+                left += 1
+        if best is None:
+            return ()
+        return [s for _, _, s, _ in spans[best[1] : best[2] + 1] if s is not None]
 
     def _allocate(self, size):
         if not self.ranges:
@@ -8376,9 +8420,7 @@ class PinnedPool:
             return slot
         if size > self.capacity:
             return None
-        # Only starts require alignment. A request using the entire pool
-        # must still fit when its configured GB limit ends mid-page.
-        need = min(self.capacity, -(-size // _ALIGN) * _ALIGN)
+        need = self._aligned(size)
         for i, (offset, length) in enumerate(self.spans):
             if length >= need:
                 if length == need:
@@ -8399,17 +8441,47 @@ class PinnedPool:
             self.parents[name] = (slot, hdr, n)
             self._parent_slots[slot] = name
 
-    def _drop_idle(self):
-        # Prefer a parent shared by multiple branches over a linear delta.
-        # Both lists are LRU, draw on the same budget, and are reclaimable.
-        slot, held = (self._idle or self._branch_idle).popitem(last=False)
-        self._idle_bytes -= held
-        del self.parents[self._parent_slots.pop(slot)]
+    def _tier(self, name):
+        return 2 * (name in self._demand) + (name in self.branch_names)
+
+    def adjust_demand(self, name, delta, links):
+        """Track active subtrees, not copies of every root-to-leaf path.
+
+        Each child contributes one reference while its subtree has any
+        unconsumed plan entries. Stop at the first unchanged ancestor.
+        """
+        while name is not None:
+            before = self._tier(name)
+            self._demand[name] += delta
+            if not self._demand[name]:
+                del self._demand[name]
+            after = self._tier(name)
+            if before == after:
+                break
+            item = self.parents.get(name)
+            if item and item[0] in self._idle[before]:
+                slot = item[0]
+                self._idle[after][slot] = self._idle[before].pop(slot)
+            name = links.get(name)
+
+    def _oldest(self):
+        return next(next(iter(queue)) for queue in self._idle if queue)
+
+    def _drop_idle(self, slot, reason=None):
+        name = self._parent_slots.pop(slot)
+        self._idle_bytes -= self._idle[self._tier(name)].pop(slot)
+        del self.parents[name]
+        if reason:
+            self.parent_reuse["evicted"] += 1
+            self.parent_reuse["evicted_" + reason] += 1
+            if name in self._demand:
+                self.parent_reuse["evicted_pending"] += 1
         self.give(slot)
 
     def clear_parents(self):
         while self._idle_bytes:
-            self._drop_idle()
+            self._drop_idle(self._oldest())
+        self._demand.clear()
         self.parents.clear()
         self._parent_slots.clear()
 
@@ -8420,7 +8492,7 @@ class PinnedPool:
         self._next_alias -= 1
         # Transfer an idle reference or add one to a live reader. In both
         # cases the completion event belongs to the new alias alone.
-        idle = self._branch_idle if slot in self._branch_idle else self._idle
+        idle = self._idle[self._tier(self._parent_slots.get(slot))]
         if slot in idle:
             self._idle_bytes -= idle.pop(slot)
         else:
@@ -8446,13 +8518,10 @@ class PinnedPool:
             # Match the batched restore hold cap of half the pool. Any
             # allocation (including a coalesced GET) can reclaim idle bytes.
             if held <= self.capacity // 2:
-                branching = self._parent_slots[slot] in self.branch_names
-                idle = self._branch_idle if branching else self._idle
-                idle[slot] = held
+                self._idle[self._tier(self._parent_slots[slot])][slot] = held
                 self._idle_bytes += held
                 while self._idle_bytes > self.capacity // 2:
-                    self._drop_idle()
-                    self.parent_reuse["evicted"] += 1
+                    self._drop_idle(self._oldest(), "budget")
                 self.parent_reuse["peak_pinned_bytes"] = max(
                     self._idle_bytes, self.parent_reuse["peak_pinned_bytes"]
                 )
@@ -8495,12 +8564,19 @@ def active_prefetch() -> bool:
     return any(pf.has_pending_io() for pf in pfs)
 
 
+def parent_record_links(index, leaves=None):
+    """Physical child -> parent. Include leaves hidden by an aligned digest."""
+    links = {}
+    for records in (index, leaves or {}):
+        for child in records.values():
+            parent = index.get(child[-1])
+            if parent and parent[0] != child[0] and parent[1] < parent[2] == child[1] < child[2]:
+                links[child[0]] = parent[0]
+    return links
+
+
 def parent_record_counts(index):
-    """Count child edges. Both indexes store name first and parent digest last."""
-    return collections.Counter(
-        index[entry[-1]][0] for entry in index.values()
-        if entry[-1] and entry[-1] in index
-    )
+    return collections.Counter(parent_record_links(index).values())
 
 
 class Prefetcher:
@@ -8516,6 +8592,7 @@ class Prefetcher:
         persistent: bool = False,
         keep_alive: bool = False,
         parent_names=(),
+        parent_links=None,
     ):
         """Start reading.
 
@@ -8533,6 +8610,8 @@ class Prefetcher:
                 waves can append reads without aliasing shared buffers.
             keep_alive: Keep reader threads alive until `release_keep_alive()` is
                 called (e.g. awaiting an online selectivity/limit replan).
+            parent_links: Physical child-to-parent edges for pending reuse hints.
+            parent_names: Eligible parents when no edge index is available.
         """
         self.limits = dict(limits or {})  # anchor -> bytes of its file to read
         self.persistent = bool(persistent)
@@ -8657,12 +8736,18 @@ class Prefetcher:
         self.slots = self.pool.slots  # id -> tensor of a slot that holds a file
         # Only immutable, complete BF16 parent records qualify. These references
         # come out of the existing pinned pool, never a second host allocation.
-        self._parents = collections.Counter(parent_names) if (
+        self._parent_links = parent_links or {}
+        self._pending_parents = {}
+        candidates = self._parent_links.values() if self._parent_links else parent_names
+        self._parents = collections.Counter(candidates) if (
             _env("QUAIL_KV_REUSE_PARENTS") != "0" and not self.decode_cpu
             and not isinstance(source, (LMCacheSource, QcolRollingDocSource))
         ) else {}
         self.pool.branch_names = frozenset(name for name, n in self._parents.items() if n > 1)
         self.parent_reuse = self.pool.parent_reuse
+        if self._parents:
+            for anchor, name in self.plan:
+                self._expect_parent(anchor, name)
         readers = _env("QUAIL_KV_READERS")
         num = int(readers) if readers is not None else self._default_readers()
         self.num_readers = num
@@ -9184,6 +9269,20 @@ class Prefetcher:
         """Bytes this prefetcher reads of the anchor's file."""
         return self.limits.get(anchor) or self.source.size(name)
 
+    def _expect_parent(self, anchor, name):
+        # A read can finish well before the scheduler actually restores it.
+        # Retire the hint on consumption or cancellation, never on I/O completion.
+        if self._parents and anchor not in self._pending_parents:
+            record = name if name in self._parents else self._parent_links.get(name)
+            if record is not None:
+                self._pending_parents[anchor] = record
+                self.pool.adjust_demand(record, 1, self._parent_links)
+
+    def _retire_parent(self, anchor):
+        record = getattr(self, "_pending_parents", {}).pop(anchor, None)
+        if record is not None:
+            self.pool.adjust_demand(record, -1, self._parent_links)
+
     def _remember_parent(self, anchor, name, slot, hdr, n):
         """Called with cv held, after the physical read and before upload."""
         if (name not in self._parents or self.limits.get(anchor) or self.closed
@@ -9211,6 +9310,25 @@ class Prefetcher:
 
     def take_parent(self, name, reason):
         return self.take_parents([name], reason)[0]
+
+    def try_parent_slot(self, name, size):
+        """Use spare space for a demand miss without waiting or displacing future users."""
+        if name not in self._parents:
+            return None
+        with self.cv:
+            if self.closed or not self.pool.fits(size):
+                return None
+            self._reap_nonblocking()
+            return self.pool.take(size, protect_pending=True)
+
+    def finish_parent_slot(self, name, slot, hdr, n, event):
+        """Publish only successful full reads. The DMA still owns the original handle."""
+        with self.cv:
+            if hdr is not None:
+                self._remember_parent(None, name, slot, hdr, n)
+                self.parent_reuse["demand_staged"] += 1
+            self.busy[slot] = event
+            self.cv.notify_all()
 
     def _take_slot(self, name, anchor=None):
         try:
@@ -9817,6 +9935,7 @@ class Prefetcher:
                     insert_at = max(self.next, self.planned)
                     self.plan.insert(insert_at, (a, name))
                     self.names[a] = name
+                    self._expect_parent(a, name)
                     self.planned = insert_at + 1
                 promoted.append(a)
             if promoted:
@@ -9842,6 +9961,7 @@ class Prefetcher:
         if anchor in self.claimed:
             return
         self.claimed.add(anchor)
+        self._retire_parent(anchor)
         name = self.names.get(anchor)
         if (
             anchor not in self.ready
@@ -9883,6 +10003,7 @@ class Prefetcher:
                     )
                 self._reap()
                 self.cv.wait(0.005)
+            self._retire_parent(anchor)
             if anchor in self.uploaded:
                 dslot, hdr, n, pieces, ev = self.uploaded.pop(anchor)
                 return (
@@ -9933,6 +10054,7 @@ class Prefetcher:
                     raise self.error
                 self._reap()
                 self.cv.wait(0.01)
+            self._retire_parent(anchor)
             if anchor in self.ready:
                 slot, hdr, n = self.ready.pop(anchor)
                 return self.slots[slot], hdr, n, slot
@@ -10018,6 +10140,7 @@ class Prefetcher:
                 self._order_index[anchor] = idx_p
                 self.names[anchor] = name
                 self.plan.append((anchor, name))
+                self._expect_parent(anchor, name)
                 if slabs_dict:
                     si = slabs_dict.get(name)
                     if si is not None:
@@ -10037,6 +10160,7 @@ class Prefetcher:
         started = time.perf_counter()
         with self.cv:
             self.closed = True
+            self._pending_parents.clear()
             self.pool.clear_parents()
             cancel = getattr(self.source, "cancel", None)
             if cancel is not None:
@@ -13126,7 +13250,9 @@ class KVStore:
             pf_items,
             self.source,
             pf_planned if planned is not None else None,
-            parent_names=parent_record_counts(getattr(self, "_seg_by_b16", {})),
+            parent_links=parent_record_links(
+                getattr(self, "_seg_by_b16", {}), getattr(self, "_seg_by_full_sha", {})
+            ),
             limits=limits,
             keep_alive=keep_alive,
         )
@@ -14005,16 +14131,32 @@ class KVStore:
         self._wait_direct_copy()
         t0 = time.perf_counter()
         expected = self.source.size(name)
-        buf = self._buffer(expected)
-        size = self.source.read_into(name, memoryview(buf.numpy()))
-        if size != expected and not isinstance(self.source, LMCacheSource):
-            raise IOError(f"Short KV record: expected {expected}, got {size}")
-        hdr = parse_header(bytes(buf[:HEADER_BYTES].numpy()))
-        t1 = time.perf_counter()
-        P = self._restore(buf, hdr, size - HEADER_BYTES, key, prefix_ids, start_off=start)
+        pf = self.prefetcher
+        reserve = getattr(pf, "try_parent_slot", None)
+        slot = reserve(name, expected) if reserve is not None and reason == "prefix_gap" else None
+        buf = pf.slots[slot][:expected] if slot is not None else self._buffer(expected)
         dev = self.arena.k[0].device
-        if dev.type == "cuda" and _cuda_ready(self.torch) and getattr(self, "_direct_copy", None) is None:
-            self.torch.cuda.synchronize(dev)
+        gpu = dev.type == "cuda" and _cuda_ready(self.torch)
+        try:
+            size = self.source.read_into(name, memoryview(buf.numpy()))
+            if size != expected and not isinstance(self.source, LMCacheSource):
+                raise IOError(f"Short KV record: expected {expected}, got {size}")
+            hdr = parse_header(bytes(buf[:HEADER_BYTES].numpy()))
+            t1 = time.perf_counter()
+            P = self._restore(buf, hdr, size - HEADER_BYTES, key, prefix_ids, start_off=start)
+            if gpu and getattr(self, "_direct_copy", None) is None:
+                self.torch.cuda.synchronize(dev)
+        except BaseException:
+            if slot is not None:
+                # A failing decoder may already have scheduled an asynchronous copy.
+                if gpu:
+                    self.torch.cuda.synchronize(dev)
+                pf.finish_parent_slot(name, slot, None, 0, None)
+            raise
+        if slot is not None:
+            event = getattr(self, "_direct_copy", None)
+            pf.finish_parent_slot(name, slot, hdr, size - HEADER_BYTES, event)
+            self._direct_copy = None
         self._record_direct_read(reason, size, t1 - t0)
         self.copy_s += time.perf_counter() - t1
         self.loaded_documents += 1

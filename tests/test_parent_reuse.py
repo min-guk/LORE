@@ -148,7 +148,8 @@ def test_never_publish_a_partial_parent(records):
         pf.close()
 
 
-def test_bf16e8_replay_and_direct_copy_fences(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stage_miss", [False, True])
+def test_bf16e8_replay_and_direct_copy_fences(tmp_path, monkeypatch, stage_miss):
     t = pytest.importorskip("torch")
     if not t.cuda.is_available():
         pytest.skip("requires a CUDA device")
@@ -197,7 +198,8 @@ def test_bf16e8_replay_and_direct_copy_fences(tmp_path, monkeypatch):
         store.prefetched_documents
     ) = 0
     store.read_s = store.wait_s = store.copy_s = 0.0
-    store.prefetcher = pf = kv.Prefetcher(t, [(0, paths[0])], source, parent_names={paths[0]})
+    parents = set(paths) if stage_miss else {paths[0]}
+    store.prefetcher = pf = kv.Prefetcher(t, [(0, paths[0])], source, parent_names=parents)
     try:
         ids = list(range(n))
         assert store._load_prefetched(0, ids, 0) == n
@@ -208,8 +210,9 @@ def test_bf16e8_replay_and_direct_copy_fences(tmp_path, monkeypatch):
             expected[:, :, table[key * n + skip : (key + 1) * n]] = samples[i][:, :, skip:]
         store._wait_direct_copy()
         assert t.equal(whole.cpu().view(t.int16), expected)
-        assert pf.parent_reuse["prefix_gap_hits"] == 1
-        assert store.direct_read_stats["prefix_gap"]["records"] == 3
+        assert pf.parent_reuse["prefix_gap_hits"] == (3 if stage_miss else 1)
+        assert pf.parent_reuse["demand_staged"] == int(stage_miss)
+        assert store.direct_read_stats["prefix_gap"]["records"] == (1 if stage_miss else 3)
     finally:
         pf.close()
         source.close()
@@ -390,4 +393,181 @@ def test_idle_chain_survives_until_target_revisit_without_reserving_another_pool
     reclaim = pool.take(pool.capacity)
     assert reclaim is not None and not pool.parents
     pool.give(reclaim)
+    assert pool.free_bytes() == pool.capacity
+
+
+def _page_pool(t, monkeypatch, pages):
+    monkeypatch.setenv("LORE_KV_PINNED_GB", str(pages * 4096 / 1e9))
+    pool = kv.PinnedPool(t)
+    assert pool.capacity == pages * 4096
+    return pool
+
+
+def test_pressure_reclaims_only_a_useful_contiguous_window(records, monkeypatch):
+    """A live DMA between two holes prevents both holes from satisfying one read."""
+    t, _, names, _ = records
+    pool = _page_pool(t, monkeypatch, 6)
+    a, live, b, space, c, end = [pool.take(4096) for _ in range(6)]
+    for name, slot in zip(names, (a, b, c)):
+        pool.remember_parent(name, slot, (), 4032)
+        pool.give(slot)
+    pool.give(space)
+    pool.adjust_demand(names[1], 1, {})
+    assert pool.free_bytes() == 4 * 4096
+    assert pool.take(3 * 4096 + 1) is None
+    assert set(pool.parents) == set(names)
+    assert pool.parent_reuse["evicted"] == 0
+    picked = pool.take(4097)
+    assert pool.held[picked] == (3 * 4096, 8192)
+    assert set(pool.parents) == set(names[:2])
+    assert pool.parent_reuse["evicted_pressure"] == 1
+    assert pool.parent_reuse["evicted_pending"] == 0
+    for slot in (picked, live, end):
+        pool.give(slot)
+    # Demand is a hint. A full-size read must still be able to make progress.
+    whole = pool.take(pool.capacity)
+    assert whole is not None and not pool.parents
+    assert pool.parent_reuse["evicted_pending"] == 1
+    pool.give(whole)
+    pool.clear_parents()
+    assert pool.spans == [(0, pool.capacity)]
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_budget_keeps_pending_linear_parent_ahead_of_unused_branch(records, monkeypatch, fixed):
+    t, _, (a, b, c), _ = records
+    if fixed:
+        monkeypatch.setenv("LORE_KV_POOL", "slots")
+        monkeypatch.setattr(kv, "slot_pool", lambda t: [t.empty(4096, dtype=t.uint8) for _ in range(3)])
+    pool = _page_pool(t, monkeypatch, 3)
+    pool.branch_names = {b}
+    for name in (a, b, c):
+        slot = pool.take(4096)
+        pool.remember_parent(name, slot, (), 4032)
+        pool.give(slot)
+        if name == a:  # A new wave can add demand after the original DMA.
+            pool.adjust_demand(a, 1, {})
+            pool.adjust_demand(a, 1, {})
+            pool.adjust_demand(a, -1, {})
+    assert set(pool.parents) == {a}
+    assert pool.parent_reuse["evicted_budget"] == 2
+    assert pool.parent_reuse["evicted_pending"] == 0
+    pool.adjust_demand(a, -1, {})
+    pool.clear_parents()
+    assert pool.free_bytes() == pool.capacity
+
+
+def test_pending_ancestors_follow_partial_leaves_legacy_take_and_cancel(records):
+    t, source, (root, mid, leaf), reads = records
+    aligned = {
+        "r": (root, 0, 16, 576, ""),
+        "m": (mid, 16, 32, 576, "r"),
+    }
+    # This leaf shares its last full-block digest with its aligned parent.
+    full = {"extra": (leaf, 32, 35, 576, "m"), "bad": ("wrong", 33, 35, 576, "m")}
+    links = kv.parent_record_links(aligned, full)
+    assert links == {leaf: mid, mid: root}
+    vllm = {k: (*v[:3], v[2], *v[3:]) for k, v in aligned.items()}
+    assert kv.parent_record_links(vllm) == {mid: root}
+    pf = kv.Prefetcher(t, [(0, root), (1, mid)], source, persistent=True, parent_links=links)
+    try:
+        wait(pf, 1)
+        for anchor in (0, 1):
+            pf.release(pf.take_payload(anchor)[-1], None)
+        with pf.cv:
+            pf._reap()
+            assert not pf.pool._demand
+        pf.append_plan([(2, leaf), (3, leaf)])
+        wait(pf, 3)
+        assert dict(pf.pool._demand) == {mid: 2, root: 1}
+        pf.claim(2)
+        pf.claim(2)
+        assert dict(pf.pool._demand) == {mid: 1, root: 1}
+        pf.release(pf.take(3)[-1], None)
+        pf.claim(3)
+        assert not pf.pool._demand
+        assert pf.promote([(4, mid)]) == [4]
+        wait(pf, 4)
+        assert set(pf.pool._demand) == {root, mid}
+        pf.release(pf.take_payload(4)[-1], None)
+        assert not pf.pool._demand and reads.count(mid) == 1
+    finally:
+        pf.close()
+    assert not pf.pool._demand and not pf._pending_parents
+
+
+def test_deep_chain_uses_one_reference_per_active_subtree(records, monkeypatch):
+    t, *_ = records
+    pool = _page_pool(t, monkeypatch, 3)
+    links = {i: i - 1 for i in range(1, 4096)}
+    for i in range(4095, -1, -1):
+        pool.adjust_demand(i, 1, links)
+    assert len(pool._demand) == 4096 and max(pool._demand.values()) == 2
+    for i in range(4096):
+        pool.adjust_demand(i, -1, links)
+    assert not pool._demand
+
+
+@pytest.mark.parametrize("short", [False, True])
+def test_demand_read_uses_spare_pool_and_publishes_only_after_success(records, monkeypatch, short):
+    t, source, (parent, child, _), reads = records
+    target = t.full((1, 2, 32, 1, 8), -2, dtype=t.bfloat16)
+    store = object.__new__(kv.KVStore)
+    store.source, store.torch = source, t
+    store.arena = SimpleNamespace(
+        k=target[:, 0],
+        kv_all=target,
+        layer_kv=lambda i: (target[i, 0], target[i, 1]),
+        capacity_rows=lambda key: t.arange(16) + key * 16,
+    )
+    store._geometry = lambda: (1, 1, 8)
+    store.direct_read_stats = {}
+    store.loaded_lengths = []
+    store.loaded_documents = store.loaded_tokens = store.loaded_bytes = 0
+    store.prefetched_documents = 0
+    store.read_s = store.wait_s = store.copy_s = 0.0
+    store._pinned = None
+    pf = kv.Prefetcher(t, [(0, child)], source, parent_links={child: parent})
+    store.prefetcher = pf
+    try:
+        wait(pf, 0)
+        ids = list(range(16))
+        if short:
+            read = source.read_into
+            monkeypatch.setattr(source, "read_into", lambda *a: read(*a) - 1)
+            with pytest.raises(IOError, match="Short KV"):
+                store._load_record(parent, 0, ids, 0, "prefix_gap")
+            assert parent not in pf.pool.parents
+            assert pf.parent_reuse["demand_staged"] == 0
+            with pf.cv:
+                pf._reap()
+                assert pf.pool.free_bytes() == pf.pool.capacity - 4096
+            return
+        for i in (0, 1):
+            assert store._load_record(parent, i, ids, 0, "prefix_gap") == 16
+        assert store._pinned is None
+        assert reads == [child, parent]
+        assert target.eq(1).all()
+        assert store.direct_read_stats["prefix_gap"]["records"] == 1
+        assert store.direct_read_stats["prefix_gap"]["bytes"] == 576
+        assert pf.parent_reuse["prefix_gap_hits"] == pf.parent_reuse["demand_staged"] == 1
+        assert store.prefetched_documents == 0 and store.loaded_documents == 2
+    finally:
+        pf.close()
+
+
+def test_demand_staging_cannot_evict_a_pending_parent(records, monkeypatch):
+    t, _, names, _ = records
+    pool = _page_pool(t, monkeypatch, 3)
+    a, b, c = [pool.take(4096) for _ in names]
+    pool.remember_parent(names[0], a, (), 4032)
+    pool.adjust_demand(names[0], 1, {})
+    pool.give(a)
+    assert pool.take(1, protect_pending=True) is None
+    assert names[0] in pool.parents and not pool.parent_reuse["evicted"]
+    pool.adjust_demand(names[0], -1, {})
+    new = pool.take(1, protect_pending=True)
+    assert new is not None and not pool.parents
+    for slot in (b, c, new):
+        pool.give(slot)
     assert pool.free_bytes() == pool.capacity
