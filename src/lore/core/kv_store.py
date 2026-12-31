@@ -136,7 +136,7 @@ import os
 import struct
 import threading
 import time
-from typing import Any
+from typing import Any, Iterable
 
 from lore.core.types import lore_env
 
@@ -10037,8 +10037,22 @@ def _snapshot_int32_tokens(prefix_ids, limit: int | None = None):
     return arr[:limit] if limit is not None else arr
 
 
+def _raw_bf16_parts(t, header, kv):
+    """Bound synchronous BF16 dump staging even for multi-GiB documents."""
+    yield header
+    data = kv.contiguous().view(t.uint8).reshape(-1)
+    capacity = min(data.numel(), 64 << 20)
+    if not capacity:
+        return
+    staging = t.empty(capacity, dtype=t.uint8, pin_memory=True) if data.is_cuda else None
+    for part in data.split(capacity):
+        if staging is not None:
+            part = staging[:part.numel()].copy_(part)
+        yield memoryview(part.numpy())
+
+
 def _write_atomic_bytes(
-    target_path: str, parts: list[bytes] | tuple[bytes, ...], in_ram: bool
+    target_path: str, parts: Iterable[bytes | memoryview], in_ram: bool
 ) -> None:
     """Atomically write `parts` via a thread-unique `.tmp` file and `os.replace`."""
     tmp = f"{target_path}.{os.getpid()}.{threading.get_ident()}.tmp"
@@ -10059,11 +10073,23 @@ def _write_atomic_bytes(
         raise
 
 
+def local_qkv_path(index_dir: str, name: str) -> str:
+    """Optional deterministic payload striping across private local directories."""
+    shards = _env("QUAIL_KV_SHARD_DIRS")
+    if not shards:
+        return os.path.join(index_dir, name)
+    dirs = shards.split(os.pathsep)
+    if (any(not os.path.isabs(d) for d in dirs) or len(name) != 68
+            or not name.endswith(".qkv") or any(c not in "0123456789abcdef" for c in name[:-4])):
+        raise ValueError("Expected absolute KV shard directories and a QKV content key")
+    return os.path.join(dirs[int(name[:8], 16) % len(dirs)], name)
+
+
 def _build_and_persist_lore_dump(
     local_dir: str | None,
     s3_url: str | None,
     stem: str,
-    data_parts: list[bytes],
+    data_parts: Iterable[bytes | memoryview],
     size: int,
     token_arr,
     P: int,
@@ -10083,7 +10109,19 @@ def _build_and_persist_lore_dump(
     meta_path = os.path.join(local_dir, meta_name) if local_dir is not None else None
     if local_dir is not None:
         os.makedirs(local_dir, exist_ok=True)
-        _write_atomic_bytes(qkv_path, data_parts, in_ram)
+        payload = local_qkv_path(local_dir, qkv_name)
+        if payload == qkv_path:
+            _write_atomic_bytes(qkv_path, data_parts, in_ram)
+        else:
+            if in_ram or s3_url:
+                raise ValueError("KV sharding requires a local disk store")
+            os.makedirs(os.path.dirname(payload), exist_ok=True)
+            _write_atomic_bytes(payload, data_parts, False)
+            try:
+                os.symlink(payload, qkv_path)
+            except FileExistsError:
+                if not os.path.samefile(qkv_path, payload):
+                    raise
 
     s_tok = max(0, int(start_tok or 0))
     end_tok = int(full_tokens if full_tokens is not None else (s_tok + int(P)))
@@ -10603,12 +10641,34 @@ def dump_kv_tensor(
                 total_layers=L,
             )
         else:
-            payload, ext = encode(t, kv, codec_name)
+            streaming = (
+                codec_name == "bf16" and local_dir and not s3_url and not async_write
+                and _env("QUAIL_KV_STREAM_DUMP") == "1"
+            )
+            payload, ext = (None, (0, 0)) if streaming else encode(t, kv, codec_name)
+            if codec_name == "bf16e8" and os.getenv("LORE_BUILD_TILES") == "1":
+                from lore.vllm.hybrid_tiles import pack_tiles
+
+                if not local_dir or s3_url:
+                    raise ValueError("Seekable BF16E8 requires a local store")
+                pack_tiles(t, kv, local_qkv_path(local_dir, qkv_name))
+            if codec_name == "bf16e8" and _env("QUAIL_KV_VERIFY_ENCODE") == "1":
+                # Untimed materialization diagnostic. Check even signed zero
+                # and NaN payloads against the original BF16 activation bits.
+                encoded = t.frombuffer(bytearray(payload), dtype=t.uint8).to(kv.device)
+                restored = decode(t, encoded, CODECS[codec_name], L, H, D, P, ext, piece_table(payload))
+                if not t.equal(kv.view(t.int16), restored.view(t.int16)):
+                    raise RuntimeError(f"Lossless BF16E8 check failed for {qkv_name}")
+                del restored, encoded
             hdr = (
                 _HDR.pack(MAGIC, P, L, H, D, CODECS[codec_name]) + _EXT.pack(*ext)
             ).ljust(HEADER_BYTES, b"\0")
-        size = len(hdr) + len(payload)
-        data_parts = [hdr, payload]
+        if payload is None:
+            size = len(hdr) + kv.numel() * kv.element_size()
+            data_parts = _raw_bf16_parts(t, hdr, kv)
+        else:
+            size = len(hdr) + len(payload)
+            data_parts = [hdr, payload]
         token_arr = _snapshot_int32_tokens(aug_ids, P)
         spans_copy = tuple(mm_spans) if mm_spans else ()
         meta_copy = dict(mm_meta) if mm_meta else {}

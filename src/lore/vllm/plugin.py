@@ -24,6 +24,8 @@ def register_vllm_plugins() -> None:
 
     connectors = [
         ("LOREKVConnectorV1", "lore.vllm.connector", "LOREKVConnectorV1"),
+        ("CakeConnectorV1", "lore.vllm.hybrid", "CakeConnectorV1"),
+        ("CacheFlowConnectorV1", "lore.vllm.hybrid", "CacheFlowConnectorV1"),
         ("CLOREKVConnectorV1", "lore.vllm.connector", "CLOREKVConnectorV1"),
         ("LMCacheKVConnectorV1", "lore.vllm.connector", "LMCacheKVConnectorV1"),
     ]
@@ -38,7 +40,7 @@ def register_vllm_plugins() -> None:
 
 
 def build_lore_kv_transfer_config(
-    mode: Literal["lore", "clore", "lmcache", "lmcache_official"] = "lore",
+    mode: Literal["lore", "clore", "lmcache", "lmcache_official", "cake", "cacheflow"] = "lore",
     *,
     kv_role: str = "kv_both",
     layerwise: bool | None = None,
@@ -48,6 +50,8 @@ def build_lore_kv_transfer_config(
 ) -> Any:
     """Build a ready-to-use vLLM V1 `KVTransferConfig` (or dict) for LORE / CLORE.
 
+    `cake` and `cacheflow` also require worker_cls="lore.vllm.hybrid_worker.HybridWorker",
+    enforce_eager=True, and FlashAttention. See benchmarks/run_hybrid.py.
     `lmcache` selects a local emulation. `lmcache_official` targets the LMCache MP server.
     Works both when `lore-kv` is installed as an entry-point plugin AND via explicit
     `kv_connector_module_path="lore.vllm.connector"`.
@@ -59,13 +63,18 @@ def build_lore_kv_transfer_config(
         return build_official_lmcache_kv_transfer_config(
             kv_role=kv_role, extra_overrides=extra_config, as_dict=as_dict,
         )
+    hybrid = mode in ("cake", "cacheflow")
+    if hybrid and (layerwise is not None or layerwise_save is not None):
+        raise ValueError("The hybrid worker owns layer synchronization")
     connector_map = {
+        "cake": "CakeConnectorV1",
+        "cacheflow": "CacheFlowConnectorV1",
         "lore": "LOREKVConnectorV1",
         "clore": "CLOREKVConnectorV1",
         "lmcache": "LMCacheKVConnectorV1",
     }
     if mode not in connector_map:
-        raise ValueError(f"Unsupported mode {mode!r}; choose lore, clore, lmcache, or lmcache_official")
+        raise ValueError(f"Unsupported mode {mode!r}; choose from {[*connector_map, 'lmcache_official']}")
 
     extra: dict[str, Any] = dict(extra_config or {})
     if layerwise is not None:
@@ -78,7 +87,7 @@ def build_lore_kv_transfer_config(
     payload: dict[str, Any] = {
         "kv_connector": connector_map[mode],
         "kv_role": kv_role,
-        "kv_connector_module_path": "lore.vllm.connector",
+        "kv_connector_module_path": "lore.vllm.hybrid" if hybrid else "lore.vllm.connector",
     }
     if extra:
         payload["kv_connector_extra_config"] = extra

@@ -4,6 +4,8 @@ LORE plans reuse of transformer KV states across a batch. The standalone CLORE e
 
 **Validation status.** [The A5000 report](docs/a5000.ko.md) compares Quail and standalone QCOL2 inference on three QUAIL-B queries, including a separate check against labeled rows and Hugging Face recomputation. The H100 and A100 paper runs still need matched standalone measurements. See [the experiment matrix and reproduction guide](docs/paper-parity.ko.md) and [the archive inventory](docs/validation/inventory.json).
 
+For the vLLM V1 comparison on QUAIL-B and SemBench, see the [Cake, CacheFlow and LORE experiment guide](docs/hybrid-baselines.ko.md).
+
 ## Getting started
 
 ```bash

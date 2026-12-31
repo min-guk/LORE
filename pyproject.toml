@@ -30,6 +30,7 @@ dependencies = [
 [project.optional-dependencies]
 vllm = [
     "vllm>=0.8.0",
+    "numba>=0.60",
     "triton>=3.0.0",
     "nvidia-ml-py>=12",
     "zstandard>=0.22.0",

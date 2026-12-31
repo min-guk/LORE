@@ -33,7 +33,8 @@ from lore.core.types import lore_env
 
 Modality = Literal["text", "image", "audio"]
 ExecutionMode = Literal[
-    "materialize", "recompute", "lmcache", "lmcache_official", "load_all", "lore", "clore", "clore_worker"
+    "materialize", "recompute", "lmcache", "lmcache_official", "load_all", "lore", "clore", "clore_worker",
+    "cake", "cacheflow",
 ]
 
 SYSTEM_PROMPT = "You are an expert multimodal data analyst. Answer accurately and concisely."
@@ -401,6 +402,8 @@ class VLLMMultimodalBackend(MultimodalBackendBase):
         extra_env: dict[str, str] | None = None,
         legacy_wave_buffering: bool = False,
         trust_remote_code: bool = False,
+        hybrid_chunk_tokens: int = 512,
+        benchmark_flash: bool = False,
     ) -> None:
         from vllm import LLM
         from vllm.config import KVTransferConfig
@@ -455,6 +458,16 @@ class VLLMMultimodalBackend(MultimodalBackendBase):
                 kv_connector="LOREKVConnectorV1",
                 kv_connector_module_path="lore.vllm.connector",
                 kv_role="kv_both",
+            )
+        elif mode in ("cake", "cacheflow"):
+            from lore.vllm.plugin import build_lore_kv_transfer_config
+
+            if not store_dir or not os.path.isdir(store_dir) or direct_io:
+                raise ValueError("Hybrid restoration requires a local buffered store")
+            os.environ["QUAIL_KV_STORE"] = os.environ["LORE_KV_STORE"] = store_dir
+            os.environ["QUAIL_KV_CODEC"] = os.environ["LORE_KV_CODEC"] = "bf16"
+            kv_transfer_cfg = build_lore_kv_transfer_config(
+                mode, kv_role="kv_consumer", extra_config={"chunk_tokens": hybrid_chunk_tokens},
             )
         elif mode == "lmcache":
             if store_dir:
@@ -526,6 +539,16 @@ class VLLMMultimodalBackend(MultimodalBackendBase):
             llm_kwargs["kv_transfer_config"] = kv_transfer_cfg
             os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
             os.environ.pop("PYTORCH_ALLOC_CONF", None)
+        if benchmark_flash or mode in ("cake", "cacheflow"):
+            llm_kwargs.update(
+                enforce_eager=True, dtype="bfloat16", async_scheduling=False,
+                attention_config={"backend": "FLASH_ATTN"}, seed=0,
+                max_num_seqs=32, max_num_batched_tokens=8192,
+            )
+        if mode in ("cake", "cacheflow"):
+            llm_kwargs["worker_cls"] = "lore.vllm.hybrid_worker.HybridWorker"
+        if benchmark_flash and mode == "lore":
+            llm_kwargs["worker_cls"] = "lore.vllm.hybrid_worker.LoreAuditWorker"
         if mode == "clore_worker":
             llm_kwargs["worker_cls"] = "lore.vllm.CLOREWorker"
 

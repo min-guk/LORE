@@ -247,6 +247,7 @@ class LOREConnectorMetadata(KVConnectorMetadata):
     """Per-step connector metadata carrying external KV restores and offline dumps."""
 
     loads: list[_LoadSpec] = field(default_factory=list)
+    partial: list = field(default_factory=list)
     dumps: list[_DumpSpec] = field(default_factory=list)
 
 
@@ -336,6 +337,9 @@ class _ConnectorHub:
         self.copy_s = 0.0
         self.fallback_documents = 0
         self.wave_plans = []
+        self.partial_stats = dict(requests=0, loaded_layer_tokens=0, recomputed_layer_tokens=0,
+                                  read_bytes=0, reads=0, verified_layer_tokens=0,
+                                  expected_layer_tokens=0, staircases=0, encoded_media=0)
         self.resident_skips = 0
         self.redundant_loads = 0
         self.epoch = 0
@@ -610,6 +614,9 @@ class _ConnectorHub:
         self.copy_s = 0.0
         self.fallback_documents = 0
         self.wave_plans = []
+        self.partial_stats = dict(requests=0, loaded_layer_tokens=0, recomputed_layer_tokens=0,
+                                  read_bytes=0, reads=0, verified_layer_tokens=0,
+                                  expected_layer_tokens=0, staircases=0, encoded_media=0)
         self.resident_skips = 0
         self.redundant_loads = 0
         self.epoch += 1
@@ -739,6 +746,7 @@ class _ConnectorHub:
                 uploaded_documents=uploaded_documents,
                 fallback_documents=self.fallback_documents,
                 wave_plans=self.wave_plans,
+                partial=self.partial_stats,
                 restore_waves=self.restore_waves,
                 max_wave_segments=self.max_wave_segments,
                 prefence_segments=self.prefence_segments,
@@ -1169,6 +1177,14 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
             ],
         ] = {}
         self._decided: dict[str, tuple[Any, ...]] = {}
+        self._partial_pending = {}
+        self._variant = os.getenv("LORE_HYBRID_VARIANT") if self.connector_mode == "lore" else None
+        if self._variant:
+            self._layers = int(vllm_config.model_config.hf_text_config.num_hidden_layers)
+            if self._variant == "lore_cf_grid":
+                from lore.vllm.hybrid_plan import warm_planner
+
+                warm_planner()
         self._alloc_loads: dict[str, tuple[int, int, int, tuple[tuple[int, int, int], ...]]] = {}
         self._req_load_segs: dict[str, tuple[tuple[int, int, int], ...]] = {}
         # File offsets in _req_load_segs never include APC hits or virtual
@@ -1222,6 +1238,7 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         self._unmatched_wave_gpu_s = 0.0
         self._pending_wave.clear()
         self._decided.clear()
+        getattr(self, "_partial_pending", {}).clear()
         self._alloc_loads.clear()
         self._req_load_segs = {}
         self._req_priced_start = {}
@@ -1601,6 +1618,8 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
             if st_name:
                 self._hbm_resident_stores.add(st_name)
             return 0, False
+        if kind == "partial":
+            return max(0, state[2] - num_computed_tokens), False
         if kind == "follow":
             primary_id = state[1]
             if primary_id in self._dispatched or (
@@ -1811,12 +1830,24 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         blocks: KVCacheBlocks,
         num_external_tokens: int,
     ) -> None:
-        del blocks
         self._step_admitted += 1
         req_id = request.request_id
         if getattr(self, "_pending_prefill", None):
             self._step_prefill += self._pending_prefill.pop(req_id, 0)
         state = self._decided.get(req_id)
+        if state and state[0] == "partial":
+            from lore.vllm.hybrid_plan import Hit
+
+            _, row, end, path = state
+            if num_external_tokens > 0:
+                start = end - int(num_external_tokens)
+                pages = tuple(blocks.get_block_ids()[0][:end // self._block_size])
+                hit = Hit(req_id, path, pages, start, end, 0)
+                cuts = tuple(max(start, k) for k in row)
+                self._partial_pending[req_id] = (hit, cuts, request.mm_features)
+            self._dispatched.add(req_id)
+            self._hbm_resident_stores.add(path)
+            return
         if num_external_tokens > 0 and state is not None and state[0] == "load":
             _, anchor, aligned_tokens = state
             start_token = aligned_tokens - int(num_external_tokens)
@@ -1933,6 +1964,8 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         if not primaries:
             return
 
+        partial = {}
+
         if self.connector_mode == "lmcache" or kv_store.plan_mode() in (
             "fraction",
             "all",
@@ -2041,7 +2074,8 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                 assignment = {0: default_tier}
             else:
                 prior = None
-                if policy in ("native", "guarded"):
+                variant = getattr(self, "_variant", None)
+                if policy in ("native", "guarded") and variant not in ("lore_cf_doc", "lore_cf_grid"):
                     prior = kv_store.cost_plan(
                         lengths, range(n_prim), sizes, model, tiers=tiers, models=models,
                         assignment=assignment, suffix_s=fixed, parent=parents,
@@ -2049,7 +2083,23 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                         encoder_s=[p[6] for p in primaries], restore_costs=g_costs,
                         makespan_out=trace,
                     )
-                if policy == "native":
+                if variant:
+                    from lore.vllm.hybrid_variants import choose
+
+                    if cache is not None or policy != "native" or _HUB.has_delta_segments:
+                        raise ValueError("This planner comparison requires a flat local LORE store")
+                    def order(chosen):
+                        return kv_store.prefetch_order(
+                            sorted(chosen), [i for i in range(n_prim) if i not in chosen],
+                            parents, lengths, _HUB.source, lambda i: primaries[i][1],
+                            shared=bool(explicit_parent),
+                        )
+
+                    chosen_indices, partial = choose(
+                        variant, primaries, wave, parents, fixed, p_costs, g_costs,
+                        model, prior, trace, self._layers, self._block_size, order,
+                    )
+                elif policy == "native":
                     chosen_indices = set(prior or ())
                     trace.update(selector=policy, chosen_count=len(chosen_indices),
                                  T_lore=trace["makespan_s"], candidate_s=trace["makespan_s"])
@@ -2147,6 +2197,12 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         owner: dict[int, str] = {}
         for top_p in ordered_tops:
             lead_rid, lead_chain, grp_cnt = leader_of_top[top_p]
+            if top_p in partial:
+                if len(lead_chain) != 1:
+                    raise ValueError("Cannot split a dependent LORE segment")
+                _, path, _, end, *_ = primaries[top_p]
+                self._decided[lead_rid] = ("partial", partial[top_p], end, path)
+                continue
             split_pos = 0
             prereq_rid: str | None = None
             for pos_a in range(len(lead_chain) - 2, -1, -1):
@@ -2370,6 +2426,13 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                 self._recompute_prefix_end.pop(new_req.req_id, None)
 
         meta = LOREConnectorMetadata()
+        for req in scheduler_output.scheduled_new_reqs:
+            info = getattr(self, "_partial_pending", {}).pop(req.req_id, None)
+            if info:
+                hit, cuts, features = info
+                if features:
+                    req.mm_features = features
+                meta.partial.append((hit, cuts))
         req_sched_end: dict[str, int] = {}
         for new_req in scheduler_output.scheduled_new_reqs:
             b_ids = list(new_req.block_ids[0])
@@ -2499,8 +2562,12 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
 
     # ---- worker side ------------------------------------------------------
     def start_load_kv(self, forward_context: ForwardContext, **kwargs: Any) -> None:
-        del forward_context, kwargs
         metadata = self._get_connector_metadata()
+        self._ordinary_restore(metadata)
+        if isinstance(metadata, LOREConnectorMetadata) and metadata.partial:
+            self.partial_restore.run(forward_context, metadata.partial)
+
+    def _ordinary_restore(self, metadata):
         if not isinstance(metadata, LOREConnectorMetadata) or not metadata.loads:
             return
         if not _HUB.layer_caches:
@@ -2615,6 +2682,13 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                         BLOCK_SIZE=self._block_size, H_PAD=triton.next_power_of_2(heads),
                         D_PAD=triton.next_power_of_2(dim), E8=e8, num_warps=4,
                     )
+                    if getattr(_HUB, "checked_tokens", None) is not None:
+                        from lore.vllm.hybrid_io import verify_lore_scatter
+
+                        verify_lore_scatter(
+                            _HUB.layer_caches, self._block_size, dst, lo, hi, p, off, e8,
+                        )
+                        _HUB.checked_tokens += n
             finally:
                 # A preuploaded low plane aliases its HBM slot through scatter.
                 if any(row[-1] is not None for row in wave):
@@ -2690,7 +2764,9 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                     copied.record(work_stream)
                     pf.release(handle, copied)
                     handle = None
-                pcs = pieces if pieces is not None else kv_store._bf16z_pieces(g)
+                pcs = pieces
+                if pcs is None:
+                    pcs = kv_store.piece_table(g[: 4 + 8 * 4096].cpu().numpy().tobytes())
                 lo, hi = kv_store.decode_planes(torch, g, ext, pcs)
                 _HUB.dbg_decode_s += time.perf_counter() - t_d0
                 wave.append((lo, hi, slots, p_hdr, start, layers, n_tok, heads, dim,

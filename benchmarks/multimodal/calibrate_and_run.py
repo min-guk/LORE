@@ -16,6 +16,7 @@ import io
 import json
 import os
 import shutil
+import tempfile
 import time
 import wave
 from pathlib import Path
@@ -90,12 +91,12 @@ def _fit_nonneg_line(xs_1d: list[float], ys_1d: list[float], min_base: float) ->
 
 
 def _measure_tdec_us_on_qkv(calib_dir: str) -> float | None:
-    """Measure per-token GPU H2D + bf16z decode + fused Triton scatter (us/tok)."""
+    """Measure H2D, codec-specific decode and Triton scatter in us/token."""
     try:
         import torch
         import triton
         from lore.core import kv_store
-        from lore.vllm.connector import _vllm_join_scatter_kernel
+        from lore.vllm.connector import _vllm_bf16_scatter_kernel, _vllm_join_scatter_kernel
 
         if not torch.cuda.is_available():
             return None
@@ -112,9 +113,9 @@ def _measure_tdec_us_on_qkv(calib_dir: str) -> float | None:
             return None
         biggest = qkv_files[0]
         raw = Path(biggest).read_bytes()
-        magic, p_hdr, layers, heads, dim, cid, ext = kv_store.read_header(raw[: kv_store.HEADER_BYTES])
+        magic, p_hdr, layers, heads, dim, cid, ext = kv_store.parse_header(raw[: kv_store.HEADER_BYTES])
         is_qkv3 = magic == kv_store.MAGIC3
-        if p_hdr < 256 or (not is_qkv3 and cid not in kv_store.GPU_ANS_CODECS):
+        if p_hdr < 256 or (not is_qkv3 and cid != kv_store.CODECS["bf16"] and cid not in kv_store.GPU_ANS_CODECS):
             return None
         payload_bytes = raw[kv_store.HEADER_BYTES :]
         nbytes = len(payload_bytes)
@@ -168,10 +169,20 @@ def _measure_tdec_us_on_qkv(calib_dir: str) -> float | None:
             def _one_restore() -> None:
                 g = pinned.to(dev, non_blocking=True)
                 _ = kv_codec.decode_qkv3_groups(torch, g, qhdr, qmeta=qmeta)
-        else:
+        elif cid == kv_store.CODECS["bf16"]:
             def _one_restore() -> None:
                 g = pinned.to(dev, non_blocking=True)
-                pcs = kv_store._bf16z_pieces(g)
+                _vllm_bf16_scatter_kernel[(layers * 2, p_hdr)](
+                    g.view(torch.int16), slots_gpu, layer_ptrs, p_hdr, 0,
+                    s_kv, s_blk, s_off, s_h, heads, dim, BLOCK_SIZE=block_size,
+                    H_PAD=h_pad, D_PAD=d_pad, num_warps=4,
+                )
+        else:
+            # The prefetcher parses the piece table on the host before H2D.
+            pcs = kv_store.piece_table(payload_bytes)
+
+            def _one_restore() -> None:
+                g = pinned.to(dev, non_blocking=True)
                 lo, hi = kv_store.decode_planes(torch, g, ext, pcs)
                 _vllm_join_scatter_kernel[(layers * 2, p_hdr)](
                     lo,
@@ -210,6 +221,8 @@ def _measure_tdec_us_on_qkv(calib_dir: str) -> float | None:
         torch.cuda.empty_cache()
         return max(0.2, float(per_tok_us))
     except Exception:
+        if os.environ.get("LORE_REQUIRE_MEASURED_RESTORE") == "1":
+            raise
         return None
 
 
@@ -222,6 +235,8 @@ def calibrate_multimodal_profile(
     max_model_len: int = 32768,
     quantization: str | None = None,
     enforce_eager: bool = False,
+    benchmark_flash: bool = False,
+    calibration_root: str | None = None,
 ) -> dict[str, Any]:
     """Empirically calibrate `(a1, a2, tdec_us, restore_ovh_us, img_*, aud_*)` via differential `recompute` vs `load_all`.
 
@@ -319,6 +334,7 @@ def calibrate_multimodal_profile(
         max_model_len=max_model_len,
         quantization=quantization,
         enforce_eager=enforce_eager,
+        benchmark_flash=benchmark_flash,
     )
     patch_factor = be_rec.patch_factor
     be_rec.reset_query_state()
@@ -359,9 +375,7 @@ def calibrate_multimodal_profile(
 
     # Phase 2: Materialize all calibration docs into fast `/dev/shm` tmpfs.
     shm_root = "/dev/shm" if os.path.isdir("/dev/shm") else "/tmp"
-    calib_dir = os.path.join(shm_root, f"lore_mm_calib_{os.getpid()}")
-    shutil.rmtree(calib_dir, ignore_errors=True)
-    os.makedirs(calib_dir, exist_ok=True)
+    calib_dir = tempfile.mkdtemp(prefix="lore_mm_calib_", dir=calibration_root or shm_root)
     prev_stats_env = os.environ.get("QUAIL_KV_STATS")
     prev_emu_env = os.environ.pop("QUAIL_KV_EMULATE_GBPS", None)
     prev_direct_env = os.environ.pop("QUAIL_KV_DIRECT", None)
@@ -386,12 +400,15 @@ def calibrate_multimodal_profile(
             max_model_len=max_model_len,
             quantization=quantization,
             enforce_eager=enforce_eager,
+            benchmark_flash=benchmark_flash,
             extra_env={"QUAIL_KV_SKIP_LMCACHE": "1", "QUAIL_KV_CODEC": calib_codec},
         )
         be_mat.materialize_documents(all_docs, dump_lmcache_too=False)
         be_mat.close()
 
         tdec_us = _measure_tdec_us_on_qkv(calib_dir)
+        if tdec_us is None and benchmark_flash:
+            raise RuntimeError("No measured BF16 restore rate")
         if tdec_us is None:
             from lore.core import kv_store
 
@@ -407,6 +424,7 @@ def calibrate_multimodal_profile(
             max_model_len=max_model_len,
             quantization=quantization,
             enforce_eager=enforce_eager,
+            benchmark_flash=benchmark_flash,
             direct_io=False,
             extra_env={"QUAIL_KV_CODEC": calib_codec},
         )
@@ -428,6 +446,8 @@ def calibrate_multimodal_profile(
             be_load.generate_batch(docs, ["Reply OK."] * len(docs), max_tokens=1)
             wall_ms = (time.perf_counter() - t0) * 1e3 / len(docs)
             st = be_load.reset_query_state()
+            if benchmark_flash and not st.get("loaded_tokens"):
+                raise RuntimeError("Missing calibration KV loads")
             wait_ms = float(st.get("wait_s", 0.0)) * 1e3 / len(docs)
             n_loaded = max(1, int(st.get("loaded_documents", len(docs))))
             inc_tok = (

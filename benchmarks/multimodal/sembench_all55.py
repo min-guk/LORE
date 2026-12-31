@@ -531,7 +531,7 @@ def list_all_55_queries() -> list[str]:
 
 
 def execute_sembench_query(
-    rt: LORESemanticRuntime, loader: SemBenchLoader, query_id: str
+    rt: LORESemanticRuntime, loader: SemBenchLoader, query_id: str, *, include_rows: bool = False
 ) -> dict[str, Any]:
     """Execute one of the 55 official SemBench queries and return rows + telemetry."""
     rt.begin_query()
@@ -1066,5 +1066,6 @@ def execute_sembench_query(
         "scenario": sc,
         "output_count": len(result_rows),
         "sample_output": result_rows[:5],
+        **({"output_rows": result_rows} if include_rows else {}),
         **telemetry,
     }
