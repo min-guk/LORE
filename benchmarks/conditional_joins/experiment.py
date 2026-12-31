@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 from importlib.metadata import version
 from pathlib import Path
@@ -249,9 +250,17 @@ def main():
     )
     parser.add_argument("--mode", choices=("controlled", "live"), default="controlled")
     parser.add_argument("--trials", type=int, default=3)
+    parser.add_argument(
+        "--cpu-offload-gb",
+        type=float,
+        default=0.0,
+        help="vLLM weight offload in GiB for memory-constrained diagnostics. Default is GPU-only.",
+    )
     parser.add_argument("--resume-us", type=float, default=0)
     parser.add_argument("--tag", default="main", help="Run identifier within this work directory")
     args = parser.parse_args()
+    if not math.isfinite(args.cpu_offload_gb) or args.cpu_offload_gb < 0:
+        parser.error("--cpu-offload-gb must be finite and nonnegative")
     args.work = args.work.resolve()
     args.smoke = args.queries is None and args.suite == "smoke"
     if args.smoke and not args.arms:

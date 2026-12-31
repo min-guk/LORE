@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import shutil
 import subprocess
 import time
@@ -107,11 +108,48 @@ def configure():
     )
 
 
-def engine(model, store=None, profile=None, stats=None):
+def engine_options(args):
+    # Use the same engine shape for calibration, KV generation and every arm.
+    return dict(ENGINE, cpu_offload_gb=args.cpu_offload_gb)
+
+
+def runtime_identity():
+    """Calibration must not cross boots, driver versions or CPU/weight-offload modes."""
+    def text(path):
+        p = Path(path)
+        return p.read_text().strip() if p.is_file() else None
+
+    flags = (
+        "VLLM_WEIGHT_OFFLOADING_DISABLE_UVA",
+        "VLLM_ENABLE_V1_MULTIPROCESSING",
+        "VLLM_USE_V2_MODEL_RUNNER",
+        "VLLM_BATCH_INVARIANT",
+        "VLLM_ATTENTION_BACKEND",
+        "CUDA_VISIBLE_DEVICES",
+        "CUDA_DEVICE_ORDER",
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "RAYON_NUM_THREADS",
+    )
+    return {
+        "boot": text("/proc/sys/kernel/random/boot_id"),
+        "kernel": platform.release(),
+        "driver": text("/proc/driver/nvidia/version"),
+        "cpu_affinity": sorted(os.sched_getaffinity(0)),
+        "limits": {
+            k: text("/sys/fs/cgroup/" + k)
+            for k in ("cpu.max", "memory.max", "io.max", "cpuset.mems.effective")
+        },
+        "flags": {k: os.getenv(k) for k in flags},
+    }
+
+
+def engine(args, store=None, profile=None, stats=None):
     from vllm import LLM
     from vllm.config import KVTransferConfig
 
-    options = dict(ENGINE)
+    options = engine_options(args)
     if store and profile is None:
         os.environ["QUAIL_KV_DUMP"] = str(store)
         options.update(
@@ -142,7 +180,7 @@ def engine(model, store=None, profile=None, stats=None):
                 },
             ),
         )
-    return LLM(model=str(model.resolve()), **options)
+    return LLM(model=str(args.model.resolve()), **options)
 
 
 def validate(store, prefixes):
@@ -176,7 +214,7 @@ def build(args, store, prefixes):
         if not ((store / (key + ".qkv")).is_file() and (store / (key + ".meta")).is_file())
     ]
     if todo:
-        llm = engine(args.model, store)
+        llm = engine(args, store)
         sampling = SamplingParams(temperature=0, max_tokens=1)
         for n, group in enumerate(batches(todo, 32)):
             prompts = [{"prompt_token_ids": ids + [198]} for ids in group]
@@ -360,7 +398,9 @@ def identity(args, packages, shards, summary):
         "inputs": summary,
         "commit": rev,
         "packages": packages,
-        "engine": ENGINE,
+        "engine": engine_options(args),
+        "runtime": runtime_identity(),
+        "weight_offload_diagnostic": args.cpu_offload_gb > 0,
         "gpu": props.name,
         "uuid": str(props.uuid),
         "device": os.stat(args.work).st_dev,
@@ -386,7 +426,7 @@ def execute(args, prompts, queries, truth, prefixes, summary):
     if args.action == "calibrate":
         if store.exists() or calibration.exists():
             raise RuntimeError("Use a fresh work directory for a new calibration")
-        measurements = calibrate(engine(args.model))
+        measurements = calibrate(engine(args))
         write(calibration, dict(environment=env, **measurements))
         return
     cal = read(calibration)
@@ -424,7 +464,7 @@ def execute(args, prompts, queries, truth, prefixes, summary):
     write(manifest, config)
     stats = folder / "worker.jsonl"
     stats.touch(exist_ok=True)
-    llm = engine(args.model, store, p, stats)
+    llm = engine(args, store, p, stats)
     write(folder / "audit.json", audit(llm, stats, prefixes))
     for q, t, name, path in ledger(folder, config):
         if path.is_file():
