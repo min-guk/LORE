@@ -1121,7 +1121,8 @@ def cpu_name() -> str:
         pass
     import platform
     return platform.processor() or "cpu"
-_FITS = {}                 # key -> (file mtime, entry)
+_FITS = {}                 # key -> (root, validated entry)
+_FIT_LOCK = threading.RLock()
 MIN_FIT_PASSES = 4         # passes a fit needs
 MIN_FIT_TOKENS = 1024      # shorter passes are mostly launch overhead
 MIN_RESTORE_TOKENS = 256   # shorter restores time mostly their launches
@@ -1177,9 +1178,22 @@ def hardware_name(torch, device=None) -> str:
             f"gpu-{uuid} {cpu_name()} {cpus}cpu")
 
 
-def set_hardware(key) -> None:
+def set_hardware(key, *, engine="quail", layout=None) -> None:
     """Name the GPU and model whose time constants this process measures and uses."""
-    _HARDWARE["key"] = key
+    _HARDWARE.update(key=key, engine=engine, layout=layout, context=None, used=None)
+    _FITS.clear()
+    _FIT_CHECKED.clear()
+    _FIT_SOLVED.clear()
+
+
+def _profile_context():
+    from lore.core.profile_context import identify
+
+    if _HARDWARE.get("context") is None:
+        _HARDWARE["context"] = identify(
+            _HARDWARE["key"], _HARDWARE.get("engine", "quail"), _HARDWARE.get("layout"), codec()
+        )
+    return _HARDWARE["context"]
 
 
 def _fit_path(key):
@@ -1187,40 +1201,67 @@ def _fit_path(key):
         lore_env("QUAIL_CACHE_DIR") or os.path.expanduser("~/.cache/quail"),
         "kv_calibration")
     name = "".join(c if c.isalnum() or c in "._-" else "_" for c in key)
-    return os.path.join(root, name + ".json")
+    engine = _HARDWARE.get("engine", "quail")
+    return os.path.join(root, f"{name}.{engine}.json")
 
 
 _FIT_CHECKED = {}  # key -> when measured() last looked at the file
 _FIT_SOLVED = {}  # id(entry) -> (entry, fit_pass_seconds(entry))
 
 
-def measured():
+def measured(*, refresh=False):
     """This GPU and model's measured sums, or None before the first run with a store."""
     key = _HARDWARE["key"]
     if key is None:
         return None
-    # the planner asks for coefficients per document, thousands of times a query:
-    # look at the file at most once a second (this process's writes drop the entry)
+    # A required plan pins one fit across all its per-document cost calls.
+    # Unplanned diagnostics can look for a new fit once per second.
     now = time.monotonic()
     held = _FITS.get(key)
-    if held is not None and now - _FIT_CHECKED.get(key, -1.0) < 1.0:
-        entry = held[1]
-        return entry if entry.get("profiled") else None
-    _FIT_CHECKED[key] = now
-    path = _fit_path(key)
+    root = _env("QUAIL_KV_CALIBRATION") or lore_env("QUAIL_CACHE_DIR")
+    if (not refresh and held is not None and held[0] == root
+            and (_HARDWARE.get("used") or now - _FIT_CHECKED.get(key, -1.0) < 1.0)):
+        return held[1]
+    # Publish only the validated result. Readers must never observe a
+    # temporary miss while another thread refreshes an unchanged fit.
+    with _FIT_LOCK:
+        _HARDWARE["context"] = None
+        entry = _read_fit(key)
+        if entry and _HARDWARE.get("used") not in (None, _HARDWARE.get("verified")):
+            raise RuntimeError("calibration changed during the current query")
+        _FITS[key] = (root, entry)
+        _FIT_CHECKED[key] = now
+        return entry
+
+
+def _read_fit(key):
+    from lore.core.profile_context import digest
+
     try:
-        mtime = os.stat(path).st_mtime_ns
-    except OSError:
+        with open(_fit_path(key)) as f:
+            entry = json.load(f)
+    except (OSError, ValueError):
         return None
-    if _FITS.get(key, (None, None))[0] != mtime:
-        try:
-            with open(path) as f:
-                _FITS[key] = (mtime, json.load(f))
-        except (OSError, ValueError):
+    if not isinstance(entry, dict) or entry.get("key") != key or not entry.get("profiled"):
+        return None
+    if entry.get("environment") != _profile_context():
+        return None
+    checksum = entry.pop("measurement_sha256", None)
+    try:
+        if checksum != digest(entry):
             return None
-    entry = _FITS[key][1]
-    # sums a non-profiling run wrote (before 12/09) are not a profile
-    return entry if entry.get("profiled") else None
+    except ValueError:
+        return None
+    _HARDWARE["verified"] = checksum
+    return entry
+
+
+def calibration_evidence():
+    """Return the exact measured profile used by a required cost plan."""
+    used = _HARDWARE.get("used")
+    if not used:
+        return None
+    return {"measurement_sha256": used, "engine": _HARDWARE["engine"]}
 
 
 def fit_pass_seconds(sums):
@@ -1274,10 +1315,11 @@ def profile_complete(entry=None) -> bool:
     entry = measured() if entry is None else entry
     return bool(entry and entry.get("profiled")
                 and entry.get("passes", 0) >= MIN_FIT_PASSES
-                and entry.get("restore_tokens", 0) > 0
-                and math.isfinite(entry.get("host_min", math.inf))
-                and entry.get("reader_Bps")
-                and entry.get("start_n", 0) > 0)
+                and entry.get("restore_method") == RESTORE_METHOD
+                and entry.get("calibrated_codec") == codec()
+                and all(type(entry.get(k)) in (float, int) and math.isfinite(entry[k])
+                        and entry[k] > 0 for k in ("reader_Bps", "restore_tokens", "restore_s",
+                                                  "host_min", "start_n", "start_y")))
 
 
 def calibrated() -> bool:
@@ -1293,20 +1335,36 @@ def calibrated() -> bool:
 
 
 def require_profile() -> None:
-    """QUAIL_KV_REQUIRE_PROFILE=1: fail a run that reads a store without a profile.
+    """Reject missing or changed calibration for explicitly costed runs.
 
-    Without a profile of this hardware Quail loads every stored document and plans
-    nothing, silently; an experiment that means to measure the planned policy sets
-    this so that it cannot measure load-all instead.
+    Profiling and unplanned diagnostics can run before calibration. The primary
+    policy requires a measured fit on both engines.
     """
-    if _env("QUAIL_KV_REQUIRE_PROFILE") == "1" and not calibrated():
-        key = _HARDWARE["key"]
+    if profiling():
+        return
+    required = _env("QUAIL_KV_REQUIRE_PROFILE")
+    if required is None:
+        plan = _env("QUAIL_KV_PLAN")
+        if plan is None and _env("QUAIL_KV_BF16_ONLY") == "1":
+            plan = "calibrated"
+        required = "1" if plan in ("cost", "calibrated", "adaptive") else "0"
+    if required != "1":
+        return
+    overrides = ("A1_MS", "A2_MS", "TDEC_US", "WAVE_SETUP_MS", "RESTORE_OVERHEAD_US")
+    if any(_env("QUAIL_KV_" + opt) for opt in overrides):
+        raise RuntimeError("a required profile cannot use manual cost coefficients")
+    # Validate again at planning boundaries, including rapid file replacements
+    # and environment changes within a long-lived engine.
+    key = _HARDWARE["key"]
+    measured(refresh=True)
+    if not calibrated():
         if not key:
             raise RuntimeError("no complete profile: hardware and model are not initialized")
         raise RuntimeError(
             f"no complete profile for {key!r} in {_fit_path(key)}: profile this "
             "hardware first (QUAIL_KV_PROFILE=1 runs; the benchmark's "
             "scripts/hw_profile.py)")
+    _HARDWARE["used"] = _HARDWARE["verified"]
 
 
 def record_measurements(passes, restores) -> None:
@@ -1397,7 +1455,12 @@ def record_reader_rate(nbytes, seconds) -> None:
 
 
 def _write_fit(key, entry):
+    from lore.core.profile_context import digest
+
     path = _fit_path(key)
+    entry = dict(entry, environment=_profile_context())
+    entry.pop("measurement_sha256", None)
+    entry["measurement_sha256"] = digest(entry)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w") as f:
@@ -12916,6 +12979,20 @@ class KVStore:
         for sid in self.anchor_sub_ids(anchor):
             self.prefetcher.claim(sid)
 
+    def _restore_rows(self, key, start, length):
+        """Keep physical source offsets and mask destination pages owned by a parent."""
+        rows = self.arena.capacity_rows(key)[start : start + length]
+        if len(rows) != length:
+            raise ValueError("stored KV exceeds the reserved rows")
+        accounting = getattr(self.arena, "accounting", None)
+        borrowed = getattr(accounting, "borrowed_tokens", None)
+        skip = min(length, max(0, int(borrowed(key)) - start)) if borrowed else 0
+        if skip:
+            # Keep the arena's page table intact. The fused kernels skip -1.
+            rows = rows.clone()
+            rows[:skip] = -1
+        return rows, skip
+
     def _restore(self, buf, hdr, n, key, prefix_ids, began=None, start_off: int = 0):
         """H2D, decode and scatter a payload that sits after the header in `buf`."""
         magic, P, layers, heads, dim, cid, ext = hdr
@@ -12969,7 +13046,8 @@ class KVStore:
                 prefix_ids,
                 began=began,
             )
-        rows = self.arena.capacity_rows(key)[s_off : s_off + P].to(dev, non_blocking=True)
+        rows, skip = self._restore_rows(key, s_off, P)
+        rows = rows.to(dev, non_blocking=True)
         pieces = None
         if cid in PIECE_TABLE_CODECS:
             pieces = piece_table(
@@ -13002,7 +13080,7 @@ class KVStore:
             join_scatter(t, lo, hi, rows, whole, P, e8=(cid == CODECS["bf16e8"]))
             return P
         kv = decode(t, g, cid, L, H, D, P, ext, pieces)
-        self._scatter(kv, rows)
+        self._scatter(kv[:, :, skip:], rows[skip:])
         return P
 
     def _restore_chunks(self, buf, hdr, n, key, began, arena_ready=None):
@@ -13232,7 +13310,8 @@ class KVStore:
                 arena_ready=arena_ready,
             )
         dev = self.arena.k[0].device
-        rows = self.arena.capacity_rows(key)[s_off : s_off + P].to(dev, non_blocking=True)
+        rows, skip = self._restore_rows(key, s_off, P)
+        rows = rows.to(dev, non_blocking=True)
         if pieces is None and cid in PIECE_TABLE_CODECS:
             head = payload[: min(n, 4 + 8 * 4096)]
             pieces = piece_table(head.cpu().numpy().tobytes())
@@ -13265,7 +13344,7 @@ class KVStore:
         kv = decode(t, g, cid, L, H, D, P, ext, pieces)
         if arena_ready is not None:
             t.cuda.current_stream().wait_event(arena_ready)
-        self._scatter(kv, rows)
+        self._scatter(kv[:, :, skip:], rows[skip:])
         return P
 
     def _load_prefetched(self, key, prefix_ids, anchor, start_off: int = 0):
@@ -13583,7 +13662,7 @@ class KVStore:
                     key, _, _, hdr, n, _, _ = sub_it[:7]
                     s_off = sub_it[7] if len(sub_it) > 7 else 0
                     P, cid_sub, (hi_bytes, lo_bytes) = hdr[1], hdr[5], hdr[6]
-                    rows.append(self.arena.capacity_rows(key)[s_off : s_off + P])
+                    rows.append(self._restore_rows(key, s_off, P)[0])
                     table.append((g_at + hi_bytes, hi_at, P, row_at, 1 if cid_sub == CODECS["bf16e8"] else 0))
                     g_at += _pad16(n)
                     hi_at += _pad16(lo_bytes)
@@ -14423,6 +14502,7 @@ class KVStore:
         path = _env("QUAIL_KV_STATS")
         rec = dict(
             label=label,
+            calibration=calibration_evidence(),
             fresh_tokens=int(fresh_tokens),
             loaded_documents=self.loaded_documents,
             loaded_tokens=self.loaded_tokens,

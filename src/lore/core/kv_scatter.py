@@ -48,7 +48,7 @@ def _join_scatter(lo_ptr, hi_ptr, rows_ptr, out_ptr, P, out_lk_stride,
         val = (((lo & 0x80) << 8) | (hi << 7) | (lo & 0x7F)).to(tl.int16, bitcast=True)
     else:
         val = (lo | (hi << 8)).to(tl.int16, bitcast=True)
-    tl.store(out_ptr + dst, val)
+    tl.store(out_ptr + dst, val, mask=row >= 0)
 
 
 @triton.jit
@@ -77,7 +77,7 @@ def _join_scatter_batch(g_ptr, hi_ptr, rows_ptr, lo_off_ptr, hi_off_ptr, tokens_
         ((lo & 0x80) << 8) | (hi << 7) | (lo & 0x7F),
         lo | (hi << 8),
     ).to(tl.int16, bitcast=True)
-    tl.store(out_ptr + dst, val, mask=mask)
+    tl.store(out_ptr + dst, val, mask=mask & (row[:, None] >= 0))
 
 
 def join_scatter_batch(torch, g, hi, rows, table, whole, max_tokens, e8_flags=None):
@@ -116,7 +116,7 @@ def join_scatter(torch, lo, hi, rows, whole, P, e8: bool = False):
         torch: The torch module.
         lo: Low bytes (BP-ANS) or packed S||M[6:0] bytes (E8-ANS).
         hi: High bytes (BP-ANS) or full 8-bit exponent E[7:0] bytes (E8-ANS).
-        rows: int64 arena rows of the P tokens, on the GPU.
+        rows: int64 arena rows on the GPU, with -1 for read-only tokens.
         whole: The arena's contiguous [L, 2, R, H, D] bf16 tensor.
         P: Tokens.
         e8: True for E8-ANS bit layout, False for legacy BP-ANS (`bf16z`).

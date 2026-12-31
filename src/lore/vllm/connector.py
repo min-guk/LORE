@@ -537,7 +537,8 @@ class _ConnectorHub:
             hw = kv_store.hardware_name(torch, self.device)
             kv_store.set_hardware(
                 f"{self.model_spec} {hw} "
-                f"{self.layers}x{self.heads}x{self.dim} {self.dtype}"
+                f"{self.layers}x{self.heads}x{self.dim} {self.dtype}",
+                engine="vllm", layout=self.kv_strides,
             )
 
     def close_prefetchers(self) -> tuple[float, float, float, int, dict, dict, dict | None]:
@@ -715,6 +716,7 @@ class _ConnectorHub:
         if stats_path and out_store and has_activity:
             record = dict(
                 label=f"vllm_{self.mode}",
+                calibration=kv_store.calibration_evidence(),
                 loaded_documents=self.loaded_documents,
                 loaded_tokens=self.loaded_tokens,
                 loaded_bytes=self.loaded_bytes,
