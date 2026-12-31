@@ -68,7 +68,7 @@ def primary_policy_manifest() -> dict[str, Any]:
     root = Path(__file__).parent / "core"
     hashes = {
         name: hashlib.sha256((root / name).read_bytes()).hexdigest()
-        for name in ("kv_policy.py", "kv_store.py", "profile_context.py")
+        for name in ("kv_policy.py", "kv_branch_store.py", "kv_store.py", "profile_context.py")
     }
     return {"settings": primary_policy_env(), "sources": hashes}
 

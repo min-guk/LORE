@@ -73,7 +73,7 @@ def _storage():
 def identify(key, engine, layout, codec):
     """Capture cost inputs at a query boundary without saving paths or credentials."""
     root = Path(__file__).resolve().parents[1]
-    files = ("core/kv_policy.py", "core/kv_store.py", "core/kv_codec.py", "core/kv_scatter.py",
+    files = ("core/kv_policy.py", "core/kv_branch_store.py", "core/kv_store.py", "core/kv_codec.py", "core/kv_scatter.py",
              "core/profile_context.py", "vllm/connector.py", "config.py")
     limits = ("cpu.max", "cpu.weight", "cpuset.cpus.effective", "cpuset.mems.effective",
               "memory.max", "memory.swap.max", "io.max")

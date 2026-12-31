@@ -404,7 +404,7 @@ def solve_tree_lagrangian(
     with `pi^tree_v > 0` are partitioned in decreasing `pi^tree_v` order into
     indivisible ancestor-closed `TreeBundle`s.
 
-    Complexity: `O(|V|^2)` worst-case (`O(|V| log |V|)` typical, <0.3 ms for |V|=1000).
+    The bottom-up pass uses linear space. Each segment creates at most one heap item.
     """
     n = len(parents)
     if n == 0:
@@ -429,72 +429,42 @@ def solve_tree_lagrangian(
             for ch in reversed(children[u]):
                 stack.append((ch, False))
 
-    # Represent each node's `max(0, F_v(lambda))` on `[0, lambda*_v]` via its active
-    # subtree bundle breakpoints: when `u` is active (`lambda < lambda*_u`), its
-    # internal descendants `w` switch off at their local thresholds `thr_w < lambda*_u`.
-    # Even simpler and 100% exact:
-    # By Sidney's Tree Contraction / Monma-Sidney Out-Tree Theorem (equivalently
-    # evaluating `F_v(lambda)` exactly on the candidate breakpoints in `sub(v)`):
-    # `F_v(lambda)` is piecewise-linear with breakpoints ONLY at `{lambda*_w}` of
-    # nodes `w` in `sub(v)`! And for any given `lambda`, evaluating `F_v(lambda)`
-    # bottom-up over `sub(v)` takes `O(|sub(v)|)` arithmetic!
-    sub_nodes: list[list[int]] = [[] for _ in range(n)]
+    # Each heap represents max(0, F_v) as a sum of positive parts
+    # max(0, gain - lambda * bytes). At the current root, only a term with
+    # higher density can raise it. Absorb the highest such term first. The
+    # new density lies between the two, so every absorbed term stays active.
+    heaps: list[list[tuple[float, int, float, int]]] = [[] for _ in range(n)]
     lambda_star = [0.0] * n
-
-    def _eval_sub_F(root_v: int, lam: float) -> tuple[float, float, int]:
-        """Return `(F_root_v(lam), active_Delta_sum, active_B_sum)` on `sub(root_v)`."""
-        # `sub_nodes[root_v]` is already in post-order, ending with `root_v`!
-        f_val: dict[int, tuple[float, float, int]] = {}
-        for w in sub_nodes[root_v]:
-            d_sum = float(deltas[w])
-            b_sum = max(1, int(byte_sizes[w]))
-            val = d_sum - lam * b_sum
-            for ch in children[w]:
-                ch_val, ch_d, ch_b = f_val[ch]
-                if ch_val > 0.0:
-                    val += ch_val
-                    d_sum += ch_d
-                    b_sum += ch_b
-            f_val[w] = (val, d_sum, b_sum)
-        return f_val[root_v]
-
+    at_zero = [0.0] * n
     for v in order:
-        sub = []
+        gain = float(deltas[v])
+        size = max(1, int(byte_sizes[v]))
+        positive = gain
+        heap = heaps[v]
         for ch in children[v]:
-            sub.extend(sub_nodes[ch])
-        sub.append(v)
-        sub_nodes[v] = sub
-
-        f0, d0, b0 = _eval_sub_F(v, 0.0)
-        if f0 <= 1e-15:
-            lambda_star[v] = 0.0
+            positive += at_zero[ch]
+            # Reuse the largest child heap. A chain never copies a subtree.
+            other = heaps[ch]
+            heaps[ch] = []
+            if len(other) > len(heap):
+                heap, other = other, heap
+            for item in other:
+                heapq.heappush(heap, item)
+        at_zero[v] = max(0.0, positive)
+        if positive <= 0.0:
+            heaps[v] = []
             continue
-
-        # Candidate breakpoints strictly above 0 from descendants
-        bps = sorted({lambda_star[w] for w in sub[:-1] if lambda_star[w] > 0.0})
-        # Binary search over `[0.0] + bps + [inf)` to locate the exact linear segment
-        # containing the unique root `F_v(lambda) = 0`, then compute `d_sum / b_sum`!
-        lo_idx = -1  # corresponds to lam = 0.0 where F_v(0) > 0
-        hi_idx = len(bps)  # corresponds to lam > max(bps) where children contribute 0
-        while hi_idx - lo_idx > 1:
-            mid = (lo_idx + hi_idx) // 2
-            f_mid, _, _ = _eval_sub_F(v, bps[mid])
-            if f_mid > 0.0:
-                lo_idx = mid
-            else:
-                hi_idx = mid
-
-        # Probe midpoint inside `(lam_lo, lam_hi)` so strict inequalities `ch_val > 0`
-        # select the exact active linear piece, giving the exact rational root `D / B`!
-        lam_lo = 0.0 if lo_idx < 0 else bps[lo_idx]
-        if hi_idx < len(bps):
-            lam_probe = 0.5 * (lam_lo + bps[hi_idx])
-            _, d_piece, b_piece = _eval_sub_F(v, lam_probe)
-            root = min(max(d_piece / max(1, b_piece), lam_lo), bps[hi_idx])
-        else:
-            # For all lambda > max(bps), every child u has F_u(lambda) <= 0
-            root = max(lam_lo, float(deltas[v]) / max(1, int(byte_sizes[v])))
-        lambda_star[v] = max(0.0, root)
+        density = gain / size
+        while heap and -heap[0][0] > density:
+            _, _, child_gain, child_size = heapq.heappop(heap)
+            gain += child_gain
+            size += child_size
+            density = gain / size
+        if positive > 1e-15:
+            lambda_star[v] = max(0.0, density)
+        if density > 0:
+            heapq.heappush(heap, (-density, v, gain, size))
+        heaps[v] = heap
 
     # Top-down effective tree priority density: `pi^tree_v = min_{w in anc(v)} lambda*_w`
     pi_tree = [0.0] * n
