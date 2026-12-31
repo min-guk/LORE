@@ -161,6 +161,7 @@ def test_common_policy_defaults_are_not_shared_mutable_state(monkeypatch):
     policy = primary_policy_env()
     for k, value in policy.items():
         monkeypatch.setenv(k, value)
+    assert policy["LORE_KV_REUSE_PARENTS"] == "1"
     policy["LORE_KV_SELECTOR"] = "batch_static"
     assert primary_policy_manifest()["settings"]["LORE_KV_SELECTOR"] == "native"
     assert kv_policy.selector() == "native"

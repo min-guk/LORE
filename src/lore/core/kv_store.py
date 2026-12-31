@@ -8314,6 +8314,17 @@ class PinnedPool:
         self.held = {}  # id -> (offset, size) of a byte range
         self._refs = {}  # id -> refcount (supports zero-blocking off-path SSD copy)
         self.next_id = 0
+        self._aliases = {}
+        self._next_alias = -1
+        # Live records are already owned by a reader, DMA or cache writer.
+        # Only idle records can consume space that would otherwise be free.
+        self.parents = {}
+        self._parent_slots = {}
+        self._idle = collections.OrderedDict()
+        self._branch_idle = collections.OrderedDict()
+        self.branch_names = frozenset()
+        self._idle_bytes = 0
+        self.parent_reuse = collections.Counter()
         if self.ranges:
             if gb is not None:
                 size = int(float(gb) * 1e9)
@@ -8349,13 +8360,25 @@ class PinnedPool:
 
     def take(self, size):
         """An id holding size bytes, or None while nothing that large is free."""
+        slot = self._allocate(size)
+        while slot is None and self._idle_bytes:
+            self._drop_idle()
+            self.parent_reuse["evicted"] += 1
+            slot = self._allocate(size)
+        return slot
+
+    def _allocate(self, size):
         if not self.ranges:
             if not self.free:
                 return None
             slot = self.free.pop()
             self._refs[slot] = 1
             return slot
-        need = -(-size // _ALIGN) * _ALIGN
+        if size > self.capacity:
+            return None
+        # Only starts require alignment. A request using the entire pool
+        # must still fit when its configured GB limit ends mid-page.
+        need = min(self.capacity, -(-size // _ALIGN) * _ALIGN)
         for i, (offset, length) in enumerate(self.spans):
             if length >= need:
                 if length == need:
@@ -8370,6 +8393,43 @@ class PinnedPool:
                 return slot
         return None
 
+    def remember_parent(self, name, slot, hdr, n):
+        """Index immutable bytes without extending the lifetime of a live slot."""
+        if name not in self.parents:
+            self.parents[name] = (slot, hdr, n)
+            self._parent_slots[slot] = name
+
+    def _drop_idle(self):
+        # Prefer a parent shared by multiple branches over a linear delta.
+        # Both lists are LRU, draw on the same budget, and are reclaimable.
+        slot, held = (self._idle or self._branch_idle).popitem(last=False)
+        self._idle_bytes -= held
+        del self.parents[self._parent_slots.pop(slot)]
+        self.give(slot)
+
+    def clear_parents(self):
+        while self._idle_bytes:
+            self._drop_idle()
+        self.parents.clear()
+        self._parent_slots.clear()
+
+    def alias(self, slot):
+        """An independent release handle for one more DMA from immutable bytes."""
+        assert slot in self._refs and slot >= 0
+        alias = self._next_alias
+        self._next_alias -= 1
+        # Transfer an idle reference or add one to a live reader. In both
+        # cases the completion event belongs to the new alias alone.
+        idle = self._branch_idle if slot in self._branch_idle else self._idle
+        if slot in idle:
+            self._idle_bytes -= idle.pop(slot)
+        else:
+            self.retain(slot)
+        self._aliases[alias] = slot
+        self.slots[alias] = self.slots[slot]
+        self._refs[alias] = 1
+        return alias
+
     def retain(self, slot):
         """Increment reference count of a held pinned slot."""
         if slot in self._refs:
@@ -8381,7 +8441,28 @@ class PinnedPool:
         if ref > 0:
             self._refs[slot] = ref
             return
+        if slot in self._parent_slots:
+            held = self.slots[slot].numel()
+            # Match the batched restore hold cap of half the pool. Any
+            # allocation (including a coalesced GET) can reclaim idle bytes.
+            if held <= self.capacity // 2:
+                branching = self._parent_slots[slot] in self.branch_names
+                idle = self._branch_idle if branching else self._idle
+                idle[slot] = held
+                self._idle_bytes += held
+                while self._idle_bytes > self.capacity // 2:
+                    self._drop_idle()
+                    self.parent_reuse["evicted"] += 1
+                self.parent_reuse["peak_pinned_bytes"] = max(
+                    self._idle_bytes, self.parent_reuse["peak_pinned_bytes"]
+                )
+                return
+            del self.parents[self._parent_slots.pop(slot)]
         self._refs.pop(slot, None)
+        if slot < 0:
+            del self.slots[slot]
+            self.give(self._aliases.pop(slot))
+            return
         if not self.ranges:
             self.free.append(slot)
             return
@@ -8399,8 +8480,8 @@ class PinnedPool:
 
     def free_bytes(self):
         if not self.ranges:
-            return sum(self.slots[s].numel() for s in self.free)
-        return sum(n for _, n in self.spans)
+            return self._idle_bytes + sum(self.slots[s].numel() for s in self.free)
+        return self._idle_bytes + sum(n for _, n in self.spans)
 
 
 _ACTIVE_PREFETCH_LOCK = threading.Lock()
@@ -8412,6 +8493,14 @@ def active_prefetch() -> bool:
     with _ACTIVE_PREFETCH_LOCK:
         pfs = tuple(_ACTIVE_PREFETCHERS)
     return any(pf.has_pending_io() for pf in pfs)
+
+
+def parent_record_counts(index):
+    """Count child edges. Both indexes store name first and parent digest last."""
+    return collections.Counter(
+        index[entry[-1]][0] for entry in index.values()
+        if entry[-1] and entry[-1] in index
+    )
 
 
 class Prefetcher:
@@ -8426,6 +8515,7 @@ class Prefetcher:
         limits=None,
         persistent: bool = False,
         keep_alive: bool = False,
+        parent_names=(),
     ):
         """Start reading.
 
@@ -8508,6 +8598,7 @@ class Prefetcher:
             self.stall = (self.bucket + begin, self.bucket + begin + length)
         self.progress = {}  # name -> bytes read
         self.read_bytes = 0
+        self.read_tokens = 0  # physical prefetch completions, excluding retained parents
         self.last_bytes_at = None
         self.recent = []  # (time, bytes) of finished chunks, for the read rate
         self.slot_waited_at = None  # when a reader last waited for a free slot
@@ -8564,6 +8655,14 @@ class Prefetcher:
             min_bytes=host_pinned_ceiling() if self.persistent else 0,
         )
         self.slots = self.pool.slots  # id -> tensor of a slot that holds a file
+        # Only immutable, complete BF16 parent records qualify. These references
+        # come out of the existing pinned pool, never a second host allocation.
+        self._parents = collections.Counter(parent_names) if (
+            _env("QUAIL_KV_REUSE_PARENTS") != "0" and not self.decode_cpu
+            and not isinstance(source, (LMCacheSource, QcolRollingDocSource))
+        ) else {}
+        self.pool.branch_names = frozenset(name for name, n in self._parents.items() if n > 1)
+        self.parent_reuse = self.pool.parent_reuse
         readers = _env("QUAIL_KV_READERS")
         num = int(readers) if readers is not None else self._default_readers()
         self.num_readers = num
@@ -9085,6 +9184,34 @@ class Prefetcher:
         """Bytes this prefetcher reads of the anchor's file."""
         return self.limits.get(anchor) or self.source.size(name)
 
+    def _remember_parent(self, anchor, name, slot, hdr, n):
+        """Called with cv held, after the physical read and before upload."""
+        if (name not in self._parents or self.limits.get(anchor) or self.closed
+                or hdr[0] != MAGIC or hdr[5] not in (CODECS["bf16"], CODECS["bf16e8"])
+                or n <= 0):
+            return
+        self.pool.remember_parent(name, slot, hdr, n)
+
+    def _reuse_parent(self, name, reason):
+        """Never wait for a parent. Each consumer owns its own CUDA event."""
+        item = self.pool.parents.get(name)
+        if item is None or self.closed:
+            return None
+        slot, hdr, n = item
+        self.parent_reuse[reason + "_hits"] += 1
+        self.parent_reuse[reason + "_bytes"] += HEADER_BYTES + n
+        return self.pool.alias(slot), hdr, n
+
+    def take_parents(self, names, reason):
+        # Acquire the whole chain before the first DMA can displace the next
+        # parent. No lock is held across staging, I/O or a CUDA operation.
+        with self.cv:
+            items = [self._reuse_parent(name, reason) for name in names]
+        return [self._host_payload(None, *item) if item else None for item in items]
+
+    def take_parent(self, name, reason):
+        return self.take_parents([name], reason)[0]
+
     def _take_slot(self, name, anchor=None):
         try:
             size = self._bytes(anchor, name)
@@ -9327,6 +9454,12 @@ class Prefetcher:
                     if picked is not None:
                         idx, anchor, name = picked
                         self._started.add(anchor)
+                        if self.pool.parents and not self.limits.get(anchor):
+                            item = self._reuse_parent(name, "prefetch")
+                            if item is not None:
+                                self.ready[anchor] = item
+                                self.cv.notify_all()
+                                continue
                         if idx < self.planned:
                             self.inflight.add(anchor)
                         self.reading.add(anchor)
@@ -9406,6 +9539,8 @@ class Prefetcher:
                         if a_j == anchor or j >= plan_cap:
                             continue
                         if a_j in self.claimed or a_j in self._started:
+                            continue
+                        if nm_j in self.pool.parents and not self.limits.get(a_j):
                             continue
                         if self.source.tier(nm_j) != "s3":
                             continue
@@ -9517,6 +9652,8 @@ class Prefetcher:
                             if has_cache:
                                 self.pool.retain(slot_g)
                                 to_offer.append((nm_g, vw_g, want_g, hdr_g[1], slot_g))
+                            self.read_tokens += hdr_g[1]
+                            self._remember_parent(a_g, nm_g, slot_g, hdr_g, n_g)
                             self.ready[a_g] = (slot_g, hdr_g, n_g)
                     self.cv.notify_all()
 
@@ -9536,6 +9673,8 @@ class Prefetcher:
                 limit = self.limits.get(anchor)
                 size = (self.source.read_into(name, view, limit) if limit
                         else self.source.read_into(name, view))
+                if name in self._parents and not limit and size != self.source.size(name):
+                    raise IOError("Short parent KV record")
                 hdr = parse_header(bytes(view[:HEADER_BYTES]))
                 n = size - HEADER_BYTES
                 if self.decode_cpu and hdr[5] != CODECS["bf16"]:
@@ -9591,6 +9730,8 @@ class Prefetcher:
                     if offer_ssd:
                         self.pool.retain(slot)
                         self._pending_ssd_copies += 1
+                    self.read_tokens += hdr[1]
+                    self._remember_parent(anchor, name, slot, hdr, n)
                     self.ready[anchor] = (slot, hdr, n)
                 self.cv.notify_all()
             if offer_ssd:
@@ -9752,7 +9893,10 @@ class Prefetcher:
                     ("gpu", dslot, ev),
                 )
             slot, hdr, n = self.ready.pop(anchor)
-            buf = self.slots[slot]
+        return self._host_payload(anchor, slot, hdr, n)
+
+    def _host_payload(self, anchor, slot, hdr, n):
+        buf = self.slots[slot]
         pieces = None
         if hdr[0] == MAGIC and hdr[5] in PIECE_TABLE_CODECS:
             head = buf[HEADER_BYTES : HEADER_BYTES + min(n, 4 + 8 * 4096)]
@@ -9893,6 +10037,7 @@ class Prefetcher:
         started = time.perf_counter()
         with self.cv:
             self.closed = True
+            self.pool.clear_parents()
             cancel = getattr(self.source, "cancel", None)
             if cancel is not None:
                 for a in self.inflight | self.reading:
@@ -12870,6 +13015,16 @@ class KVStore:
             return True
         return False
 
+    def _wait_direct_copy(self):
+        # The private staging buffer can be refilled after its DMA completes.
+        # GPU decode and scatter continue in stream order.
+        ev = getattr(self, "_direct_copy", None)
+        if ev is not None:
+            started = time.perf_counter()
+            ev.synchronize()
+            self.copy_s += time.perf_counter() - started
+            self._direct_copy = None
+
     def _buffer(self, nbytes):
         t = self.torch
         pin = _cuda_ready(t)
@@ -12971,6 +13126,7 @@ class KVStore:
             pf_items,
             self.source,
             pf_planned if planned is not None else None,
+            parent_names=parent_record_counts(getattr(self, "_seg_by_b16", {})),
             limits=limits,
             keep_alive=keep_alive,
         )
@@ -13083,6 +13239,9 @@ class KVStore:
         if cid in GPU_ANS_CODECS and sync_free():
             # the decode reads no header back: copy and decode in stream order
             g = buf[HEADER_BYTES : HEADER_BYTES + n].to(dev, non_blocking=True)
+            if magic == MAGIC and cid == CODECS["bf16e8"] and dev.type == "cuda":
+                self._direct_copy = t.cuda.Event()
+                self._direct_copy.record(t.cuda.current_stream(dev))
         elif cid in GPU_ANS_CODECS:
             # nvCOMP reads the compressed headers outside torch's stream order, so the
             # copy must have landed first: copy on a side stream and wait for it alone
@@ -13369,10 +13528,12 @@ class KVStore:
         self._scatter(kv[:, :, skip:], rows[skip:])
         return P
 
-    def _load_prefetched(self, key, prefix_ids, anchor, start_off: int = 0):
+    def _load_prefetched(self, key, prefix_ids, anchor, start_off: int = 0, *, cached=None):
         t = self.torch
         t0 = time.perf_counter()
-        payload, hdr, n, pieces, handle = self.prefetcher.take_payload(anchor)
+        payload, hdr, n, pieces, handle = (
+            self.prefetcher.take_payload(anchor) if cached is None else cached
+        )
         t1 = time.perf_counter()
         use_cuda_events = (
             getattr(self, "_rstream", None) is not None
@@ -13429,7 +13590,8 @@ class KVStore:
         self.prefetcher.release(handle, event)
         self.wait_s += t1 - t0
         self.copy_s += host_s
-        self.prefetched_documents += 1
+        if cached is None:
+            self.prefetched_documents += 1
         self.loaded_documents += 1
         self.loaded_lengths.append(P)
         self.loaded_tokens += P
@@ -13769,23 +13931,13 @@ class KVStore:
                 )
                 if not gap_chain:
                     raise ValueError("missing stored prefix before a prefetched segment")
-                for qname, s_tok, e_tok, _sz in gap_chain:
-                    t0 = time.perf_counter()
-                    buf = self._buffer(self.source.size(qname))
-                    size = self.source.read_into(qname, memoryview(buf.numpy()))
-                    hdr = parse_header(bytes(buf[:HEADER_BYTES].numpy()))
-                    t1 = time.perf_counter()
-                    P = self._restore(
-                        buf, hdr, size - HEADER_BYTES, key, prefix_ids[:e_tok], start_off=s_tok
+                take = getattr(self.prefetcher, "take_parents", None)
+                cached = take((item[0] for item in gap_chain), "prefix_gap") if take else None
+                for i, (qname, s_tok, e_tok, _sz) in enumerate(gap_chain):
+                    P = self._load_record(
+                        qname, key, prefix_ids[:e_tok], s_tok, "prefix_gap",
+                        cached=cached[i] if cached else None,
                     )
-                    if self.arena.k[0].device.type == "cuda" and _cuda_ready(self.torch):
-                        self.torch.cuda.synchronize(self.arena.k[0].device)
-                    self._record_direct_read("prefix_gap", size, t1 - t0)
-                    self.copy_s += time.perf_counter() - t1
-                    self.loaded_documents += 1
-                    self.loaded_lengths.append(P)
-                    self.loaded_tokens += P
-                    self.loaded_bytes += size
                     covered_end = max(covered_end, s_tok + P)
             self._consumed.add(anchor)
             for sid, _qname, s_tok, e_tok in sub_plan:
@@ -13838,31 +13990,31 @@ class KVStore:
         if chain:
             covered_end = shared_off
             for qname, s_tok, e_tok, _sz in chain:
-                t0 = time.perf_counter()
-                buf = self._buffer(self.source.size(qname))
-                size = self.source.read_into(qname, memoryview(buf.numpy()))
-                hdr = parse_header(bytes(buf[:HEADER_BYTES].numpy()))
-                t1 = time.perf_counter()
-                P = self._restore(buf, hdr, size - HEADER_BYTES, key, prefix_ids[:e_tok], start_off=s_tok)
-                if self.arena.k[0].device.type == "cuda" and _cuda_ready(t):
-                    t.cuda.synchronize(self.arena.k[0].device)
-                self._record_direct_read(reason, size, t1 - t0)
-                self.copy_s += time.perf_counter() - t1
-                self.loaded_documents += 1
-                self.loaded_lengths.append(P)
-                self.loaded_tokens += P
-                self.loaded_bytes += size
+                P = self._load_record(qname, key, prefix_ids[:e_tok], s_tok, reason)
                 covered_end = max(covered_end, s_tok + P)
             return covered_end
-        name = self.name(prefix_ids)
+        return self._load_record(self.name(prefix_ids), key, prefix_ids, 0, reason)
+
+    def _load_record(self, name, key, prefix_ids, start, reason, *, cached=None):
+        """Try a retained parent before falling back to a blocking device read."""
+        take = getattr(self.prefetcher, "take_parent", None)
+        if cached is None and take is not None:
+            cached = take(name, reason)
+        if cached is not None:
+            return self._load_prefetched(key, prefix_ids, None, start, cached=cached)
+        self._wait_direct_copy()
         t0 = time.perf_counter()
-        buf = self._buffer(self.source.size(name))
+        expected = self.source.size(name)
+        buf = self._buffer(expected)
         size = self.source.read_into(name, memoryview(buf.numpy()))
+        if size != expected and not isinstance(self.source, LMCacheSource):
+            raise IOError(f"Short KV record: expected {expected}, got {size}")
         hdr = parse_header(bytes(buf[:HEADER_BYTES].numpy()))
         t1 = time.perf_counter()
-        P = self._restore(buf, hdr, size - HEADER_BYTES, key, prefix_ids)
-        if self.arena.k[0].device.type == "cuda" and _cuda_ready(t):
-            t.cuda.synchronize(self.arena.k[0].device)
+        P = self._restore(buf, hdr, size - HEADER_BYTES, key, prefix_ids, start_off=start)
+        dev = self.arena.k[0].device
+        if dev.type == "cuda" and _cuda_ready(self.torch) and getattr(self, "_direct_copy", None) is None:
+            self.torch.cuda.synchronize(dev)
         self._record_direct_read(reason, size, t1 - t0)
         self.copy_s += time.perf_counter() - t1
         self.loaded_documents += 1
@@ -13899,6 +14051,7 @@ class KVStore:
         self.s3_upload_s += float(snap["s3_upload_s"])
 
     def close(self) -> None:
+        self._wait_direct_copy()
         self.flush_dumps()
         if self.prefetcher is not None:
             self.prefetcher.close()
@@ -14439,6 +14592,7 @@ class KVStore:
         }
 
     def write_stats(self, label, fresh_tokens):
+        self._wait_direct_copy()
         if async_dump_detach():
             dump_flush_wait_s = 0.0
         else:
@@ -14508,8 +14662,8 @@ class KVStore:
         if p is not None and self.load_dir is not None:
             save_rate(
                 self.load_dir,
-                self.loaded_tokens,
-                self.loaded_bytes,
+                p.read_tokens,
+                sum(n for _, _, n in p.tier_span.values()),
                 p.read_s / max(len(p.threads), 1),
             )
         if self.source is not None:
@@ -14566,6 +14720,7 @@ class KVStore:
             wait_s=self.wait_s,
             prefetched_documents=self.prefetched_documents,
             direct_reads=self.direct_read_stats,
+            parent_reuse=dict(getattr(p, "parent_reuse", {})),
             split=getattr(self, "split", None),
             prediction=getattr(self, "prediction", None),
             stage_wall_s=getattr(self, "stage_wall_s", None),

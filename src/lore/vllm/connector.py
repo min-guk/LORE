@@ -563,8 +563,14 @@ class _ConnectorHub:
         self.prefetcher = None
         self.older_pfs.clear()
         self.anchor_pf.clear()
+        self.parent_reuse = {}
         for pf in all_pfs:
             pf.close()
+            for key, count in getattr(pf, "parent_reuse", {}).items():
+                previous = self.parent_reuse.get(key, 0)
+                self.parent_reuse[key] = (
+                    max(previous, count) if key == "peak_pinned_bytes" else previous + count
+                )
             read_s += pf.read_s
             slot_wait_s += pf.slot_wait_s
             blocked_s += sum(b - a for a, b in getattr(pf, "blocked", ()))
@@ -737,6 +743,7 @@ class _ConnectorHub:
                 store=out_store,
                 wait_s=self.wait_s + self.dbg_wait_ready_s,
                 prefetch_read_s=pf_read_s,
+                parent_reuse=self.parent_reuse,
                 slot_wait_s=slot_wait_s,
                 uploaded_documents=uploaded_documents,
                 fallback_documents=self.fallback_documents,
@@ -851,6 +858,7 @@ class _ConnectorHub:
                     except (ValueError, KeyError, TypeError):
                         continue
                 self.meta_index = idx
+                self.parent_names = kv_store.parent_record_counts(idx)
                 self.stored_b16_prefixes = b16_pref
                 self.has_delta_segments = has_delta
                 self._trie_root = None
@@ -2205,6 +2213,7 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                     _HUB.source,
                     planned=len(load_plan),
                     persistent=True,
+                    parent_names=getattr(_HUB, "parent_names", ()) if _HUB.mode == "lore" else (),
                 )
                 _HUB.prefetcher = pf
             for anchor, _ in load_plan:

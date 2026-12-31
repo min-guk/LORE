@@ -48,6 +48,7 @@ def primary_policy_env() -> dict[str, str]:
         "LORE_KV_SELECTOR": "native",
         "LORE_KV_BF16_ONLY": "1",
         "LORE_KV_CONTRACT_LOOKAHEAD": "1",
+        "LORE_KV_REUSE_PARENTS": "1",
         "QUAIL_KV_PLAN": "calibrated",
         "QUAIL_KV_REQUIRE_PROFILE": "1",
         "QUAIL_KV_PLAN_SUFFIX": "1",

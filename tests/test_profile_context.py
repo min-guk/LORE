@@ -30,7 +30,7 @@ def profile(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("var", ["DIRECT", "READERS", "PINNED_GB", "MODEL_REVISION",
-                                  "RUN_FINGERPRINT", "RESTORE_STREAM", "STORE", "CODEC"])
+                                  "RUN_FINGERPRINT", "RESTORE_STREAM", "REUSE_PARENTS", "SYNC_FREE", "STORE", "CODEC"])
 def test_change_requires_new_measurement(profile, var, monkeypatch):
     key, _ = profile
     monkeypatch.setenv("LORE_KV_" + var, "other")

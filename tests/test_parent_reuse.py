@@ -1,0 +1,393 @@
+"""Parent payloads stay immutable across independent consumers and cancellation."""
+
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from lore.core import kv_store as kv
+
+
+@pytest.fixture
+def records(tmp_path, monkeypatch):
+    t = pytest.importorskip("torch")
+    monkeypatch.setenv("LORE_KV_READERS", "1")
+    monkeypatch.setenv("LORE_KV_UPLOAD_GB", "0")
+    monkeypatch.setenv("LORE_KV_PINNED_GB", "0.000032768")
+    monkeypatch.setenv("LORE_KV_POOL", "ranges")
+    monkeypatch.setenv("LORE_KV_DIRECT", "0")
+    monkeypatch.setenv("LORE_KV_REUSE_PARENTS", "1")
+    source = kv.LocalSource(tmp_path)
+    names = []
+    for i in range(3):
+        header = kv._HDR.pack(kv.MAGIC, 16, 1, 1, 8, kv.CODECS["bf16"])
+        data = t.full((1, 2, 16, 1, 8), i + 1, dtype=t.bfloat16)
+        p = tmp_path / f"seg{i}.qkv"
+        p.write_bytes(header.ljust(kv.HEADER_BYTES, b"\0") + data.view(t.uint8).numpy().tobytes())
+        names.append(str(p))
+    reads = []
+    read = source.read_into
+
+    def counted(name, *args):
+        reads.append(name)
+        return read(name, *args)
+
+    monkeypatch.setattr(source, "read_into", counted)
+    yield t, source, names, reads
+    source.close()
+
+
+def wait(pf, a):
+    end = time.monotonic() + 4
+    while not pf.is_ready(a) and pf.error is None and time.monotonic() < end:
+        time.sleep(0.005)
+    assert pf.error is None and pf.is_ready(a)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_shorter_actual_borrow_restores_missing_parent(records, monkeypatch, enabled):
+    t, source, (parent, left, right), reads = records
+    monkeypatch.setenv("LORE_KV_REUSE_PARENTS", str(int(enabled)))
+    whole = t.full((1, 2, 64, 1, 8), -5, dtype=t.bfloat16)
+    store = object.__new__(kv.KVStore)
+    store.source, store.torch, store.columnar_index = source, t, None
+    store.arena = SimpleNamespace(
+        k=whole[:, 0],
+        kv_all=whole,
+        layer_kv=lambda i: (whole[i, 0], whole[i, 1]),
+        capacity_rows=lambda key: t.arange(32) + 32 * key,
+        accounting=SimpleNamespace(borrowed_tokens=lambda key: 4 if key else 0),
+    )
+    store._geometry = lambda: (1, 1, 8)
+    store._ensure_segment_index = lambda: True
+    store._seg_by_b16 = {"p": (parent, 0, 16, 576, ""), "l": (left, 16, 32, 576, "p")}
+    store._consumed = set()
+    store._pinned = None
+    store.direct_read_stats = {}
+    store.loaded_documents = store.loaded_tokens = store.loaded_bytes = (
+        store.prefetched_documents
+    ) = 0
+    store.loaded_lengths = []
+    store.read_s = store.wait_s = store.copy_s = 0.0
+
+    def chain(ids, after_tok):
+        items = [(parent, 0, 16, 576)] if after_tok < 16 else []
+        if len(ids) == 32:
+            items.append((left if ids[-1] == 31 else right, 16, 32, 576))
+        return items
+
+    store.resolve_segment_chain = chain
+    a, b = list(range(32)), list(range(31)) + [99]
+    store.start_prefetch([(0, a), (1, b)], shared_offsets={1: 16})
+    pf = store.prefetcher
+    try:
+        wait(pf, 1)
+        assert store.load_into(0, a, 0) == 32
+        assert store.queue_load(1, b, 1, shared_off=4) == 32
+        assert reads.count(parent) == (1 if enabled else 2)
+        assert bool(store.direct_read_stats) != enabled
+        assert pf.parent_reuse["prefix_gap_hits"] == int(enabled)
+        assert store.loaded_documents == 4
+        for start, end, value in ((0, 16, 1), (16, 32, 2), (32, 36, -5), (36, 48, 1), (48, 64, 3)):
+            assert t.all(whole[:, :, start:end] == value)
+    finally:
+        pf.close()
+
+
+def test_shared_events_and_cancel_are_independent(records):
+    t, source, names, reads = records
+    name = names[0]
+    pf = kv.Prefetcher(t, [(1, name)], source, persistent=True, parent_names={name})
+    try:
+        wait(pf, 1)
+        pf.append_plan([(2, name), (3, name)])
+        wait(pf, 3)
+        pf.claim(2)
+        original = pf.take_payload(1)
+        alias = pf.take_payload(3)
+        assert original[0].data_ptr() == alias[0].data_ptr()
+        assert original[-1][1] != alias[-1][1]
+        assert reads == [name]
+        ready = [False]
+        pf.release(original[-1], SimpleNamespace(query=lambda: ready[0]))
+        pf.release(alias[-1], None)
+        with pf.cv:
+            pf.pool.clear_parents()
+            pf._reap()
+            assert pf.pool.free_bytes() < pf.pool.capacity
+            ready[0] = True
+            pf._reap()
+            assert pf.pool.free_bytes() == pf.pool.capacity
+    finally:
+        pf.close()
+
+
+def test_pressure_evicts_parent_before_blocking(records):
+    t, source, names, _ = records
+    pf = kv.Prefetcher(t, [(1, names[0])], source, parent_names={names[0]})
+    try:
+        wait(pf, 1)
+        pf.release(pf.take_payload(1)[-1], None)
+        pf.limits[2] = pf.pool.capacity
+        slot = pf._take_slot(names[1], 2)
+        assert not pf.pool.parents
+        assert pf.parent_reuse["evicted"] == 1
+        pf.pool.give(slot)
+    finally:
+        pf.close()
+
+
+def test_never_publish_a_partial_parent(records):
+    t, source, names, _ = records
+    pf = kv.Prefetcher(t, [(1, names[0])], source, limits={1: 128}, parent_names={names[0]})
+    try:
+        wait(pf, 1)
+        assert not pf.pool.parents
+        assert pf.take_parent(names[0], "prefix_gap") is None
+    finally:
+        pf.close()
+
+
+def test_bf16e8_replay_and_direct_copy_fences(tmp_path, monkeypatch):
+    t = pytest.importorskip("torch")
+    if not t.cuda.is_available():
+        pytest.skip("requires a CUDA device")
+    pytest.importorskip("nvidia.nvcomp")
+    for key, value in {
+        "READERS": "1",
+        "DIRECT": "0",
+        "PINNED_GB": "0.032",
+        "UPLOAD_GB": "0.016",
+        "REUSE_PARENTS": "1",
+        "POOL": "ranges",
+        "RESTORE_STREAM": "1",
+        "SYNC_FREE": "1",
+        "CODEC": "bf16e8",
+    }.items():
+        monkeypatch.setenv("LORE_KV_" + key, value)
+    source = kv.LocalSource(tmp_path)
+    generator = t.Generator().manual_seed(41)
+    samples, paths = [], []
+    n = 128
+    for i in range(2):
+        bits = t.randint(-32768, 32768, (2, 2, n, 8, 128), dtype=t.int16, generator=generator)
+        payload, ext = kv.encode(t, bits.cuda().view(t.bfloat16), "bf16e8")
+        hdr = kv._HDR.pack(kv.MAGIC, n, 2, 8, 128, kv.CODECS["bf16e8"]) + kv._EXT.pack(*ext)
+        p = tmp_path / f"{i}.qkv"
+        p.write_bytes(hdr.ljust(kv.HEADER_BYTES, b"\0") + bytes(payload))
+        samples.append(bits)
+        paths.append(str(p))
+
+    whole = t.full((2, 2, n * 5, 8, 128), -13, dtype=t.bfloat16, device="cuda")
+    expected = whole.cpu().view(t.int16)
+    table = t.randperm(n * 5, generator=generator)
+    store = object.__new__(kv.KVStore)
+    store.source, store.torch = source, t
+    store.arena = SimpleNamespace(
+        k=whole[:, 0],
+        kv_all=whole,
+        layer_kv=lambda i: (whole[i, 0], whole[i, 1]),
+        capacity_rows=lambda key: table[key * n : (key + 1) * n],
+        accounting=SimpleNamespace(borrowed_tokens=lambda key: 16 if key == 1 else 0),
+    )
+    store._pinned = t.empty(4 << 20, dtype=t.uint8, pin_memory=True)
+    store._restores, store.loaded_lengths = [], []
+    store.direct_read_stats = {}
+    store.loaded_documents = store.loaded_tokens = store.loaded_bytes = (
+        store.prefetched_documents
+    ) = 0
+    store.read_s = store.wait_s = store.copy_s = 0.0
+    store.prefetcher = pf = kv.Prefetcher(t, [(0, paths[0])], source, parent_names={paths[0]})
+    try:
+        ids = list(range(n))
+        assert store._load_prefetched(0, ids, 0) == n
+        for key, i in enumerate([0, 0, 1, 1, 1]):
+            if key:
+                assert store._load_record(paths[i], key, ids, 0, "prefix_gap") == n
+            skip = 16 if key == 1 else 0
+            expected[:, :, table[key * n + skip : (key + 1) * n]] = samples[i][:, :, skip:]
+        store._wait_direct_copy()
+        assert t.equal(whole.cpu().view(t.int16), expected)
+        assert pf.parent_reuse["prefix_gap_hits"] == 1
+        assert store.direct_read_stats["prefix_gap"]["records"] == 3
+    finally:
+        pf.close()
+        source.close()
+
+
+@pytest.mark.parametrize("cancel_first", [False, True])
+def test_coalesced_slab_replay_skips_cancelled_ranges(records, monkeypatch, cancel_first):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from io import BytesIO
+    from pathlib import Path
+
+    t, _, names, _ = records
+    src = object.__new__(kv.S3Source)
+    src.reset_counters()
+    src.bucket, src.prefix, src.crt = "test", "", None
+    src.chunk = 1 << 20
+    src.lock = threading.Lock()
+    src._active_crt_reqs = []
+    src.index = {n: Path(n).stat().st_size for n in names}
+    src.slabs = {n: ("pack", i * 576, 576, None) for i, n in enumerate(names)}
+    monkeypatch.setattr(kv, "read_model", lambda store: {"connections": 1})
+    blob = b"".join(Path(n).read_bytes() for n in names)
+    requests = []
+
+    def get(**params):
+        requests.append(params["Range"])
+        start, end = map(int, params["Range"][6:].split("-"))
+        if cancel_first:
+            src.cancel(names[0])
+        return {"Body": BytesIO(blob[start : end + 1])}
+
+    src.client = SimpleNamespace(get_object=get)
+    with ThreadPoolExecutor(1) as src.pool:
+        pf = kv.Prefetcher(t, list(enumerate(names)), src, parent_names=set(names), persistent=True)
+        try:
+            wait(pf, 2)
+            pf.append_plan([(3, names[1])])
+            wait(pf, 3)
+            assert pf.is_ready(0) != cancel_first
+            assert requests == ["bytes=0-1727"]
+            assert pf.parent_reuse["prefetch_hits"] == 1
+            assert pf.take_payload(3)[0].view(t.bfloat16).eq(2).all()
+            if cancel_first:
+                assert pf.take_parent(names[0], "prefix_gap") is None
+        finally:
+            pf.close()
+
+
+@pytest.mark.parametrize("ranges", [True, False])
+def test_live_parents_survive_pressure_and_reuse_idle_handle(records, monkeypatch, ranges):
+    """Retaining speculative data may never block a new read or break a live DMA."""
+    t, _, names, _ = records
+    monkeypatch.setattr(kv, "slot_pool", lambda t: [t.empty(4096, dtype=t.uint8) for _ in range(3)])
+    monkeypatch.setenv("LORE_KV_PINNED_GB", "0.000012288")
+    monkeypatch.setenv("LORE_KV_POOL", "ranges" if ranges else "slots")
+    pool = kv.PinnedPool(t)
+    a, b, c = [pool.take(4096) for _ in names]
+    for name, slot in zip(names, (a, b, c)):
+        pool.remember_parent(name, slot, (), 4032)
+    assert pool.free_bytes() == 0
+    assert pool.take(4096) is None
+    assert set(pool.parents) == set(names)
+    # A second independent DMA can outlive the original.
+    more = pool.alias(a)
+    pool.give(a)
+    pool.give(b)
+    pool.give(c)
+    assert pool.free_bytes() == 8192
+    assert set(pool.parents) == {names[0], names[2]}
+    extra = pool.take(4096)
+    idle = pool.alias(c)
+    assert pool.take(4096) is None
+    pool.give(idle)
+    reclaim = pool.take(4096)
+    assert set(pool.parents) == {names[0]}
+    assert pool.parent_reuse["evicted"] == 2
+    assert pool.parent_reuse["peak_pinned_bytes"] == 4096
+    pool.give(more)
+    pool.give(extra)
+    pool.give(reclaim)
+    pool.clear_parents()
+    assert pool.free_bytes() == pool.capacity
+    assert not (pool._refs or pool.parents or pool._aliases)
+
+
+def test_branch_survives_linear_deltas_until_pool_needs_it(records, monkeypatch):
+    t, source, names, reads = records
+    root, first, second = names
+    # The vLLM index additionally stores the aligned token count.
+    edges = {
+        "root": (root, 0, 16, 16, 576, ""),
+        "one": (first, 16, 32, 32, 576, "root"),
+        "two": (second, 16, 32, 32, 576, "root"),
+        "three": ("next", 32, 48, 48, 576, "one"),
+    }
+    parents = kv.parent_record_counts(edges)
+    assert parents == {root: 2, first: 1}
+    monkeypatch.setenv("LORE_KV_PINNED_GB", "0.000012288")
+    pf = kv.Prefetcher(t, [(0, root), (1, first)], source, parent_names=parents)
+    try:
+        wait(pf, 1)
+        for a in (0, 1):
+            pf.release(pf.take_payload(a)[-1], None)
+            with pf.cv:
+                pf._reap()
+        assert pf.pool.free_bytes() == pf.pool.capacity
+        assert list(pf.pool.parents) == [root]
+        chain = pf.take_parents([root, first, root], "prefix_gap")
+        assert chain[1] is None
+        assert chain[0][-1] != chain[2][-1]
+        assert pf.parent_reuse["prefix_gap_bytes"] == 2 * 576
+        assert pf.read_tokens == 32
+        assert reads == [root, first]
+        with pf.cv:
+            assert pf.pool.take(pf.pool.capacity) is None
+        for item in (chain[2], chain[0]):
+            pf.release(item[-1], None)
+        with pf.cv:
+            pf._reap()
+            slot = pf.pool.take(pf.pool.capacity)
+            assert slot is not None
+            pf.pool.give(slot)
+            assert not pf.pool.parents
+    finally:
+        pf.close()
+
+
+def test_short_file_is_never_served_by_another_anchor(records, monkeypatch):
+    t, source, names, _ = records
+    read = source.read_into
+    monkeypatch.setattr(source, "read_into", lambda *a: read(*a) - 1)
+    pf = kv.Prefetcher(t, [(0, names[0])], source, parent_names=names)
+    try:
+        with pytest.raises(IOError, match="Short parent KV"):
+            pf.take_payload(0)
+        assert pf.take_parent(names[0], "prefix_gap") is None
+    finally:
+        pf.close()
+
+
+def test_idle_chain_survives_until_target_revisit_without_reserving_another_pool(
+    records, monkeypatch
+):
+    """Reproduce a long delta chain followed by a shorter sibling in one pool."""
+    t, _, _, _ = records
+    # Meta tensors exercise the actual allocator and alignment without allocating 6 GB in CI.
+    monkeypatch.setenv("LORE_KV_PINNED_GB", "6")
+    monkeypatch.setattr(kv, "pinned_buffer", lambda t, n: t.empty(n, dtype=t.uint8, device="meta"))
+    pool = kv.PinnedPool(t)
+    pool.branch_names = {"0", "1"}
+    lengths = (
+        6521952,
+        312568736,
+        406576976,
+        179935872,
+        231848976,
+        260918304,
+        220476224,
+        236709600,
+        187991616,
+        171852704,
+        353447552,
+    )
+    for i, n in enumerate(lengths):
+        slot = pool.take(n)
+        pool.remember_parent(str(i), slot, (), n - kv.HEADER_BYTES)
+        pool.give(slot)
+    assert "2" in pool.parents
+    assert pool.parent_reuse["peak_pinned_bytes"] == 2568867840
+    for i in range(12, 25):
+        store = pool.take(lengths[2])
+        pool.remember_parent(str(i), store, (), lengths[2] - kv.HEADER_BYTES)
+        pool.give(store)
+        assert pool._idle_bytes <= pool.capacity // 2
+    assert "2" not in pool.parents
+    assert "0" in pool.parents and "1" in pool.parents
+    reclaim = pool.take(pool.capacity)
+    assert reclaim is not None and not pool.parents
+    pool.give(reclaim)
+    assert pool.free_bytes() == pool.capacity
