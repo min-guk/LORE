@@ -10871,6 +10871,7 @@ class KVStore:
                     )
         self.wait_s = 0.0  # main thread blocked waiting for a prefetched file
         self.prefetched_documents = 0
+        self.direct_read_stats = {}
         self.fallback_documents = 0
         self.early_fallback_documents = 0
         self.loaded_lengths = []
@@ -12979,6 +12980,15 @@ class KVStore:
         for sid in self.anchor_sub_ids(anchor):
             self.prefetcher.claim(sid)
 
+    @staticmethod
+    def _valid_restore_length(start, length, end):
+        """Each stored segment must reach its planned exclusive end."""
+        return 0 <= start < end and length > 0 and (
+            start + length == end or (
+                start == 0 and length < end and backend_mode() == "lmcache"
+            )
+        )
+
     def _restore_rows(self, key, start, length):
         """Keep physical source offsets and mask destination pages owned by a parent."""
         rows = self.arena.capacity_rows(key)[start : start + length]
@@ -12997,12 +13007,8 @@ class KVStore:
         """H2D, decode and scatter a payload that sits after the header in `buf`."""
         magic, P, layers, heads, dim, cid, ext = hdr
         L, H, D = self._geometry()
-        s_off = max(0, int(start_off or 0))
-        length_ok = (s_off + P == len(prefix_ids)) or (
-            s_off > 0 and s_off + P <= len(prefix_ids)
-        ) or (
-            backend_mode() == "lmcache" and 0 < P <= len(prefix_ids)
-        )
+        s_off = int(start_off or 0)
+        length_ok = self._valid_restore_length(s_off, P, len(prefix_ids))
         if magic == MAGIC3:
             if not length_ok:
                 raise ValueError("stored QKV3 KV does not match prefix length")
@@ -13259,12 +13265,8 @@ class KVStore:
         """Restore a payload slice (CPU pinned or already GPU-staged) into `key`."""
         magic, P, layers, heads, dim, cid, ext = hdr
         L, H, D = self._geometry()
-        s_off = max(0, int(start_off or 0))
-        length_ok = (s_off + P == len(prefix_ids)) or (
-            s_off > 0 and s_off + P <= len(prefix_ids)
-        ) or (
-            backend_mode() == "lmcache" and 0 < P <= len(prefix_ids)
-        )
+        s_off = int(start_off or 0)
+        length_ok = self._valid_restore_length(s_off, P, len(prefix_ids))
         if magic == MAGIC3:
             if not length_ok:
                 raise ValueError("stored QKV3 KV does not match prefix length")
@@ -13551,7 +13553,7 @@ class KVStore:
                 magic == MAGIC
                 and cid in GPU_ANS_CODECS
                 and (layers, heads, dim) == (L, H, D)
-                and (s_off + P <= len(prefix_ids))
+                and self._valid_restore_length(s_off, P, len(prefix_ids))
                 and pieces is not None
                 and n <= max_batch_bytes
             ):
@@ -13724,21 +13726,30 @@ class KVStore:
             self.loaded_tokens += hdr[1]
             self.loaded_bytes += n + HEADER_BYTES
 
+    def _record_direct_read(self, reason, size, seconds):
+        """Separate synchronous reads from time spent waiting for prefetch."""
+        stats = self.direct_read_stats.setdefault(reason, {"records": 0, "bytes": 0, "seconds": 0.0})
+        stats["records"] += 1
+        stats["bytes"] += size
+        stats["seconds"] += seconds
+        self.read_s += seconds
+
     def load_into(self, key, prefix_ids, anchor=None, shared_off: int = 0) -> int:
         """Copy a stored prefix KV into the key's arena rows; returns tokens restored."""
         sub_plan = getattr(self, "_anchor_sub_plan", {}).get(anchor) if anchor is not None else None
         if sub_plan and self.prefetcher is not None and anchor not in self._consumed:
-            self._consumed.add(anchor)
             covered_end = shared_off
             first_sub_s = min(
                 (s_tok for _sid, _qn, s_tok, e_tok in sub_plan if e_tok > shared_off),
                 default=shared_off,
             )
-            if first_sub_s > shared_off and self._ensure_segment_index():
+            if first_sub_s > shared_off:
                 gap_chain = self.resolve_segment_chain(
                     prefix_ids[:first_sub_s], after_tok=shared_off
                 )
-                for qname, s_tok, e_tok, _sz in gap_chain or ():
+                if not gap_chain:
+                    raise ValueError("missing stored prefix before a prefetched segment")
+                for qname, s_tok, e_tok, _sz in gap_chain:
                     t0 = time.perf_counter()
                     buf = self._buffer(self.source.size(qname))
                     size = self.source.read_into(qname, memoryview(buf.numpy()))
@@ -13749,13 +13760,14 @@ class KVStore:
                     )
                     if self.arena.k[0].device.type == "cuda" and _cuda_ready(self.torch):
                         self.torch.cuda.synchronize(self.arena.k[0].device)
-                    self.read_s += t1 - t0
+                    self._record_direct_read("prefix_gap", size, t1 - t0)
                     self.copy_s += time.perf_counter() - t1
                     self.loaded_documents += 1
                     self.loaded_lengths.append(P)
                     self.loaded_tokens += P
                     self.loaded_bytes += size
                     covered_end = max(covered_end, s_tok + P)
+            self._consumed.add(anchor)
             for sid, _qname, s_tok, e_tok in sub_plan:
                 if e_tok <= shared_off:
                     self.prefetcher.claim(sid)
@@ -13774,6 +13786,14 @@ class KVStore:
             self._consumed.add(anchor)
             return self._load_prefetched(key, prefix_ids, anchor)
         t = self.torch
+        if self.prefetcher is None:
+            reason = "no_prefetcher"
+        elif anchor in self._consumed:
+            reason = "already_consumed"
+        elif anchor in self.prefetcher.claimed:
+            reason = "claimed"
+        else:
+            reason = "unplanned"
         if self.columnar_index is not None:
             khex = self.key_hex(prefix_ids)
             if self.columnar_index.has_key(khex):
@@ -13787,7 +13807,7 @@ class KVStore:
                     t.cuda.synchronize(dev)
                 dt = time.perf_counter() - t0
                 size = self.columnar_index.total_bytes(khex)
-                self.read_s += dt
+                self._record_direct_read("columnar", size, dt)
                 self.copy_s += 0.0
                 self.loaded_documents += 1
                 self.loaded_lengths.append(P)
@@ -13806,7 +13826,7 @@ class KVStore:
                 P = self._restore(buf, hdr, size - HEADER_BYTES, key, prefix_ids[:e_tok], start_off=s_tok)
                 if self.arena.k[0].device.type == "cuda" and _cuda_ready(t):
                     t.cuda.synchronize(self.arena.k[0].device)
-                self.read_s += t1 - t0
+                self._record_direct_read(reason, size, t1 - t0)
                 self.copy_s += time.perf_counter() - t1
                 self.loaded_documents += 1
                 self.loaded_lengths.append(P)
@@ -13823,7 +13843,7 @@ class KVStore:
         P = self._restore(buf, hdr, size - HEADER_BYTES, key, prefix_ids)
         if self.arena.k[0].device.type == "cuda" and _cuda_ready(t):
             t.cuda.synchronize(self.arena.k[0].device)
-        self.read_s += t1 - t0
+        self._record_direct_read(reason, size, t1 - t0)
         self.copy_s += time.perf_counter() - t1
         self.loaded_documents += 1
         self.loaded_lengths.append(P)
@@ -14525,6 +14545,7 @@ class KVStore:
             dump=self.dump_to,
             wait_s=self.wait_s,
             prefetched_documents=self.prefetched_documents,
+            direct_reads=self.direct_read_stats,
             split=getattr(self, "split", None),
             prediction=getattr(self, "prediction", None),
             stage_wall_s=getattr(self, "stage_wall_s", None),
