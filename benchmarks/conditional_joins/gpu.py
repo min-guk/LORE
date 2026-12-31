@@ -88,7 +88,19 @@ def check(args, summary, *, require_weights):
     return packages, shards
 
 
+def check_allocator():
+    """Reject incompatible CUDA page remapping before the connector-free fit."""
+    for name in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
+        options = os.environ.get(name, "").replace(" ", "").lower().split(",")
+        if "expandable_segments:true" in options:
+            raise ValueError(
+                f"Unset expandable_segments in {name} before calibrating. "
+                "The vLLM KV connectors in this experiment require stable pages."
+            )
+
+
 def configure():
+    check_allocator()
     # Ignore any inherited store, cache routing, telemetry and codec settings.
     for k in list(os.environ):
         if k.startswith(("LORE_", "QUAIL_KV_", "QUAIL_VLLM_")):
@@ -121,6 +133,9 @@ def runtime_identity():
         return p.read_text().strip() if p.is_file() else None
 
     flags = (
+        "PYTORCH_CUDA_ALLOC_CONF",
+        "PYTORCH_ALLOC_CONF",
+        "VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY",
         "VLLM_WEIGHT_OFFLOADING_DISABLE_UVA",
         "VLLM_ENABLE_V1_MULTIPROCESSING",
         "VLLM_USE_V2_MODEL_RUNNER",

@@ -169,3 +169,17 @@ def test_offload_is_opt_in_and_calibration_tracks_runtime(monkeypatch):
     default = runtime_identity()
     monkeypatch.setenv("VLLM_WEIGHT_OFFLOADING_DISABLE_UVA", "1")
     assert runtime_identity() != default
+
+
+@pytest.mark.parametrize("name", ["PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"])
+def test_join_rejects_page_remapping_before_fit(monkeypatch, name):
+    from benchmarks.conditional_joins.gpu import check_allocator
+
+    for key in ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF"):
+        monkeypatch.delenv(key, raising=False)
+    check_allocator()
+    monkeypatch.setenv(name, "max_split_size_mb:128,expandable_segments:True")
+    with pytest.raises(ValueError, match=name):
+        check_allocator()
+    monkeypatch.setenv(name, "expandable_segments:False")
+    check_allocator()
