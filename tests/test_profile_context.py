@@ -147,3 +147,42 @@ def test_inflight_query_pins_its_fit_until_the_next_check(profile, monkeypatch):
     assert kv.measured()["reader_Bps"] == old
     with pytest.raises(RuntimeError, match="changed during"):
         kv.require_profile()
+
+
+def test_a_bound_local_plan_ignores_untracked_bandwidth(profile, tmp_path, monkeypatch):
+    store = tmp_path / "local"
+    store.mkdir()
+    measured = kv.reader_bps()
+    (tmp_path / ".rate.json").write_text('{"GBps":0.001}')
+    assert kv.read_model(str(store))["agg_Bps"] == measured
+    (store / ".rate.json").write_text('{"GBps":0.002}')
+    assert kv.read_model(str(store))["agg_Bps"] == measured
+
+
+def test_profile_collection_leaves_the_shared_store_unchanged(profile, tmp_path, monkeypatch):
+    monkeypatch.setenv("LORE_KV_PROFILE", "1")
+    monkeypatch.setenv("LORE_KV_REQUIRE_PROFILE", "0")
+    monkeypatch.setenv("LORE_KV_RUN_FINGERPRINT", "measured-inputs")
+    kv.save_rate(str(tmp_path), 4096, 1 << 30, 1)
+    assert not (tmp_path / ".rate.json").exists()
+
+
+def test_bound_direct_read_uses_the_fit_instead_of_an_unmeasured_cap(profile, monkeypatch):
+    monkeypatch.setenv("LORE_KV_DIRECT", "1")
+    monkeypatch.setattr(kv, "reader_bps", lambda: 3e9)
+    assert kv.read_model("/unused-store")["agg_Bps"] == 3e9
+
+
+def test_bound_plan_keeps_a_measured_drive_cap(profile, tmp_path, monkeypatch):
+    measured = tmp_path / "device.json"
+    measured.write_text('{"best_direct_GBps":1.2}')
+    monkeypatch.setenv("LORE_KV_SSD_PROFILE", str(measured))
+    assert kv.read_model(str(tmp_path))["agg_Bps"] == 1.2e9
+    with pytest.raises(RuntimeError, match="no complete profile"):
+        kv.require_profile()
+
+
+def test_required_s3_costs_cannot_silently_use_defaults(profile, monkeypatch):
+    monkeypatch.delenv("LORE_KV_IO_PROFILE", raising=False)
+    with pytest.raises(RuntimeError, match="S3"):
+        kv.read_model("s3://test-bucket/fixture")

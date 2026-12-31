@@ -774,6 +774,22 @@ def decode_qkv_file_bytes(t, raw_bytes: bytes | bytearray | memoryview, *, devic
 
 
 # ---------------------------------------------------------------- read cost model
+def _profile_required() -> bool:
+    required = _env("QUAIL_KV_REQUIRE_PROFILE")
+    if required is None:
+        plan = _env("QUAIL_KV_PLAN")
+        if plan is None and _env("QUAIL_KV_BF16_ONLY") == "1":
+            plan = "calibrated"
+        required = "1" if plan in ("cost", "calibrated", "adaptive") else "0"
+    return required == "1"
+
+
+def _bound_storage() -> bool:
+    """An environment-bound run must never inherit another run's disk rate."""
+    return bool(_profile_required() or _env("QUAIL_KV_RUN_FINGERPRINT")
+                or _env("QUAIL_KV_PROFILE_STORE"))
+
+
 def save_rate(store, loaded_tokens, loaded_bytes, reader_wall_s):
     """Remember a local store's measured read rate for the next query's plan.
 
@@ -782,6 +798,7 @@ def save_rate(store, loaded_tokens, loaded_bytes, reader_wall_s):
     """
     if (
         not profiling()
+        or _bound_storage()
         or loaded_tokens <= 0
         or reader_wall_s <= 0
         or _env("QUAIL_KV_EMULATE_GBPS")
@@ -937,6 +954,8 @@ def read_model(store):
                 + (" + online rate" if online else "")
                 + (" + slab" if slab_active else ""),
             )
+        if _profile_required() and not profiling():
+            raise RuntimeError("A calibrated S3 plan needs an explicit QUAIL_KV_IO_PROFILE")
         connections = optimal_s3_connections(0.025, 100e6, 2.5e9, chunk)
         return dict(
             alpha_s=0.025,
@@ -985,7 +1004,8 @@ def read_model(store):
             has_disk_rate = True
         except (OSError, ValueError, KeyError):
             pass
-    if not has_disk_rate:
+    bound = _bound_storage()
+    if not has_disk_rate and not bound:
         cur = os.path.abspath(store)
         for _ in range(5):
             cand = os.path.join(cur, ".rate.json")
@@ -1004,7 +1024,7 @@ def read_model(store):
             cur = parent
     profiled = reader_bps()
     if profiled:
-        if has_disk_rate or _env("QUAIL_KV_DIRECT") == "1":
+        if has_disk_rate or (not bound and _env("QUAIL_KV_DIRECT") == "1"):
             # ComputeProfile `reader_Bps` is a host-copy ceiling clamp, never
             # overwriting a slower physical NVMe/EBS device rate!
             if profiled < rate:
@@ -1342,13 +1362,7 @@ def require_profile() -> None:
     """
     if profiling():
         return
-    required = _env("QUAIL_KV_REQUIRE_PROFILE")
-    if required is None:
-        plan = _env("QUAIL_KV_PLAN")
-        if plan is None and _env("QUAIL_KV_BF16_ONLY") == "1":
-            plan = "calibrated"
-        required = "1" if plan in ("cost", "calibrated", "adaptive") else "0"
-    if required != "1":
+    if not _profile_required():
         return
     overrides = ("A1_MS", "A2_MS", "TDEC_US", "WAVE_SETUP_MS", "RESTORE_OVERHEAD_US")
     if any(_env("QUAIL_KV_" + opt) for opt in overrides):
@@ -1959,6 +1973,8 @@ def _find_ssd_profile_path(hint_dir: str | None = None) -> str | None:
         return None
     if explicit and os.path.isfile(explicit):
         return explicit
+    if explicit and _bound_storage():
+        raise RuntimeError("The configured SSD profile is missing")
     io_prof = _env("QUAIL_KV_IO_PROFILE")
     if io_prof:
         io_abs = os.path.abspath(io_prof)
@@ -1974,6 +1990,8 @@ def _find_ssd_profile_path(hint_dir: str | None = None) -> str | None:
                     return io_abs
             except (OSError, ValueError):
                 pass
+        if _bound_storage():
+            return None
         if io_base.startswith("s3_profile_"):
             sib = os.path.join(io_dir, "ssd_profile_" + io_base[len("s3_profile_") :])
             if os.path.isfile(sib):
@@ -1981,6 +1999,8 @@ def _find_ssd_profile_path(hint_dir: str | None = None) -> str | None:
         sib_generic = os.path.join(io_dir, "ssd_profile.json")
         if os.path.isfile(sib_generic):
             return sib_generic
+    if _bound_storage():
+        return None
     for base_dir in (
         "/mnt/nvme/results",
         "/opt/dlami/nvme/results",
