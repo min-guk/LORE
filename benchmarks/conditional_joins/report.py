@@ -8,11 +8,12 @@ import math
 import random
 from statistics import median
 
-from .experiment import audit_modes, digest, write
+from .experiment import MODEL_LAYERS, MODEL_SPEC, audit_modes, digest, write
 
 # Ordered pairs. True requires the identical ordered input and batch trace.
 CONTRASTS = [
     ("cf", "stats", True),
+    ("cf", "joint", False),
     ("stats", "ordered", False),
     ("ordered", "joint", False),
     ("matched", "joint", True),
@@ -61,6 +62,14 @@ def summarize(folder):
         or not audit[1]["recomputed_layer_tokens"]
     ):
         raise ValueError("Missing GPU audit")
+    inputs = cfg["environment"]["inputs"]
+    model = inputs.get("model", MODEL_SPEC)
+    layers = MODEL_LAYERS[model]
+    if (
+        inputs.get("layers", layers) != layers
+        or cfg.get("profile", {}).get("layers", layers) != layers
+    ):
+        raise ValueError("Join profile does not match the recorded model")
     run = digest(cfg)
     records = {}
     for q, t, name, path in ledger(folder, cfg):
@@ -72,7 +81,8 @@ def summarize(folder):
         w = r["worker"]
         if (
             not w["external_tokens"]
-            or w["external_tokens"] * 40 != w["loaded_layer_tokens"] + w["recomputed_layer_tokens"]
+            or w["external_tokens"] * layers
+            != w["loaded_layer_tokens"] + w["recomputed_layer_tokens"]
             or w["resume_checked"] != r["resumes"]
             or w["resume_resident"] > r["resumes"]
             or sum(r["calls"].values()) != r["inference"]["generations"]
@@ -93,7 +103,9 @@ def summarize(folder):
             rows.append(
                 {
                     "query": q,
-                    "smoke": cfg["environment"]["inputs"]["smoke"],
+                    "smoke": inputs["smoke"],
+                    "sample_rows": inputs.get("sample_rows", 32 if inputs["smoke"] else None),
+                    "model": model,
                     "mode": cfg["mode"],
                     "candidate": name,
                     "baseline": None,
@@ -143,7 +155,9 @@ def summarize(folder):
             rows.append(
                 {
                     "query": q,
-                    "smoke": cfg["environment"]["inputs"]["smoke"],
+                    "smoke": inputs["smoke"],
+                    "sample_rows": inputs.get("sample_rows", 32 if inputs["smoke"] else None),
+                    "model": model,
                     "mode": cfg["mode"],
                     "baseline": before,
                     "candidate": after,

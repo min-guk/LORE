@@ -1,4 +1,4 @@
-"""Default restoration path for token-aware QUAIL-B joins on Qwen3-14B."""
+"""Default restoration path for token-aware QUAIL-B joins on Qwen3."""
 
 ENGINE = {
     "dtype": "bfloat16",
@@ -20,8 +20,8 @@ def join_engine_options(profile):
     """Use the same worker and connector for the default plan and explicit controls."""
     from vllm.config import KVTransferConfig
 
-    if profile.layers != 40 or profile.chunk % 16:
-        raise ValueError("Expected 40 layers and page-aligned chunks")
+    if profile.layers not in (36, 40) or profile.chunk % 16:
+        raise ValueError("Expected 36 or 40 layers and page-aligned chunks")
     return {
         **ENGINE,
         "worker_cls": "lore.vllm.conditional.worker.JoinWorker",

@@ -239,3 +239,60 @@ def test_dry_run_default_skips_labels_and_comparisons(tmp_path):
     comparison = subprocess.check_output(cmd + ["--compare"], text=True)
     assert "run --mode controlled" in comparison and "replay" in comparison
     assert not (tmp_path / "demo").exists()
+
+
+def test_controlled_4b_binds_model_layers_and_comparison_arms(tmp_path, monkeypatch):
+    from benchmarks.conditional_joins import gpu
+    from benchmarks.conditional_joins.stages import data, profile
+
+    seen = []
+
+    def setup(args):
+        seen.append(args)
+        return (None,) * 5
+
+    monkeypatch.setattr(experiment, "inputs", setup)
+    monkeypatch.setattr(gpu, "execute", lambda args, *inputs: None)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "mock-only")
+    monkeypatch.delenv("JOIN_MODEL", raising=False)
+    base = ["experiment", "run", "--work", str(tmp_path), "--paired", "--suite", "all"]
+    monkeypatch.setattr("sys.argv", base + ["--checkpoint", "4b", "--sample-rows", "16"])
+    experiment.main()
+    small = seen.pop()
+    assert small.spec == experiment.SMALL_SPEC
+    assert small.model.name == small.spec.split("@")[1] and small.trials == 3
+    assert experiment.arms(small, "LEP-5") == ["cf", "matched", "joint"]
+    assert experiment.arms(small, "FEV-7") == ["cf", "cf_resume", "matched_resume", "joint_resume"]
+    assert small.sample_rows == 16
+    monkeypatch.setattr("sys.argv", base)
+    experiment.main()
+    large = seen.pop()
+    assert large.spec == experiment.MODEL_SPEC and large.sample_rows is None
+    assert large.model.name == experiment.REVISION
+    p = profile(data(), 1, layers=36)
+    assert p.layers == 36 and p.transfer == pytest.approx(profile(data(), 1).transfer * 0.9, abs=1)
+    monkeypatch.setattr("sys.argv", base + ["--sample-rows", "0"])
+    with pytest.raises(SystemExit):
+        experiment.main()
+
+
+def test_4b_report_rejects_layer_mismatch(tmp_path):
+    from benchmarks.conditional_joins.gpu import telemetry
+    from benchmarks.conditional_joins.report import summarize
+
+    trace = tmp_path / "worker.jsonl"
+    trace.write_text(json.dumps({"external_tokens": 16, "loaded_layer_tokens": 576}) + "\n")
+    assert telemetry(trace, 0, layers=36)["loaded_layer_tokens"] == 576
+    with pytest.raises(RuntimeError, match="telemetry"):
+        telemetry(trace, 0, layers=40)
+    cfg = {
+        "arms": {"LEP-5": ["joint"]},
+        "profile": {"layers": 40},
+        "environment": {"inputs": {"model": experiment.SMALL_SPEC, "layers": 36}},
+    }
+    experiment.write(tmp_path / "config.json", cfg)
+    experiment.write(
+        tmp_path / "audit.json", [{"verified_layer_tokens": 576}, {"recomputed_layer_tokens": 128}]
+    )
+    with pytest.raises(ValueError, match="profile"):
+        summarize(tmp_path)

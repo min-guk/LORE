@@ -57,3 +57,24 @@ python -m pytest -q tests/test_conditional_joins.py
 기본값은 GPU에 BF16 가중치를 모두 올린다. 메모리 제약이 있는 장비에서만 vLLM의 가중치 CPU 오프로딩을 `--cpu-offload-gb`로 지정할 수 있다. 값의 단위는 GiB다. 엔진의 기본값과 비교할 때는 매 단계의 인자와 환경을 기록한다. CPU 오프로딩을 사용한 결과는 장비 제약이 있는 기능 검증용으로 분리하고 GPU 상주 성능 표에서 제외한다.
 
 전용 작업 폴더를 만든 뒤 `node.sh`의 `gpu`, `controlled`, `live` 단계에 같은 옵션을 전달한다. `gpu` 단계에서는 보정과 KV 생성을 같은 엔진 설정으로 실행한다. 오프로딩 크기와 관련 환경 변수, GPU, 드라이버, 부팅 세션 또는 CPU 자원 제약이 바뀌면 새 폴더에서 보정부터 다시 실행한다. 실행 기록의 `weight_offload_diagnostic`으로 이 조건을 확인할 수 있다.
+
+## A5000에서 두 체크포인트를 분리해 측정하는 방법
+
+기본 체크포인트는 Qwen3-14B BF16이다. 24 GiB GPU에 가중치를 상주시켜 비교할 때는 별도 복제 실험으로 `--checkpoint 4b`를 명시하고 `JOIN_MODEL`에 고정한 Qwen3-4B 스냅샷을 지정한다. 두 조건은 토크나이저만 같고 모델, 키, 레이어 수와 토큰당 KV 바이트가 다르다. 프로파일, 정답, 시간 통계는 합치지 않는다. 원본 BF16 KV를 쓰는 조인 실험에서 압축 성능을 추론할 수 없다.
+
+`--paired`는 단일 조인에 `cf`, `matched`, `joint`를 사용한다. 다중 조인에는 `cf`, `cf_resume`, `matched_resume`, `joint_resume`을 사용한다. 같은 요청 순서에서 복원 계획의 차이를 검증할 때는 `matched`와 `joint` 또는 두 재개 설정을 비교한다. 출력 ID와 중복 횟수 또는 요청 순서가 다르면 이 비교의 속도비를 내지 않는다. `cf`는 CacheFlow 논문 기반 독립 구현이다.
+
+`--sample-rows N`은 해시를 검증한 입력 테이블 각각의 앞 N행만 쓰는 진단 옵션이다. 행 수를 생략한 전체 입력과 구분한다. 기존 `smoke`는 FEV-7의 32행 검증이다. CPU 전수 대조에는 필터를 먼저 적용한 뒤 남은 모든 쌍을 검사한다. 이 라벨은 라이브 실행에 전달하지 않는다.
+
+```bash
+export JOIN_MODEL=/models/models--Qwen--Qwen3-4B/snapshots/1cfa9a7208912126459214e8b04321603b3df60c
+node=benchmarks/conditional_joins/node.sh
+work=/tmp/lore-join-4b-small
+args=(smoke --checkpoint 4b --paired --trials 3)
+"$node" cpu "$work" "${args[@]}"
+for phase in gpu controlled live; do
+    CUDA_VISIBLE_DEVICES=0 "$node" "$phase" "$work" "${args[@]}"
+done
+```
+
+환경, 코드, 체크포인트 또는 입력이 바뀌면 새 작업 폴더에서 CPU 검증과 보정을 다시 진행한다. `controlled`와 `live`는 따로 해석한다. CPU의 비용 추정은 재생 시험 전용이다. GPU는 실제 보정과 저장소 측정으로 비용을 정한다.

@@ -19,14 +19,15 @@ def data():
     return json.loads(gzip.decompress((HERE / "sf01.json.gz").read_bytes()))
 
 
-def profile(db, speed):
+def profile(db, speed, *, layers=40):
     h = db["hardware"]
     tt, tp, pp, ty, py = [h[k] for k in ("tt", "tp", "pp", "ty", "py")]
     det = tt * pp - tp**2
     return Profile(
         round(1e15 * (ty * pp - py * tp) / det),
         round(1e15 * (py * tt - ty * tp) / det / 2),
-        round(1e15 * 163840 / (db["bandwidth"] * speed)),
+        round(1e15 * (layers * 4096) / (db["bandwidth"] * speed)),
+        layers=layers,
     )
 
 

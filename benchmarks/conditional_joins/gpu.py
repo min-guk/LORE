@@ -20,11 +20,24 @@ from lore.vllm.conditional import ENGINE, join_engine_options
 from lore.vllm.conditional.inference import Inference
 
 from .calibration import advise, calibrate, document_profile, read_profile, reset
-from .experiment import MODEL_SPEC, Labels, arms, audit_modes, digest, write
+from .experiment import (
+    MODEL_LAYERS,
+    MODEL_SPEC,
+    SMALL_SPEC,
+    Labels,
+    arms,
+    audit_modes,
+    digest,
+    write,
+)
 
 COMPONENTS = {
     "config.json": "e73c3664ca09b10a673fef0c22e8a6b456201d49bd4713c9691f775720e8857a",
     "model.safetensors.index.json": "62d7ad35757bae5e7baa452cb1483178b7daa50e869e923226b8da10871f7ebc",
+}
+SMALL_COMPONENTS = {
+    "config.json": "8ba006f74fecfaaeb392872a60f4a480e7ec9860153d2e1b769ec81f9a147f8a",
+    "model.safetensors.index.json": "6dc0981b8829fead746441f68f38f24c5ca4a3a66351f652c26c6df0efc43ab2",
 }
 
 
@@ -33,9 +46,10 @@ def read(path):
 
 
 def check(args, summary, *, require_weights):
-    for file, sha in COMPONENTS.items():
+    expected = {MODEL_SPEC: COMPONENTS, SMALL_SPEC: SMALL_COMPONENTS}[args.spec]
+    for file, sha in expected.items():
         if hashlib.sha256((args.model / file).read_bytes()).hexdigest() != sha:
-            raise ValueError(f"Unexpected Qwen3-14B component {file}")
+            raise ValueError(f"Unexpected {args.spec} component {file}")
     shards = sorted(set(read(args.model / "model.safetensors.index.json")["weight_map"].values()))
     missing = [f for f in shards if not (args.model / f).is_file()]
     if not missing:
@@ -85,14 +99,14 @@ def check_allocator():
             )
 
 
-def configure():
+def configure(spec=MODEL_SPEC):
     check_allocator()
     # Ignore any inherited store, cache routing, telemetry and codec settings.
     for k in list(os.environ):
         if k.startswith(("LORE_", "QUAIL_KV_", "QUAIL_VLLM_")):
             del os.environ[k]
     os.environ.update(
-        QUAIL_VLLM_MODEL_SPEC=MODEL_SPEC,
+        QUAIL_VLLM_MODEL_SPEC=spec,
         QUAIL_KV_CODEC="bf16",
         LORE_KV_BF16_ONLY="1",
         QUAIL_KV_ASYNC_DUMP="0",
@@ -174,7 +188,7 @@ def engine(args, store=None, profile=None, stats=None):
     return LLM(model=str(args.model.resolve()), **options)
 
 
-def validate(store, prefixes):
+def validate(store, prefixes, layers=40):
     from lore.vllm.conditional.io import raw_layout
 
     files = sorted(store.glob("*.qkv"))
@@ -185,7 +199,7 @@ def validate(store, prefixes):
         with path.open("rb") as stream:
             n, shape = raw_layout(stream)
         if (
-            shape != (40, 8, 128)
+            shape != (layers, 8, 128)
             or n != len(prefixes[path.stem])
             or path.stat().st_size != meta["bytes"]
             or meta["name"] != path.name
@@ -214,7 +228,7 @@ def build(args, store, prefixes):
             if n % 10 == 0:
                 print("Materializing", min(32 * (n + 1), len(todo)), "/", len(todo), flush=True)
         reset(llm)
-    files = validate(store, prefixes)
+    files = validate(store, prefixes, MODEL_LAYERS[args.spec])
     kv_store.write_store_manifest(str(store))
     for f in files:
         advise(f, sync=True)
@@ -224,7 +238,7 @@ def build(args, store, prefixes):
     return rate
 
 
-def telemetry(stats, offset):
+def telemetry(stats, offset, layers=40):
     keys = (
         "external_tokens",
         "recomputed_layer_tokens",
@@ -251,13 +265,13 @@ def telemetry(stats, offset):
     if (
         not totals["external_tokens"]
         or totals["loaded_layer_tokens"] + totals["recomputed_layer_tokens"]
-        != 40 * totals["external_tokens"]
+        != layers * totals["external_tokens"]
     ):
         raise RuntimeError("Missing or inconsistent connector telemetry")
     return dict(totals)
 
 
-def audit(llm, stats, prefixes, groups):
+def audit(llm, stats, prefixes, groups, layers=40):
     """Check the actual BF16 scatter on a small group and exercise mixed replay."""
     from vllm import SamplingParams
 
@@ -275,9 +289,9 @@ def audit(llm, stats, prefixes, groups):
             cut = (len(ids) // 32) * 16
             hint = {"end": len(ids), "pending_s": 0, "mode": "cf", "cuts": None}
             if mode == "read":
-                hint.update(mode="cuts", cuts=[0] * 40)
+                hint.update(mode="cuts", cuts=[0] * layers)
             elif mode == "mixed":
-                hint.update(mode="cuts", cuts=[len(ids)] * 12 + [cut] * 16 + [0] * 12)
+                hint.update(mode="cuts", cuts=[len(ids)] * 12 + [cut] * (layers - 24) + [0] * 12)
             params.append(
                 SamplingParams(
                     temperature=0,
@@ -288,7 +302,7 @@ def audit(llm, stats, prefixes, groups):
         responses = llm.generate(inputs, params, use_tqdm=False)
         if len(responses) != len(group):
             raise RuntimeError("Incomplete warmup")
-        result = telemetry(stats, offset)
+        result = telemetry(stats, offset, layers)
         if (
             result["verified_layer_tokens"] != result["loaded_layer_tokens"]
             or (mode == "read" and not result["loaded_layer_tokens"])
@@ -335,7 +349,8 @@ def identity(args, packages, shards, summary):
 
 
 def execute(args, prompts, queries, truth, prefixes, summary):
-    configure()
+    configure(args.spec)
+    layers = MODEL_LAYERS[args.spec]
     packages, shards = check(args, summary, require_weights=True)
     reference = {}
     if args.action == "run" and args.mode == "controlled":
@@ -363,12 +378,17 @@ def execute(args, prompts, queries, truth, prefixes, summary):
         rate = build(args, store, prefixes)
         write(build_file, {"run_id": run_id, "rate": rate, "calibration": digest(cal)})
         return
-    files = validate(store, prefixes)
+    files = validate(store, prefixes, MODEL_LAYERS[args.spec])
     rate = read(store / ".rate.json")
     if read(build_file) != {"run_id": run_id, "rate": rate, "calibration": digest(cal)}:
         raise RuntimeError("Profile, code or store changed")
     bps = 1e9 * min(rate["GBps"], rate["one_document"]["GBps"])
-    p = Profile(round(cal["a1_ms"] * 1e12), round(cal["a2_ms"] * 1e12), round(163840e15 / bps))
+    p = Profile(
+        round(cal["a1_ms"] * 1e12),
+        round(cal["a2_ms"] * 1e12),
+        round(layers * 4096e15 / bps),
+        layers=layers,
+    )
     from .report import ledger, summarize
 
     folder = args.work / args.mode / args.tag
@@ -390,7 +410,7 @@ def execute(args, prompts, queries, truth, prefixes, summary):
     stats = folder / "worker.jsonl"
     stats.touch(exist_ok=True)
     llm = engine(args, store, p, stats)
-    write(folder / "audit.json", audit(llm, stats, prefixes, groups))
+    write(folder / "audit.json", audit(llm, stats, prefixes, groups, layers))
     for q, t, name, path in ledger(folder, config):
         if path.is_file():
             continue
@@ -405,7 +425,7 @@ def execute(args, prompts, queries, truth, prefixes, summary):
         ex = Executor(query, p, infer, arm=ARMS[name], resume_us=args.resume_us)
         result = ex.run()
         seconds = time.perf_counter() - start - result["evidence_s"]
-        worker = telemetry(stats, offset)
+        worker = telemetry(stats, offset, layers)
         if not worker.get(ARMS[name].mode + "_steps") or any(
             worker.get(m + "_steps") for m in ("cf", "cuts", "stats") if m != ARMS[name].mode
         ):

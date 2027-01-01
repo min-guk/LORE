@@ -180,8 +180,8 @@ class ConditionalJoinConnectorV1(KVConnectorBase_V1):
         if set(self.names) != set(self.caches) or len(layers) != len(self.caches):
             raise ValueError("Mismatch between registered KV pages and decoder")
         self.runner = runner
-        if self.geometry != (40, 8, 128) or self.profile.layers != 40:
-            raise ValueError("Expected calibrated Qwen3-14B for conditional joins")
+        if self.profile.layers not in (36, 40) or self.geometry != (self.profile.layers, 8, 128):
+            raise ValueError("Join profile must match the Qwen3 KV geometry")
         from lore.vllm.conditional.transfer import Transfer
 
         self.transfer = Transfer(self)

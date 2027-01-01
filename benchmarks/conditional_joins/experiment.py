@@ -34,6 +34,8 @@ from .stages import data, profile
 MODEL = "Qwen/Qwen3-14B"
 REVISION = "40c069824f4251a91eefaf281ebe4c544efd3e18"
 MODEL_SPEC = MODEL + "@" + REVISION
+SMALL_SPEC = "Qwen/Qwen3-4B@1cfa9a7208912126459214e8b04321603b3df60c"
+MODEL_LAYERS = {MODEL_SPEC: 40, SMALL_SPEC: 36}
 CAT = {r["id"]: r for r in CATALOG["queries"]}
 SUITES = {"smoke": ("FEV-7",), "single": SINGLES, "multi": STARS, "all": SINGLES + STARS}
 COMPARISONS = {
@@ -112,6 +114,12 @@ def arms(args, q):
     many = q in STARS
     if args.arms:
         names = args.arms
+    elif getattr(args, "paired", False):
+        names = (
+            ("cf", "cf_resume", "matched_resume", "joint_resume")
+            if many
+            else ("cf", "matched", "joint")
+        )
     elif args.compare:
         names = (
             ("cf", "cf_resume", "matched_resume", "joint_resume")
@@ -137,7 +145,7 @@ def audit_modes(groups):
 
 
 def replay(args, queries, truth):
-    p = profile(data(), 1)
+    p = profile(data(), 1, layers=MODEL_LAYERS[args.spec])
     totals = {}
     report = {}
     for q, query in queries.items():
@@ -154,12 +162,17 @@ def replay(args, queries, truth):
                 r.pop(key)
             records[name] = r
             if name == "cf":
-                if args.smoke:
+                if args.sample_rows:
                     from itertools import product
 
+                    # Independent exhaustive oracle for a bounded prefix of each table.
+                    domains = {a: list(docs) for a, docs in query.docs.items()}
+                    for op in query.spec.info.filters:
+                        ids = domains[op.relation]
+                        domains[op.relation] = [i for i in ids if label.lookup[op.id](i)]
                     edges = []
                     for op in query.spec.info.joins:
-                        left, right = (query.docs[a] for a in op.relations)
+                        left, right = (domains[a] for a in op.relations)
                         edges.append({k for k in product(left, right) if label.lookup[op.id](*k)})
                     if evidence(edges)["support_sha256"] != r["support_sha256"]:
                         raise RuntimeError("Incorrect smoke full scan")
@@ -180,7 +193,7 @@ def replay(args, queries, truth):
             {k: r["pairs"] for k, r in records.items()},
             flush=True,
         )
-    if set(STARS) <= queries.keys():
+    if not args.sample_rows and set(STARS) <= queries.keys():
         for name, pairs in totals.items():
             route = ARMS[name].route
             expected = {"full": 1610803, "gate": 1457310, "resume": 1415775}.get(route)
@@ -204,8 +217,8 @@ def inputs(args):
     prompts = Prompts(Tokens(tok))
     specs = [get_query(q) for q in args.queries]
     tables = tables_for(specs, args.tables)
-    if args.smoke:
-        tables = {name: table.slice(0, 32) for name, table in tables.items()}
+    if args.sample_rows:
+        tables = {name: table.slice(0, args.sample_rows) for name, table in tables.items()}
     queries = {s.id: Query(s, tables, prompts) for s in specs}
     if max(q.maximum for q in queries.values()) >= 32768:
         raise ValueError("Prompt would exceed max_model_len with one generated token")
@@ -217,8 +230,9 @@ def inputs(args):
                 ids = ids[: len(ids) // 16 * 16]
                 if not ids:
                     raise ValueError("Expected a full page")
-                prefixes.setdefault(kv_store.key_of(ids, MODEL_SPEC), ids)
-    budget = sum(163840 * len(ids) + kv_store.HEADER_BYTES for ids in prefixes.values())
+                prefixes.setdefault(kv_store.key_of(ids, args.spec), ids)
+    layers = MODEL_LAYERS[args.spec]
+    budget = sum(layers * 4096 * len(ids) + kv_store.HEADER_BYTES for ids in prefixes.values())
     summary = {
         "smoke": args.smoke,
         "queries": args.queries,
@@ -226,7 +240,9 @@ def inputs(args):
         "bf16_bytes": budget,
         "documents": len(prefixes),
         "prefixes_sha256": digest(sorted(prefixes)),
-        "model": MODEL_SPEC,
+        "model": args.spec,
+        "layers": layers,
+        "sample_rows": args.sample_rows,
         "tokenizer_sha256": pinned["tokenizer"],
     }
     print(json.dumps(summary), flush=True)
@@ -244,16 +260,7 @@ def main():
     parser.add_argument(
         "--model",
         type=Path,
-        default=Path(
-            os.getenv(
-                "JOIN_MODEL",
-                str(
-                    Path.home()
-                    / ".cache/huggingface/hub/models--Qwen--Qwen3-14B/snapshots"
-                    / REVISION
-                ),
-            )
-        ),
+        default=os.getenv("JOIN_MODEL"),
     )
     parser.add_argument(
         "--tables",
@@ -269,6 +276,22 @@ def main():
     subset.add_argument("--suite", choices=SUITES, default="smoke")
     subset.add_argument("--queries", nargs="+", choices=SINGLES + STARS)
     selection = parser.add_mutually_exclusive_group()
+    parser.add_argument(
+        "--checkpoint",
+        choices=("14b", "4b"),
+        default="14b",
+        help="Explicit 4B replication or the primary 14B checkpoint. Both require BF16.",
+    )
+    parser.add_argument(
+        "--sample-rows",
+        type=int,
+        help="Diagnostic only. Use the first N rows of each verified input table.",
+    )
+    selection.add_argument(
+        "--paired",
+        action="store_true",
+        help="Run cf, matched and joint controls, with resume for stars",
+    )
     selection.add_argument("--arms", nargs="+", choices=ARMS)
     selection.add_argument(
         "--compare", action="store_true", help="Run the comparison matrix in the selected mode"
@@ -291,8 +314,24 @@ def main():
         parser.error("--cpu-offload-gb must be finite and nonnegative")
     args.work = args.work.resolve()
     args.smoke = args.queries is None and args.suite == "smoke"
+    args.spec = MODEL_SPEC if args.checkpoint == "14b" else SMALL_SPEC
+    if args.model is None:
+        repo, revision = args.spec.split("@")
+        args.model = (
+            Path.home()
+            / ".cache/huggingface/hub"
+            / ("models--" + repo.replace("/", "--"))
+            / "snapshots"
+            / revision
+        )
+    if args.smoke:
+        if args.sample_rows not in (None, 32):
+            parser.error("The smoke fixture always uses 32 rows per input table")
+        args.sample_rows = 32
+    if args.sample_rows is not None and args.sample_rows < 1:
+        parser.error("--sample-rows must be positive")
     if args.trials is None:
-        args.trials = 3 if args.compare or (args.arms and len(args.arms) > 1) else 1
+        args.trials = 3 if args.compare or args.paired or (args.arms and len(args.arms) > 1) else 1
     args.queries = list(args.queries or SUITES[args.suite])
     if (
         len(set(args.queries)) != len(args.queries)
