@@ -1,6 +1,6 @@
 # vLLM에서 Cake, CacheFlow, LORE 비교
 
-QUAIL-B SF 0.1의 85개 쿼리는 Qwen3-14B로, SemBench의 55개 쿼리는 Qwen2.5-Omni-7B로 실행한다. QUAIL-B는 보관된 계획과 테이블 해시를 검사한 다음 `quail_b`와 LORE의 관계 연산 어댑터로 실행한다. 점수 쿼리 네 개도 포함한다. SemBench는 `benchmarks/multimodal/sembench_all55.py`를 사용한다.
+QUAIL-B SF 0.1의 85개 쿼리는 Qwen3-14B로, SemBench의 55개 쿼리는 Qwen2.5-Omni-7B로 실행한다. QUAIL-B는 보관된 계획과 테이블 해시를 검사한 다음 `quail_b`와 LORE의 관계 연산 어댑터로 실행한다. 점수 쿼리 네 개도 포함한다. SemBench는 `benchmarks.run_hybrid`와 `benchmarks.run_sembench` 모두 `benchmarks/multimodal/sembench_all55.py`의 쿼리 55개를 사용한다. EComm 상품 정보와 이미지, Wildlife와 Cars의 미디어 파일이 누락되면 실행을 중단한다.
 
 ## 프리필이 많은 쿼리부터 비교하기
 

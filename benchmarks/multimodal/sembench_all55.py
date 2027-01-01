@@ -12,7 +12,7 @@ Covers all 55 official SemBench queries:
 from __future__ import annotations
 
 import csv
-import io
+import hashlib
 import json
 import os
 import random
@@ -22,7 +22,6 @@ from typing import Any
 
 import duckdb
 import numpy as np
-import pyarrow.parquet as pq
 
 from lore.runtime.multimodal import LORESemanticRuntime, MediaItem, MultimodalDocument
 
@@ -106,37 +105,40 @@ class SemBenchLoader:
     def load_wildlife(self) -> dict[str, Any]:
         if "wildlife" in self._cache:
             return self._cache["wildlife"]
-        wz = zipfile.ZipFile(os.path.join(self.root, "wildlife_src/wildlife.zip"))
-        by_key: dict[str, str] = {}
-        for n in wz.namelist():
-            if n.startswith("__MACOSX") or n.endswith("/"):
-                continue
-            by_key[os.path.basename(n)] = n
-            parts = n.replace("\\", "/").split("/")
-            if len(parts) >= 2:
-                by_key["/".join(parts[-2:])] = n
+        with zipfile.ZipFile(os.path.join(self.root, "wildlife_src/wildlife.zip")) as wz:
+            by_key: dict[str, str] = {}
+            for n in wz.namelist():
+                if n.startswith("__MACOSX") or n.endswith("/"):
+                    continue
+                by_key[os.path.basename(n)] = n
+                parts = n.replace("\\", "/").split("/")
+                if len(parts) >= 2:
+                    by_key["/".join(parts[-2:])] = n
 
-        img_csv = os.path.join(self.repo, "files/animals/data/sf_200/image_data.csv")
-        aud_csv = os.path.join(self.repo, "files/animals/data/sf_200/audio_data.csv")
-        with open(img_csv) as f:
-            imgs = list(csv.DictReader(f))
-        with open(aud_csv) as f:
-            auds = list(csv.DictReader(f))
+            img_csv = os.path.join(self.repo, "files/animals/data/sf_200/image_data.csv")
+            aud_csv = os.path.join(self.repo, "files/animals/data/sf_200/audio_data.csv")
+            with open(img_csv) as f:
+                imgs = list(csv.DictReader(f))
+            with open(aud_csv) as f:
+                auds = list(csv.DictReader(f))
 
-        img_docs: list[MultimodalDocument] = []
-        for idx, r in enumerate(imgs):
-            p = r["ImagePath"]
-            zn = by_key.get("/".join(p.split("/")[-2:])) or by_key.get(os.path.basename(p))
-            raw = wz.read(zn) if zn else b""
-            img_docs.append(MultimodalDocument.from_image(f"wl_img::{idx}", raw_bytes=raw))
+            img_docs: list[MultimodalDocument] = []
+            for idx, r in enumerate(imgs):
+                p = r["ImagePath"]
+                zn = by_key.get("/".join(p.split("/")[-2:])) or by_key.get(os.path.basename(p))
+                if zn is None:
+                    raise FileNotFoundError(p)
+                raw = wz.read(zn)
+                img_docs.append(MultimodalDocument.from_image(f"wl_img::{idx}", raw_bytes=raw))
 
-        aud_docs: list[MultimodalDocument] = []
-        for idx, r in enumerate(auds):
-            p = r["AudioPath"]
-            zn = by_key.get("/".join(p.split("/")[-2:])) or by_key.get(os.path.basename(p))
-            raw = wz.read(zn) if zn else b""
-            aud_docs.append(MultimodalDocument.from_audio(f"wl_aud::{idx}", raw_bytes=raw))
-
+            aud_docs: list[MultimodalDocument] = []
+            for idx, r in enumerate(auds):
+                p = r["AudioPath"]
+                zn = by_key.get("/".join(p.split("/")[-2:])) or by_key.get(os.path.basename(p))
+                if zn is None:
+                    raise FileNotFoundError(p)
+                raw = wz.read(zn)
+                aud_docs.append(MultimodalDocument.from_audio(f"wl_aud::{idx}", raw_bytes=raw))
         data = {"imgs": imgs, "auds": auds, "img_docs": img_docs, "aud_docs": aud_docs}
         self._cache["wildlife"] = data
         return data
@@ -285,41 +287,42 @@ class SemBenchLoader:
         aud = [r for r in aud if r["car_id"] in sel]
         com = [r for r in com if r["car_id"] in sel]
 
-        iz = zipfile.ZipFile(os.path.join(self.root, "cars_media/all_car_images.zip"))
-        iz_map = {
-            os.path.basename(n): n
-            for n in iz.namelist()
-            if not n.startswith("__MACOSX") and not n.endswith("/")
-        }
-        az = zipfile.ZipFile(os.path.join(self.root, "cars_media/all_car_audio.zip"))
-        az_map = {
-            os.path.basename(n): n
-            for n in az.namelist()
-            if not n.startswith("__MACOSX") and not n.endswith("/")
-        }
+        with zipfile.ZipFile(os.path.join(self.root, "cars_media/all_car_images.zip")) as iz:
+            iz_map = {
+                os.path.basename(n): n
+                for n in iz.namelist()
+                if not n.startswith("__MACOSX") and not n.endswith("/")
+            }
+            with zipfile.ZipFile(os.path.join(self.root, "cars_media/all_car_audio.zip")) as az:
+                az_map = {
+                    os.path.basename(n): n
+                    for n in az.namelist()
+                    if not n.startswith("__MACOSX") and not n.endswith("/")
+                }
 
-        img_docs: dict[str, MultimodalDocument] = {}
-        img_raw_map: dict[str, bytes] = {}
-        for r in img:
-            bn = os.path.basename(r["image_path"])
-            if bn not in img_raw_map:
-                zn = iz_map.get(bn)
-                img_raw_map[bn] = iz.read(zn) if zn else b""
-            img_docs[r["image_id"]] = MultimodalDocument.from_image(
-                f"car_img::{r['image_id']}", raw_bytes=img_raw_map[bn]
-            )
+                img_docs: dict[str, MultimodalDocument] = {}
+                img_raw_map: dict[str, bytes] = {}
+                for r in img:
+                    bn = os.path.basename(r["image_path"])
+                    if bn not in img_raw_map:
+                        if bn not in iz_map:
+                            raise FileNotFoundError(bn)
+                        img_raw_map[bn] = iz.read(iz_map[bn])
+                    img_docs[r["image_id"]] = MultimodalDocument.from_image(
+                        f"car_img::{r['image_id']}", raw_bytes=img_raw_map[bn]
+                    )
 
-        aud_docs: dict[str, MultimodalDocument] = {}
-        aud_raw_map: dict[str, bytes] = {}
-        for r in aud:
-            bn = os.path.basename(r["audio_path"])
-            if bn not in aud_raw_map:
-                zn = az_map.get(bn)
-                aud_raw_map[bn] = az.read(zn) if zn else b""
-            aud_docs[r["audio_id"]] = MultimodalDocument.from_audio(
-                f"car_aud::{r['audio_id']}", raw_bytes=aud_raw_map[bn]
-            )
-
+                aud_docs: dict[str, MultimodalDocument] = {}
+                aud_raw_map: dict[str, bytes] = {}
+                for r in aud:
+                    bn = os.path.basename(r["audio_path"])
+                    if bn not in aud_raw_map:
+                        if bn not in az_map:
+                            raise FileNotFoundError(bn)
+                        aud_raw_map[bn] = az.read(az_map[bn])
+                    aud_docs[r["audio_id"]] = MultimodalDocument.from_audio(
+                        f"car_aud::{r['audio_id']}", raw_bytes=aud_raw_map[bn]
+                    )
         com_docs = {
             r["complaint_id"]: MultimodalDocument.from_text(
                 f"car_txt::{r['complaint_id']}", r.get("summary", "")
@@ -375,10 +378,11 @@ class SemBenchLoader:
         rows: list[dict[str, Any]] = []
         img_dir = os.path.join(use_dir, "images")
         details_pq = os.path.join(use_dir, "styles_details.parquet")
-        if os.path.exists(details_pq):
-            con = duckdb.connect()
+        if not os.path.isfile(details_pq):
+            raise FileNotFoundError(details_pq)
+        with duckdb.connect() as con:
             df_rows = con.execute(
-                f"""
+                """
                 SELECT
                     CAST(id AS VARCHAR) AS id,
                     COALESCE(productDisplayName, '') AS title,
@@ -392,8 +396,8 @@ class SemBenchLoader:
                     COALESCE(subCategory.typeName, '') AS subCategory,
                     COALESCE(articleType.typeName, '') AS articleType,
                     COALESCE(productDescriptors.description.value, '') AS description
-                FROM read_parquet('{details_pq}')
-                """
+                FROM read_parquet(?)
+                """, [details_pq]
             ).fetchall()
             cols = [
                 "id",
@@ -413,35 +417,6 @@ class SemBenchLoader:
                 r = dict(zip(cols, tup))
                 r["image_path"] = os.path.join(img_dir, f"{r['id']}.jpg")
                 rows.append(r)
-        else:
-            # Fallback to Stretto's bundled SemBench ecomm CSV metadata if raw tar is still extracting
-            stretto_root = os.environ.get(
-                "STRETTO_ROOT",
-                os.path.join(os.environ.get("WL_BENCH_ROOT", "/mydata/wl_bench"), "stretto"),
-            )
-            stretto_csv = os.path.join(
-                stretto_root, "repo/reasondb/evaluation/benchmarks/files/ecommerce_products_large.csv"
-            )
-            if os.path.exists(stretto_csv):
-                with open(stretto_csv, errors="replace") as f:
-                    for r in list(csv.DictReader(f))[:sf]:
-                        rows.append(
-                            dict(
-                                id=str(r["id"]),
-                                title=r.get("product_display_name", ""),
-                                brand=r.get("product_display_name", "").split(" ")[0],
-                                price=float(r.get("price", 500) or 500),
-                                baseColour=r.get("base_colour", ""),
-                                colour1="",
-                                colour2="",
-                                gender=r.get("gender", ""),
-                                masterCategory=r.get("master_category", ""),
-                                subCategory=r.get("sub_category", ""),
-                                articleType=r.get("article_type", ""),
-                                description=r.get("description", r.get("product_display_name", "")),
-                                image_path=os.path.join(img_dir, f"{r['id']}.jpg"),
-                            )
-                        )
 
         txt_docs: dict[str, MultimodalDocument] = {}
         img_docs: dict[str, MultimodalDocument] = {}
@@ -451,16 +426,14 @@ class SemBenchLoader:
             txt = f"Title: {r['title']}\nDescription: {r['description']}"
             txt_docs[pid] = MultimodalDocument.from_text(f"ec_txt::{pid}", txt)
             ip = r["image_path"]
-            if os.path.exists(ip):
+            if os.path.isfile(ip):
                 img_docs[pid] = MultimodalDocument.from_image(f"ec_img::{pid}", path=ip)
                 both_docs[pid] = MultimodalDocument(
                     doc_id=f"ec_both::{pid}",
                     items=(MediaItem("image", path=ip), MediaItem("text", text=txt)),
                 )
             else:
-                # Deterministic synthetic placeholder image only when dry-running before extraction completes
-                img_docs[pid] = MultimodalDocument.from_text(f"ec_img_stub::{pid}", txt)
-                both_docs[pid] = txt_docs[pid]
+                raise FileNotFoundError(ip)
 
         data = {
             "rows": rows,
@@ -1054,7 +1027,6 @@ def execute_sembench_query(
 
     telemetry = rt.end_query()
     # Hash after timing. A sample of five rows cannot establish output equivalence.
-    import hashlib
     encoded = [hashlib.sha256(json.dumps(row, sort_keys=True, default=str,
                                          ensure_ascii=False).encode()).digest()
                for row in result_rows]

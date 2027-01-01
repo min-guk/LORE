@@ -10,12 +10,10 @@ import time
 from contextlib import closing, nullcontext
 from pathlib import Path
 
-from sembench_all55 import (
-    DEFAULT_SEMBENCH_ROOT,
-    SemBenchLoader,
-    execute_sembench_query,
-    list_all_55_queries,
-)
+if __package__:
+    from .multimodal import sembench_all55 as suite
+else:
+    from multimodal import sembench_all55 as suite
 
 
 def digest(value):
@@ -26,7 +24,7 @@ def digest(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--root", default=DEFAULT_SEMBENCH_ROOT)
+    parser.add_argument("--root", default=suite.DEFAULT_SEMBENCH_ROOT)
     parser.add_argument("--runtime", choices=["reference", "standalone"], default="standalone")
     parser.add_argument("--mode", default="lore", choices=[
         "mock", "materialize", "recompute", "lmcache_official", "load_all", "lore",
@@ -57,8 +55,8 @@ def main():
         parser.error("--revision must identify the selected local snapshot")
     module = "bench.multimodal.runtime" if args.runtime == "reference" else "lore.runtime.multimodal"
     runtime = importlib.import_module(module)
-    loader = SemBenchLoader(root=args.root)
-    queries = [qid for qid in list_all_55_queries()
+    loader = suite.SemBenchLoader(root=args.root)
+    queries = [qid for qid in suite.list_all_55_queries()
                if not args.scenario or qid.lower().startswith(args.scenario + "-")]
     profile = json.loads(args.profile.read_text()) if args.profile else {}
     for k, v in profile.items():
@@ -109,7 +107,7 @@ def main():
             "revision": revision, "store": digest(args.store),
             "cache_policy": "reset_prefix_before_run_os_cache_uncontrolled",
             "queries": queries, "query_code": hashlib.sha256(
-                Path(__file__).with_name("sembench_all55.py").read_bytes()
+                Path(suite.__file__).read_bytes()
             ).hexdigest(),
         }
         if read_memory is not None:
@@ -141,17 +139,19 @@ def main():
                         monitor = sample_hbm(read_memory) if read_memory else nullcontext({})
                         with monitor as memory:
                             start = time.perf_counter()
-                            result = execute_sembench_query(session, loader, qid)
+                            result = suite.execute_sembench_query(
+                                session, loader, qid, include_rows=True,
+                            )
                             elapsed = time.perf_counter() - start
                         if run >= 0:
                             case["runs"].append({
                                 "wall_s": sum(m.wall_s for m in session.history),
-                                "query_s": elapsed, "output_sha256": digest(result["rows"]),
-                                "outputs": len(result["rows"]), "calls": result["total_llm_calls"],
+                                "query_s": elapsed, "output_sha256": digest(result["output_rows"]),
+                                "outputs": result["output_count"], "calls": result["total_llm_calls"],
                                 "kv_stats": result["kv_stats"], **memory,
                             })
                     report["cases"].append(case)
-                    print(qid, len(result["rows"]), result["total_llm_calls"], flush=True)
+                    print(qid, result["output_count"], result["total_llm_calls"], flush=True)
                 del docs
                 loader._cache.clear()
     with args.output.open("x") as f:

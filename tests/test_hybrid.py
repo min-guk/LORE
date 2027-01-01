@@ -545,3 +545,33 @@ def test_measured_vllm_costs_are_bound_to_worker_and_store(tmp_path, monkeypatch
         monkeypatch.setenv(name, "3")
     with pytest.raises(RuntimeError):
         kv_store.require_profile()
+
+
+def test_sembench_cli_uses_the_shared_queries_and_requires_real_inputs(tmp_path, monkeypatch):
+    from benchmarks import run_sembench
+    from benchmarks.multimodal import sembench_all55
+
+    assert run_sembench.suite is sembench_all55
+    csv = tmp_path / "repo/reasondb/evaluation/benchmarks/files/ecommerce_products_large.csv"
+    csv.parent.mkdir(parents=True)
+    csv.write_text("id,product_display_name\n1,Example\n")
+    monkeypatch.setenv("STRETTO_ROOT", str(tmp_path))
+    loader = sembench_all55.SemBenchLoader(root=str(tmp_path))
+    with pytest.raises(FileNotFoundError, match="styles_details.parquet"):
+        loader.load_ecomm()
+
+
+def test_wildlife_rejects_an_unavailable_media_member(tmp_path):
+    import zipfile
+
+    from benchmarks.multimodal.sembench_all55 import SemBenchLoader
+
+    directory = tmp_path / "repo/files/animals/data/sf_200"
+    directory.mkdir(parents=True)
+    (directory / "image_data.csv").write_text("ImagePath\nmissing.jpg\n")
+    (directory / "audio_data.csv").write_text("AudioPath\n")
+    (tmp_path / "wildlife_src").mkdir()
+    with zipfile.ZipFile(tmp_path / "wildlife_src/wildlife.zip", "w"):
+        pass
+    with pytest.raises(FileNotFoundError, match="missing.jpg"):
+        SemBenchLoader(root=str(tmp_path)).load_wildlife()
