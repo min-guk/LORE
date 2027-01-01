@@ -1814,6 +1814,13 @@ def incremental_prefill_seconds(n: int, shared: int = 0) -> float:
 def worth_loading(
     n, suffix_tokens=0, suffix_squares=None, shared=0, encoder_s: float = 0.0
 ):
+    """Quail's admission hook. Keep all candidates for the shared batch planner."""
+    if overlap_enabled() and plan_mode() == "calibrated":
+        return True
+    return _profitable_read(n, suffix_tokens, suffix_squares, shared, encoder_s)
+
+
+def _profitable_read(n, suffix_tokens=0, suffix_squares=None, shared=0, encoder_s=0.0):
     """Whether loading an n-token document costs the GPU less than prefilling it.
 
     With a shared prefix of `shared` tokens already computed or loaded on an ancestor,
@@ -2604,7 +2611,7 @@ def cost_plan(
             if (
                 not has_shared_tree
                 and restore_ovh_s is None
-                and not worth_loading(
+                and not _profitable_read(
                     lengths[a0], shared=shared_of[a0], encoder_s=enc_of[a0]
                 )
             ):
@@ -9350,7 +9357,18 @@ class Prefetcher:
         t_buf = max(0.0, usable / max(rate, 1.0) - overhead)
         if recompute_s > 0.0 and rate > 0.0:
             t_h2d = math.sqrt(recompute_s * max(host, 0.01) * h2d / max(rate, 1.0))
-            return min(t_buf, t_h2d)
+            t_buf = min(t_buf, t_h2d)
+        # Both engines ask for this bound at their admission boundary.
+        # Leave pass size and the minimum useful batch to the caller.
+        if kv_overlap.mode() == "auto" and self.pool.ranges:
+            with self.cv:
+                free = sum(length for _, length in self.pool.spans)
+                if self.upload_pool is not None:
+                    free += sum(length for _, length in self.upload_pool.spans)
+            available_s = free / max(rate, 1.0)
+            if available_s < t_buf:
+                self.overlap_caps = getattr(self, "overlap_caps", 0) + 1
+                return available_s
         return t_buf
 
     def full(self):
@@ -11962,6 +11980,8 @@ class KVStore:
         resident_anchors=None,
     ):
         """The calibrated cost plan with prefix-tree marginal prefill pricing."""
+        self.overlap_order = None
+        self.overlap_read_order = None
         model = read_model(self.load_dir)
         self.plan_model = model
         active = (
@@ -12153,7 +12173,10 @@ class KVStore:
                 shared=shared_tokens,
                 force_all=kv_overlap.mode() == "all",
             )
-            self.overlap_order = chosen
+            # The executor already owns ancestor admission. Never displace
+            # an ancestor by changing the order of a dependent prefetch.
+            if not any(shared_tokens):
+                self.overlap_order = list(chosen)
             if tiers is not None:
                 for a in chosen:
                     assignment.setdefault(a, tiers[a])
@@ -13486,6 +13509,10 @@ class KVStore:
     ):
         """Read the anchors' files in background; plan = [(anchor, prefix_ids)]."""
         self._anchor_sub_plan: dict[int, list[tuple[int, str, int, int]]] = {}
+        if getattr(self, "overlap_order", None) and limits is None and self.columnar_index is None:
+            from lore.quail.scheduling import order_reads
+
+            plan = order_reads(self, plan, planned, shared_offsets)
         if self.columnar_index is not None:
             self.prefetcher = Prefetcher(
                 self.torch,
@@ -15171,7 +15198,7 @@ class KVStore:
             uploaded_documents=(p.uploaded_documents if p else 0),
             read_gap_s=(p.read_gap_seconds() if p else 0.),
             overlap_read_order=getattr(self, "overlap_read_order", None),
-            overlap_caps=getattr(self, 'overlap_caps', 0),
+            overlap_caps=getattr(p, "overlap_caps", 0),
             pinned_capacity=(p.pool.capacity if p else 0),
             upload_capacity_gb=(
                 round(p.upload_capacity / 1e9, 3) if p and p.upload_capacity else 0.0
