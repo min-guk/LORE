@@ -193,8 +193,11 @@ def streaming_manifest(source):
     files = {k: v for k, v in source["files"].items() if k.endswith(".qkv")}
     slabs = {name: [f"_slabs/{name}pack", 0, files[name], i]
              for i, name in enumerate(sorted(files))}
-    return dict(version=2, files=files, meta=source["meta"], slabs=slabs,
-                slab_only=True, slab_order="write_through")
+    manifest = dict(version=2, files=files, meta=source["meta"], slabs=slabs,
+                    slab_only=True, slab_order="write_through")
+    if "producer" in source:
+        manifest["producer"] = source["producer"]
+    return manifest
 
 
 def audit(uri, region):
@@ -266,6 +269,9 @@ def unpack(root, destination):
     if root.resolve() == destination.resolve():
         raise ValueError("The raw comparison needs a separate directory")
     destination.mkdir(parents=True, exist_ok=True)
+    if any(f.suffix in (".qkv", ".lmc", ".meta") or f.name in (MANIFEST, "_slabs")
+           for f in destination.iterdir()):
+        raise ValueError("Unpack into a destination without existing KV records")
     m = json.loads((root / MANIFEST).read_bytes())
     spans = index(m, require_all=bool(m.get("slab_only")))
     for key, items in spans.items():
@@ -288,13 +294,15 @@ def unpack(root, destination):
                         length -= len(block)
     for name in m["files"].keys() - m.get("slabs", {}).keys():
         if name.endswith(".qkv"):
+            if (root / name).stat().st_size != m["files"][name]:
+                raise IOError(f"Truncated legacy record {name}")
             shutil.copyfile(root / name, destination / name)
     for name, data in m.get("meta", {}).items():
         if Path(name).name != name or not name.endswith(".meta"):
             raise ValueError(f"Invalid metadata name {name!r}")
         (destination / name).write_text(json.dumps(data))
     from lore.core.kv_store import write_store_manifest
-    write_store_manifest(str(destination), write_through_s3="")
+    write_store_manifest(str(destination), write_through_s3="", producer=m.get("producer"))
 
 
 def main():

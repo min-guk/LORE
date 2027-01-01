@@ -634,3 +634,58 @@ def test_partial_prefix_stats_do_not_change_whole_request_counts(tmp_path, monke
     assert row["loaded_documents"] == 1
     assert row["fallback_documents"] == 0
     assert hub.covered_prefix_segments == 0
+
+
+@pytest.mark.parametrize("plan", ["adaptive", "split", "fraction"])
+def test_unsupported_plan_cannot_drain_vllm_wave(monkeypatch, plan):
+    pytest.importorskip("vllm")
+    import lore.vllm.connector as c
+
+    monkeypatch.setenv("LORE_KV_PLAN", plan)
+    monkeypatch.setenv("LORE_KV_SELECTOR", "native")
+    request = object()
+    state = SimpleNamespace(connector_mode="lore", _pending_wave={"r": request})
+    with pytest.raises(ValueError, match="Quail-only|Unknown LORE_KV_PLAN"):
+        c.LOREKVConnectorV1._plan_pending_wave(state)
+    assert state._pending_wave == {"r": request}
+
+@pytest.mark.parametrize("layout", ["packed", "split", "transposed", "staged"])
+def test_connector_streams_the_selected_bf16_pages_in_layer_order(tmp_path, monkeypatch, layout):
+    pytest.importorskip("vllm")
+    import torch
+    import lore.vllm.connector as c
+
+    monkeypatch.setenv("LORE_KV_CODEC", "bf16")
+    monkeypatch.setenv("LORE_KV_DUMP", str(tmp_path))
+    monkeypatch.setenv("LORE_KV_ASYNC_DUMP", "0")
+    layers, blocks, block, heads, dim = 4, 5, 16, 2, 8
+    bits = torch.arange(layers * 2 * blocks * block * heads * dim, dtype=torch.int16)
+    bits[block * heads * dim:][:4] = torch.tensor([-1, 0, -32768, 32705], dtype=torch.int16)
+    full = bits.view(torch.bfloat16).view(layers, 2, blocks, block, heads, dim)
+    pages = torch.tensor([4, 1])
+    expected = full[:, :, pages].reshape(layers, 2, 32, heads, dim).contiguous()
+    caches = full
+    if layout == "packed":
+        caches = full.permute(0, 2, 4, 3, 1, 5).reshape(layers, blocks, heads, block, 2 * dim)
+    if layout == "transposed":
+        caches = full.transpose(3, 4).contiguous()
+    meta = c.LOREConnectorMetadata(dumps=[c._DumpSpec(
+        "q", list(range(32)), 32, (pages[:, None] * block + torch.arange(block)).flatten()
+    )])
+    hub = SimpleNamespace(layer_caches=list(caches), heads=heads, dim=dim, model_spec="qwen",
+                          _async_dump_sink=None, dumped_documents=0, dumped_bytes=0, dump_s=0.)
+    monkeypatch.setattr(c, "_HUB", hub)
+    conn = object.__new__(c.LOREKVConnectorV1)
+    conn._save_stream = None
+    conn._block_size = block
+    conn._staged_layer_dumps = {"q": dict(enumerate(expected))} if layout == "staged" else {}
+    conn._get_connector_metadata = lambda: meta
+    stack = torch.stack
+    def bounded(values, *args, **kwargs):
+        assert len(values) <= 2
+        return stack(values, *args, **kwargs)
+    monkeypatch.setattr(torch, "stack", bounded)
+    conn.wait_for_save()
+    [record] = tmp_path.glob("*.qkv")
+    assert hub.dumped_documents == 1 and hub.dumped_bytes == record.stat().st_size
+    assert record.read_bytes()[c.kv_store.HEADER_BYTES:] == expected.view(torch.uint8).numpy().tobytes()

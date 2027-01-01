@@ -708,7 +708,7 @@ MULTIMODAL_ABLATION_STEPS: dict[str, dict[str, Any]] = {
         "env": {
             **_MM_BASE_ENGINE_OFF,
             "QUAIL_KV_CODEC": "bf16z",
-            "QUAIL_KV_PLAN": "cost",
+            "QUAIL_KV_PLAN": "calibrated",
             "QUAIL_KV_PLAN_SUFFIX": "0",
             "QUAIL_KV_IMG_BASE_MS": "0",
             "QUAIL_KV_IMG_TOK_MS": "0",
@@ -725,7 +725,7 @@ MULTIMODAL_ABLATION_STEPS: dict[str, dict[str, Any]] = {
         "env": {
             **_MM_BASE_ENGINE_OFF,
             "QUAIL_KV_CODEC": "bf16z",
-            "QUAIL_KV_PLAN": "cost",
+            "QUAIL_KV_PLAN": "calibrated",
             "QUAIL_KV_PLAN_SUFFIX": "1",
             "QUAIL_KV_SUFFIX_ROWS": "1",
             "QUAIL_KV_IMG_BASE_MS": "0",
@@ -743,7 +743,7 @@ MULTIMODAL_ABLATION_STEPS: dict[str, dict[str, Any]] = {
         "env": {
             **_MM_BASE_ENGINE_OFF,
             "QUAIL_KV_CODEC": "bf16z",
-            "QUAIL_KV_PLAN": "cost",
+            "QUAIL_KV_PLAN": "calibrated",
             "QUAIL_KV_PLAN_SUFFIX": "1",
             "QUAIL_KV_SUFFIX_ROWS": "1",
             "QUAIL_LORE_JOIN_FLIP": "0",
@@ -757,7 +757,7 @@ MULTIMODAL_ABLATION_STEPS: dict[str, dict[str, Any]] = {
         "env": {
             **_MM_BASE_ENGINE_OFF,
             "QUAIL_KV_CODEC": "bf16z",
-            "QUAIL_KV_PLAN": "cost",
+            "QUAIL_KV_PLAN": "calibrated",
             "QUAIL_KV_PLAN_SUFFIX": "1",
             "QUAIL_KV_SUFFIX_ROWS": "1",
             "QUAIL_KV_RESTORE_STREAM": "1",
@@ -773,7 +773,7 @@ MULTIMODAL_ABLATION_STEPS: dict[str, dict[str, Any]] = {
         "codec": "bf16z",
         "env": {
             "QUAIL_KV_CODEC": "bf16z",
-            "QUAIL_KV_PLAN": "cost",
+            "QUAIL_KV_PLAN": "calibrated",
             "QUAIL_KV_PREFETCH": "1",
             "QUAIL_LORE_JOIN_FLIP": "0",
         },
@@ -791,7 +791,7 @@ MULTIMODAL_EXTRA_ABLATION_STEPS: dict[str, dict[str, Any]] = {
         "env": {
             **_MM_BASE_ENGINE_OFF,
             "QUAIL_KV_CODEC": "bf16z",
-            "QUAIL_KV_PLAN": "cost",
+            "QUAIL_KV_PLAN": "calibrated",
             "QUAIL_KV_PLAN_SUFFIX": "1",
             "QUAIL_KV_SUFFIX_ROWS": "1",
             "QUAIL_LORE_JOIN_FLIP": "0",
@@ -804,7 +804,7 @@ MULTIMODAL_EXTRA_ABLATION_STEPS: dict[str, dict[str, Any]] = {
         "codec": "bf16z",
         "env": {
             "QUAIL_KV_CODEC": "bf16z",
-            "QUAIL_KV_PLAN": "cost",
+            "QUAIL_KV_PLAN": "calibrated",
             "QUAIL_KV_PREFETCH": "1",
             "QUAIL_LORE_JOIN_FLIP": "0",
             "QUAIL_KV_S3_SLABS": "0",
@@ -822,7 +822,7 @@ MULTIMODAL_EXTRA_ABLATION_STEPS: dict[str, dict[str, Any]] = {
         "env": {
             **_MM_BASE_ENGINE_OFF,
             "QUAIL_KV_CODEC": "bf16",
-            "QUAIL_KV_PLAN": "cost",
+            "QUAIL_KV_PLAN": "calibrated",
             "QUAIL_KV_PLAN_SUFFIX": "0",
             "QUAIL_KV_IMG_BASE_MS": "0",
             "QUAIL_KV_IMG_TOK_MS": "0",
@@ -840,7 +840,7 @@ MULTIMODAL_EXTRA_ABLATION_STEPS: dict[str, dict[str, Any]] = {
         "env": {
             **_MM_BASE_ENGINE_OFF,
             "QUAIL_KV_CODEC": "bf16",
-            "QUAIL_KV_PLAN": "cost",
+            "QUAIL_KV_PLAN": "calibrated",
             "QUAIL_KV_PLAN_SUFFIX": "1",
             "QUAIL_KV_SUFFIX_ROWS": "1",
             "QUAIL_KV_IMG_BASE_MS": "0",
@@ -859,7 +859,7 @@ MULTIMODAL_EXTRA_ABLATION_STEPS: dict[str, dict[str, Any]] = {
         "env": {
             **_MM_BASE_ENGINE_OFF,
             "QUAIL_KV_CODEC": "bf16",
-            "QUAIL_KV_PLAN": "cost",
+            "QUAIL_KV_PLAN": "calibrated",
             "QUAIL_KV_PLAN_SUFFIX": "1",
             "QUAIL_KV_SUFFIX_ROWS": "1",
             "QUAIL_LORE_JOIN_FLIP": "0",
@@ -874,7 +874,7 @@ MULTIMODAL_EXTRA_ABLATION_STEPS: dict[str, dict[str, Any]] = {
         "env": {
             **_MM_BASE_ENGINE_OFF,
             "QUAIL_KV_CODEC": "bf16",
-            "QUAIL_KV_PLAN": "cost",
+            "QUAIL_KV_PLAN": "calibrated",
             "QUAIL_KV_PLAN_SUFFIX": "1",
             "QUAIL_KV_SUFFIX_ROWS": "1",
             "QUAIL_LORE_JOIN_FLIP": "1",
@@ -889,7 +889,7 @@ MULTIMODAL_EXTRA_ABLATION_STEPS: dict[str, dict[str, Any]] = {
         "env": {
             **_MM_BASE_ENGINE_OFF,
             "QUAIL_KV_CODEC": "bf16e8",
-            "QUAIL_KV_PLAN": "cost",
+            "QUAIL_KV_PLAN": "calibrated",
             "QUAIL_KV_PLAN_SUFFIX": "1",
             "QUAIL_KV_SUFFIX_ROWS": "1",
             "QUAIL_LORE_JOIN_FLIP": "0",
@@ -904,7 +904,7 @@ MULTIMODAL_EXTRA_ABLATION_STEPS: dict[str, dict[str, Any]] = {
         "env": {
             **_MM_BASE_ENGINE_OFF,
             "QUAIL_KV_CODEC": "bf16e8",
-            "QUAIL_KV_PLAN": "cost",
+            "QUAIL_KV_PLAN": "calibrated",
             "QUAIL_KV_PLAN_SUFFIX": "1",
             "QUAIL_KV_SUFFIX_ROWS": "1",
             "QUAIL_LORE_JOIN_FLIP": "0",
@@ -919,7 +919,7 @@ MULTIMODAL_EXTRA_ABLATION_STEPS: dict[str, dict[str, Any]] = {
         "env": {
             **_MM_BASE_ENGINE_OFF,
             "QUAIL_KV_CODEC": "bf16e8",
-            "QUAIL_KV_PLAN": "cost",
+            "QUAIL_KV_PLAN": "calibrated",
             "QUAIL_KV_PLAN_SUFFIX": "1",
             "QUAIL_KV_SUFFIX_ROWS": "1",
             "QUAIL_LORE_JOIN_FLIP": "0",
@@ -936,7 +936,7 @@ MULTIMODAL_EXTRA_ABLATION_STEPS: dict[str, dict[str, Any]] = {
         "env": {
             **_MM_BASE_ENGINE_OFF,
             "QUAIL_KV_CODEC": "bf16e8",
-            "QUAIL_KV_PLAN": "cost",
+            "QUAIL_KV_PLAN": "calibrated",
             "QUAIL_KV_PLAN_SUFFIX": "1",
             "QUAIL_KV_SUFFIX_ROWS": "1",
             "QUAIL_LORE_JOIN_FLIP": "0",

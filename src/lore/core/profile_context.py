@@ -54,6 +54,31 @@ def _runtime():
                    _text("/proc/self/cgroup"), versions])
 
 
+def _pid_namespace():
+    # A container may be replaced on the same host and in the same cgroup.
+    try:
+        return os.readlink("/proc/self/ns/pid")
+    except OSError:
+        return None
+
+
+def _cuda_allocator():
+    """Inspect an existing worker without importing torch or initializing CUDA."""
+    torch = sys.modules.get("torch")
+    cuda = getattr(torch, "cuda", None)
+    if cuda is None or not cuda.is_initialized():
+        return None
+    current = cuda.current_device()
+    memory = cuda.memory
+    fraction = getattr(memory, "get_per_process_memory_fraction", None)
+    backend = getattr(memory, "get_allocator_backend", None)
+    # A runtime may replace the allocator configuration after startup without
+    # changing the environment or the per-process limit. Avoid a heap snapshot.
+    settings = getattr(getattr(torch, "_C", None), "_accelerator_getAllocatorSettings", None)
+    return [current, backend() if backend else None, fraction(current) if fraction else None,
+            settings() if callable(settings) else None]
+
+
 def _storage():
     store = lore_env("QUAIL_KV_STORE")
     if not store and lore_env("QUAIL_KV_PROFILE") == "1":
@@ -83,10 +108,12 @@ def identify(key, engine, layout, codec):
              "MODEL_REVISION", "RUN_FINGERPRINT", "REUSE_PARENTS", "SYNC_FREE", "BACKEND", "EMULATE_S3", "EMULATE_GBPS")
     env = ("CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "VLLM_BATCH_INVARIANT",
            "VLLM_ATTENTION_BACKEND", "VLLM_ENABLE_V1_MULTIPROCESSING", "OMP_NUM_THREADS",
+           "PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF", "VLLM_USE_V2_MODEL_RUNNER",
+           "VLLM_WEIGHT_OFFLOADING_DISABLE_UVA", "VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY",
            "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3", "AWS_REGION", "AWS_DEFAULT_REGION")
     return {
-        "schema": 1, "engine": engine, "codec": codec,
-        "device": digest([key, layout]), "runtime": _runtime(),
+        "schema": 2, "engine": engine, "codec": codec,
+        "device": digest([key, layout]), "runtime": digest([_runtime(), _pid_namespace(), _cuda_allocator()]),
         "source": digest({f: _file(root / f) for f in files}),
         "resources": digest([sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
                              [_text("/sys/fs/cgroup/" + f) for f in limits]]),

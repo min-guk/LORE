@@ -631,7 +631,6 @@ def run(args):
         LORE_KV_BF16_ONLY="1",
         QUAIL_KV_STATS=str(stats),
         QUAIL_KV_ASYNC_DUMP="0",
-        QUAIL_KV_STREAM_DUMP="1",
         QUAIL_KV_DIRECT="0",
         QUAIL_KV_PLAN="all",
         QUAIL_LORE_JOIN_FLIP="0",

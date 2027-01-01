@@ -124,17 +124,42 @@ def test_raw_kv_slice_and_strided_destination(tmp_path, monkeypatch, striped):
         read_kv(path, (4, 2, 8), 0, 16, 0, 1, pin=False)
 
 
-def test_streamed_qkv1_matches_standard_writer(tmp_path, monkeypatch):
-    kv = torch.randn(3, 2, 32, 2, 8, dtype=torch.bfloat16).transpose(-2, -1)
+def test_streamed_qkv1_matches_standard_writer(tmp_path):
+    words = torch.arange(3 * 2 * 32 * 2 * 8, dtype=torch.int16)
+    words[:4] = torch.tensor([-32768, 32705, -1, 0], dtype=torch.int16)
+    kv = words.view(torch.bfloat16).reshape(3, 2, 32, 2, 8).transpose(-2, -1)
     ids = list(range(32))
     files = []
-    for i in ("0", "1"):
-        monkeypatch.setenv("LORE_KV_STREAM_DUMP", i)
-        root = tmp_path / i
-        name, size = kv_store.dump_kv_tensor(torch, kv, ids, str(root), "qwen", codec_name="bf16")
-        files.append((root / name).read_bytes())
-        assert len(files[-1]) == size
+    for root, data in ((tmp_path / "full", kv),
+                       (tmp_path / "stream", kv_store.BF16Layers(tuple(kv.shape), iter(kv)))):
+        name, size = kv_store.dump_kv_tensor(torch, data, ids, str(root), "qwen", codec_name="bf16")
+        payload = (root / name).read_bytes()
+        assert payload[kv_store.HEADER_BYTES:] == kv.contiguous().view(torch.uint8).numpy().tobytes()
+        files.append((payload, (root / name).with_suffix(".meta").read_bytes()))
+        assert len(payload) == size
     assert files[0] == files[1]
+
+
+@pytest.mark.parametrize("error", ["extra", "missing", "layout", "dtype", "async"])
+def test_invalid_layered_dump_is_atomic_and_releases_claims(tmp_path, error):
+    full = torch.zeros((3, 2, 32, 2, 8), dtype=torch.bfloat16)
+    layers = list(full)
+    if error == "extra":
+        layers.append(full[0])
+    if error == "missing":
+        layers.pop()
+    if error == "layout":
+        layers[-1] = layers[-1].transpose(-1, -2)
+    if error == "dtype":
+        layers[-1] = layers[-1].half()
+    data = kv_store.BF16Layers(tuple(full.shape), iter(layers))
+    def dump(x, background=False):
+        return kv_store.dump_kv_tensor(torch, x, list(range(32)), str(tmp_path), "qwen",
+                                       codec_name="bf16", async_write=background)
+    with pytest.raises(ValueError):
+        dump(data, error == "async")
+    assert not list(tmp_path.iterdir())
+    assert dump(full)[1] == kv_store.HEADER_BYTES + 2 * full.numel()
 
 
 @pytest.mark.parametrize("rotate", [False, True])

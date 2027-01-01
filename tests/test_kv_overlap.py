@@ -223,24 +223,54 @@ def test_interleaving_depends_on_engine():
     assert m.quail_budget(1000, 0, 2 * MiB, 0.001, 128) == 128
 
 
-def test_quail_actual_free_space_and_prefetch(monkeypatch):
+def test_shared_pass_bound_at_actual_admission(monkeypatch):
+    monkeypatch.setattr(store, "pcie_h2d_bps", lambda: 32 * GiB)
+    monkeypatch.setattr(store, "pass_host_s", lambda: 0)
     monkeypatch.setattr(store, "min_pass_cap", lambda *_: 128)
     pf = SimpleNamespace(
-        pool=SimpleNamespace(spans=[(0, MiB)], ranges=True),
-        rate=2 * MiB,
-        upload_pool=None,
-        cv=threading.Condition(),
+        _mean_file_bytes=lambda: MiB,
+        pool=SimpleNamespace(spans=[(0, MiB)], ranges=True, capacity=16 * MiB),
+        rate=2 * MiB, num_readers=1, upload_pool=None, cv=threading.Condition(),
     )
-    kv = SimpleNamespace(prefetcher=pf, overlap_order=[1, 0])
-    ex = SimpleNamespace(kv_store=kv, _pass_per_token_s=0.001, withheld=[1], knee_rows=10)
-    assert scheduling.prefill_room(ex, 1000) == 500
-    assert kv.overlap_caps == 1
-    assert scheduling.order_reads(kv, [0, 1], False) == [1, 0]
-    assert scheduling.order_reads(kv, [0, 1], True) == [0, 1]
-    assert scheduling.order_reads(kv, [1], False) == [1]
+    def budget():
+        seconds = store.Prefetcher.safe_buffer_seconds(pf)
+        return store.analytical_pass_cap(seconds, 0.001)
+    assert budget() == 500 and pf.overlap_caps == 1
+    pf.upload_pool = SimpleNamespace(spans=[(0, MiB)])
+    assert budget() == 1000
+    pf.pool.spans = pf.upload_pool.spans = []
+    assert budget() == 128
     monkeypatch.setenv("LORE_KV_OVERLAP", "all")
-    assert scheduling.prefill_room(ex, 1000) == 1000
-    assert scheduling.order_reads(kv, [0, 1], False) == [0, 1]
+    assert budget() > 1000 and pf.overlap_caps == 3
+
+
+def test_quail_order_applied_at_store_boundary(monkeypatch):
+    records = [(0, "a"), (1, "b"), (2, "extra")]
+    kv = SimpleNamespace(overlap_order=[1, 0], columnar_index=None,
+                         _ensure_segment_index=lambda: False, torch=None,
+                         source=None, name=lambda ids: ids)
+    seen = []
+    monkeypatch.setattr(store, "Prefetcher", lambda _, plan, *a, **kw: seen.append(plan))
+    store.KVStore.start_prefetch(kv, records, planned=2, shared_offsets={0: 0, 1: 0})
+    assert seen[-1] == [records[1], records[0], records[2]]
+    assert kv.overlap_read_order == [1, 0] and records[0] == (0, "a")
+    for kwargs in ({"planned": 2, "shared_offsets": {1: 16}}, {"planned": 3},
+                   {"planned": 2, "limits": {1: 16}}):
+        store.KVStore.start_prefetch(kv, records, **kwargs)
+        assert seen[-1] == records
+    assert scheduling.order_reads(kv, [records[0]] * 2, 2, {}) == [records[0]] * 2
+    monkeypatch.setenv("LORE_KV_OVERLAP", "all")
+    store.KVStore.start_prefetch(kv, records, planned=2)
+    assert seen[-1] == records
+
+
+def test_keep_candidates_for_calibrated_overlap(monkeypatch):
+    monkeypatch.setattr(store, "_profitable_read", lambda *_: False)
+    monkeypatch.setenv("LORE_KV_SELECTOR", "native")
+    monkeypatch.setenv("LORE_KV_PLAN", "calibrated")
+    assert store.worth_loading(42)
+    monkeypatch.setenv("LORE_KV_PLAN", "adaptive")
+    assert not store.worth_loading(42)
 
 
 def test_packing_and_invalid_rates():

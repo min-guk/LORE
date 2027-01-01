@@ -8,6 +8,14 @@ For the vLLM V1 comparison on QUAIL-B and SemBench, see the [Cake, CacheFlow and
 
 LORE defaults to a calibrated planner on native Quail and vLLM. It sizes the upload buffer from document sizes and available HBM, estimates stalls under buffer pressure, and includes Load All in each plan. The [buffer and scheduling guide](docs/kv-overlap.ko.md) covers native Quail and vLLM, the Load All control, and verification of paired trials.
 
+## Native defaults and migration
+
+- Quail and vLLM use lossless BF16 KV with `bf16e8` compression by default. Active native stores and dumps reject non-BF16 data and lossy codecs. Standalone format tools can still inspect older payloads.
+- Profile before a calibrated run. Reprofile when a container, CUDA allocator, memory fraction, model, storage, engine configuration or measured implementation changes. A missing or stale fit stops the run. An old `REQUIRE_PROFILE=0` setting cannot bypass that check on a native store.
+- `LORE_KV_PLAN=all` explicitly loads available records and `none` disables reuse. Both controls disable live fallback. The retired `fraction` plan and `KV_LOAD_FRACTION` settings now raise errors. Existing callers using `cost` select the calibrated planner.
+- New slab stores pack every record, including a dedicated slab for an oversized record. Publish with `lore.core.slab_store.publish`. Existing raw and mixed stores remain readable. The build directory retains its inputs. Streaming S3 writes always use slabs, even with the retired `LORE_KV_LAZY_SLABS=0` switch. Unpacking into a clean directory and repacking unchanged inputs preserve the recorded producer identity.
+- The [conditional join runner](benchmarks/conditional_joins) defaults to `joint` for one join and `joint_resume` for multiple joins. Pass `--compare` to include controls.
+
 ## Getting started
 
 ```bash

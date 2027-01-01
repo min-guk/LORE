@@ -16,7 +16,6 @@ def main():
         QUAIL_KV_CODEC=args.codec,
         LORE_KV_CODEC=args.codec,
         LORE_KV_BF16_ONLY="1",
-        QUAIL_KV_STREAM_DUMP="1",
         QUAIL_KV_ASYNC_DUMP="0",
         LORE_REQUIRE_MEASURED_RESTORE="1",
         VLLM_USE_FLASHINFER_SAMPLER="0",

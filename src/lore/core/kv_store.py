@@ -32,7 +32,6 @@ Environment:
                            (lossless, CPU decode) | fp8 | int4 (lossy)
   QUAIL_KV_ZALGO           nvCOMP algorithm of bf16z (default ANS)
   QUAIL_FORCE_PAGED=1      run the paged path without a store (the control)
-  QUAIL_KV_LOAD_FRACTION=f load stored documents up to fraction f of tokens
   QUAIL_KV_PREFETCH=0|1    read loaded documents on background threads
                            (default 1 with QUAIL_KV_STORE)
   QUAIL_KV_READERS=n       documents read at once (default 2)
@@ -43,7 +42,7 @@ Environment:
   QUAIL_KV_DIRECT=1        read a local store with O_DIRECT (no page cache), in
                            16 MiB pieces
                            (defaults 8 x 3.7 GB)
-  QUAIL_KV_PLAN            calibrated (default), all, none or adaptive
+  QUAIL_KV_PLAN            calibrated (default), all or none. Quail also has split and adaptive.
   LORE_KV_OVERLAP         auto (buffer-aware scheduling) or all (Load All control)
   QUAIL_KV_DECODE=gpu|cpu  where compressed KV is decoded (default gpu)
   QUAIL_KV_EMULATE_GBPS=b  cap the readers' total rate at b GB/s
@@ -66,8 +65,8 @@ Environment:
   QUAIL_KV_FALLBACK_GATE=0|1
                            1: fall back only when the store reads below half
                            the planned rate (default under the calibrated
-                           plan); 0: whenever the GPU would wait (default
-                           under the load-all plan: recompute only on GPU idle)
+                           plan); 0: whenever the GPU would wait.
+                           Load All and recompute-only disable fallback.
   QUAIL_KV_FALLBACK_CAP_S  prefill seconds one fallback adds at most
                            (default 1, and never more than the seconds of
                            reading the pinned slots hold); the next fallback
@@ -137,7 +136,7 @@ import os
 import struct
 import threading
 import time
-from typing import Any, Iterable
+from typing import Any, Iterable, NamedTuple
 
 from lore.core.types import lore_env
 
@@ -229,6 +228,8 @@ def apply_config_file():
 
 
 def store_dir():
+    if _env("QUAIL_KV_PLAN") == "none" and backend_mode() == "lore":
+        return None
     return _env("QUAIL_KV_STORE")
 
 
@@ -286,9 +287,14 @@ def backend_mode() -> str:
     return "lmcache" if _env("QUAIL_KV_BACKEND") == "lmcache" else "lore"
 
 
+def bf16_only() -> bool:
+    """Native stores default to BF16. Standalone format tools may inspect any dtype."""
+    return bool(store_dir() or dump_dir() or _env("LORE_KV_BF16_ONLY") == "1")
+
+
 def validate_bf16_kv(dtype, codec_name: str) -> None:
     """Require native BF16 cache bits in the paper protocol, including before QKV3 dispatch."""
-    if lore_env("LORE_KV_BF16_ONLY") != "1":
+    if not bf16_only():
         return
     if str(dtype).removeprefix("torch.").lower() not in ("bfloat16", "bf16"):
         raise ValueError(f"Expected BF16 KV, got {dtype!s}. Refusing implicit conversion.")
@@ -307,6 +313,8 @@ def codec() -> str:
 
 def prefetch_enabled() -> bool:
     """Whether background readers read stored KV; on by default with a store."""
+    if _env("QUAIL_KV_PLAN") == "none" and backend_mode() == "lore":
+        return False
     value = _env("QUAIL_KV_PREFETCH")
     if value is None:
         return _env("QUAIL_KV_STORE") is not None
@@ -578,14 +586,9 @@ def fallback_mode() -> int:
     if (backend_mode() == "lmcache" or kv_policy.selector() != "native"
             or kv_overlap.mode() == "all"):
         return 0
-    # Enable live hysteresis fallback by default for calibrated/cost plans too;
-    # keep OFF only for unconditional load-all / lmcache (and explicit FALLBACK=0).
-    default = (
-        0
-        if lore_env("QUAIL_KV_PLAN", "calibrated") == "all"
-        else 1
-    )
-    return int(_env("QUAIL_KV_FALLBACK") or default) if calibrated() else 0
+    if _requested_plan() in ("all", "none"):
+        return 0
+    return int(_env("QUAIL_KV_FALLBACK") or "1") if calibrated() else 0
 
 
 def fallback_balance() -> bool:
@@ -602,9 +605,7 @@ def fallback_balance() -> bool:
 def fallback_gated() -> bool:
     """Whether the GPU-idle fallback waits for reads slower than the plan assumed.
 
-    Gated by default under calibrated/cost/adaptive plans, which already split
-    the documents between reads and prefill; under the fraction/load-all plan the
-    fallback prefills a withheld document whenever the GPU would wait for its read.
+    Calibrated and adaptive plans wait for evidence of slow reads.
     """
     value = _env("QUAIL_KV_FALLBACK_GATE")
     return (
@@ -614,25 +615,30 @@ def fallback_gated() -> bool:
     )
 
 
-def plan_mode():
-    """The load plan; load-all until the time constants are measured here.
+def _requested_plan():
+    # Accept the old spelling at the boundary. There is only one cost planner.
+    if _env("QUAIL_KV_LOAD_FRACTION") is not None:
+        raise ValueError("QUAIL_KV_LOAD_FRACTION was removed. Use calibrated, all or none.")
+    plan = lore_env("LORE_KV_PLAN", "calibrated")
+    if plan == "cost":
+        return "calibrated"
+    if plan not in ("calibrated", "all", "none", "adaptive", "split"):
+        raise ValueError(f"Unknown LORE_KV_PLAN {plan!r}")
+    return plan
 
-    QUAIL_KV_PLAN: calibrated (default: whole documents chosen up front by the cost
-    model and kept as made), fraction (load-all with the dynamic fallback), all
-    (unconditional load of every stored document), split (chunks of chunked files:
-    split_plan), cost, adaptive.
-    """
+
+def plan_mode():
+    """Resolve policy independently of profile availability on both engines."""
     if backend_mode() == "lmcache":
         return "lmcache"
+    plan = _requested_plan()
+    if plan == "none":
+        return plan
     if kv_policy.selector() != "native":
         if not calibrated():
             raise RuntimeError("KV selection needs a calibrated profile")
         return "calibrated"
-    plan = lore_env("QUAIL_KV_PLAN", "calibrated")
-    # Existing configuration files may still call the calibrated planner "cost".
-    if plan == "cost":
-        plan = "calibrated"
-    return plan if plan in ("fraction", "all", "none") or calibrated() else "fraction"
+    return plan
 
 
 def chunk_tokens() -> int:
@@ -736,7 +742,7 @@ def parse_header(raw):
         from lore.core import kv_codec
 
         qhdr = kv_codec.parse_qkv3_header(bytes(raw[:HEADER_BYTES]))
-        if _env("LORE_KV_BF16_ONLY") == "1" and qhdr.primary_dtype_id != kv_codec.DTypeId.BF16:
+        if bf16_only() and qhdr.primary_dtype_id != kv_codec.DTypeId.BF16:
             raise ValueError(f"Expected BF16 KV in QKV3, got dtype id {qhdr.primary_dtype_id}")
         return (
             MAGIC3,
@@ -748,7 +754,7 @@ def parse_header(raw):
             (qhdr.total_c_bytes, qhdr.total_r_bytes),
         )
     magic, P, L, H, D, cid = _HDR.unpack_from(raw)
-    if (_env("LORE_KV_BF16_ONLY") == "1" and magic in (MAGIC, MAGIC2)
+    if (bf16_only() and magic in (MAGIC, MAGIC2)
             and cid not in (CODECS["bf16"], *PIECE_TABLE_CODECS)):
         raise ValueError(f"Expected a BF16 KV payload, got codec id {cid}")
     return magic, P, L, H, D, cid, _EXT.unpack_from(raw, _HDR.size)
@@ -781,12 +787,17 @@ def decode_qkv_file_bytes(t, raw_bytes: bytes | bytearray | memoryview, *, devic
 # ---------------------------------------------------------------- read cost model
 def _profile_required() -> bool:
     required = _env("QUAIL_KV_REQUIRE_PROFILE")
-    if required is None:
-        plan = _env("QUAIL_KV_PLAN")
-        if plan is None and (_env("QUAIL_KV_BF16_ONLY") == "1" or _env("QUAIL_KV_STORE")):
-            plan = "calibrated"
-        required = "1" if plan in ("cost", "calibrated", "adaptive") else "0"
-    return required == "1"
+    if backend_mode() == "lmcache":
+        return required == "1"
+    # Offline tools can use manual coefficients. A live native store must
+    # validate its actual fit even if the caller inherited an old opt-out.
+    if store_dir() and _requested_plan() in ("calibrated", "adaptive", "split"):
+        return True
+    if required is not None:
+        return required == "1"
+    if not _env("QUAIL_KV_PLAN") and _env("QUAIL_KV_BF16_ONLY") != "1":
+        return False
+    return _requested_plan() in ("calibrated", "adaptive", "split")
 
 
 def _bound_storage() -> bool:
@@ -1131,8 +1142,8 @@ DECODE_US = {
 # The plan and the fallback weigh prefill seconds against read seconds. The prefill and
 # restore times depend on the GPU and the model, so they are measured: every run with a
 # store times its forward passes and restores, and the fit is kept per GPU and model.
-# Nothing measured on another GPU is used: until a fit exists the plan is load-all and
-# the fallback is off (plan_mode, fallback_mode).
+# A costed run requires its own complete profile. Collection uses an explicit
+# control so a missing calibration cannot silently change the benchmark arm.
 _HARDWARE = {"key": None}
 
 
@@ -1141,8 +1152,8 @@ def profiling() -> bool:
 
     Every coefficient the cost model decides from comes from a profiling run on the
     hardware (GPU, CPU, model) it runs on; other runs only read them, so a query's
-    decisions do not drift with the runs before it. Hardware without a profile gets
-    no cost decisions (plan load-all, fallback off) until it is profiled.
+    decisions do not drift with the runs before it. Use the explicit Load All
+    control when collecting restore and I/O measurements.
     """
     return _env("QUAIL_KV_PROFILE") == "1"
 
@@ -1383,9 +1394,7 @@ def require_profile() -> None:
     Profiling and unplanned diagnostics can run before calibration. The primary
     policy requires a measured fit on both engines.
     """
-    if profiling():
-        return
-    if not _profile_required():
+    if profiling() or not _profile_required():
         return
     bundle = _env("QUAIL_KV_MEASURED_PROFILE")
     if bundle:
@@ -1809,6 +1818,13 @@ def incremental_prefill_seconds(n: int, shared: int = 0) -> float:
 def worth_loading(
     n, suffix_tokens=0, suffix_squares=None, shared=0, encoder_s: float = 0.0
 ):
+    """Quail's admission hook. Keep all candidates for the shared batch planner."""
+    if overlap_enabled() and plan_mode() == "calibrated":
+        return True
+    return _profitable_read(n, suffix_tokens, suffix_squares, shared, encoder_s)
+
+
+def _profitable_read(n, suffix_tokens=0, suffix_squares=None, shared=0, encoder_s=0.0):
     """Whether loading an n-token document costs the GPU less than prefilling it.
 
     With a shared prefix of `shared` tokens already computed or loaded on an ancestor,
@@ -2353,7 +2369,7 @@ def rebalance_rates(pf, *, withheld, pending):
 def replan_enabled() -> bool:
     """Whether online early-pass selectivity/limit replanning is enabled."""
     return (kv_policy.selector() == "native" and _env("QUAIL_KV_REPLAN") != "0"
-            and kv_overlap.mode() != "all")
+            and kv_overlap.mode() != "all" and _env("QUAIL_KV_PLAN") != "none")
 
 
 def tree_plan_enabled() -> bool:
@@ -2599,7 +2615,7 @@ def cost_plan(
             if (
                 not has_shared_tree
                 and restore_ovh_s is None
-                and not worth_loading(
+                and not _profitable_read(
                     lengths[a0], shared=shared_of[a0], encoder_s=enc_of[a0]
                 )
             ):
@@ -2913,8 +2929,8 @@ def shared_prefix_lengths(lengths, names, stored):
 
 
 def load_fraction():
-    f = _env("QUAIL_KV_LOAD_FRACTION")
-    return None if f is None else float(f)
+    """Compatibility hook for the Quail stage executor."""
+    return None
 
 
 # ----------------------------------------------------- sources & hardware solvers
@@ -4539,7 +4555,9 @@ SLAB_SUBDIR = "_slabs"
 SLAB_ALIGN = 4096
 
 
-def write_store_manifest(store_dir: str, *, write_through_s3: str | None = None) -> str:
+def write_store_manifest(
+    store_dir: str, *, write_through_s3: str | None = None, producer: dict | None = None
+) -> str:
     """Write a single prefix-level `_manifest.json` indexing all .qkv and .meta files.
 
     Enables 1-GET (~30 ms) cold startup on S3Source and LOREKVConnectorV1 instead
@@ -4590,6 +4608,8 @@ def write_store_manifest(store_dir: str, *, write_through_s3: str | None = None)
             valid_slabs[fname] = info
 
     payload: dict = {"version": 2 if valid_slabs else 1, "files": files, "meta": meta}
+    if producer is not None:
+        payload["producer"] = producer
     if valid_slabs:
         payload["slab_order"] = existing_slab_order or "lore_pi_star"
         payload["slabs"] = valid_slabs
@@ -4600,7 +4620,7 @@ def write_store_manifest(store_dir: str, *, write_through_s3: str | None = None)
     os.replace(tmp_path, out_path)
     s3_target = write_through_s3 if write_through_s3 is not None else write_through_s3_url()
     if s3_target:
-        if any(n.endswith(".qkv") for n in files) and _env("QUAIL_KV_LAZY_SLABS") != "0":
+        if any(n.endswith(".qkv") for n in files):
             from lore.core.slab_store import streaming_manifest
             remote = streaming_manifest(payload)
             _upload_dump_object_to_s3(s3_target, MANIFEST_NAME,
@@ -4623,15 +4643,19 @@ def pack_store_slabs(
 
     The build directory retains its inputs for layout comparisons. Publish the
     manifest and only the referenced slabs via lore.core.slab_store.publish.
-    slab_only=False reproduces the legacy mixed layout.
     """
+    # Existing benchmark publishers pass slab_only=True explicitly.
+    if slab_only is not True:
+        raise ValueError("Mixed KV writes were removed. Use slab-only packing.")
     if slab_max_bytes <= 0 or max_item_bytes <= 0:
         raise ValueError("Slab and item sizes must be positive")
     flush_async_dumps()
     existing = os.path.join(store_dir, MANIFEST_NAME)
+    previous = {}
     if os.path.isfile(existing):
         with open(existing) as mf:
-            old_map = json.load(mf).get("slabs", {})
+            previous = json.load(mf)
+            old_map = previous.get("slabs", {})
         if any(not os.path.isfile(os.path.join(store_dir, key)) for key in old_map):
             raise ValueError("Unpack a staged store before changing its layout")
     files: dict[str, int] = {}
@@ -4658,8 +4682,6 @@ def pack_store_slabs(
             files[entry.name] = sz
             if sz <= 0:
                 raise ValueError(f"Empty KV record: {entry.path}")
-            if not slab_only and sz >= max_item_bytes:
-                continue
             tokens = 0
             try:
                 with open(entry.path, "rb") as qf:
@@ -4669,6 +4691,15 @@ def pack_store_slabs(
             except Exception:
                 tokens = max(1, sz // 102400)
             qkv_records.append((0.0, tokens, sz, entry.name, entry.path))
+
+    # A pure layout change must keep the producer. Never attach an old
+    # identity to a modified build directory or overwrite its existing slabs.
+    if "producer" in previous:
+        sealed_ns = os.stat(existing).st_mtime_ns
+        if (files != previous["files"] or meta != previous.get("meta", {})
+                or any(os.stat(os.path.join(store_dir, key)).st_mtime_ns > sealed_ns
+                       for key in files)):
+            raise ValueError("KV inputs changed after the producer manifest was written")
 
     # Re-score with modality encoder savings and optional 16-token prefix-tree
     # Tree-DP priority (`pi_tree`, §5.3 & §6.2) when `.meta` carries `b16_chain`.
@@ -4864,6 +4895,9 @@ def pack_store_slabs(
             except OSError:
                 pass
 
+    records = {name for name in files if name.endswith(".qkv")}
+    if slabs_map.keys() != records:
+        raise RuntimeError("Incomplete KV slab packing")
     out_path = os.path.join(store_dir, MANIFEST_NAME)
     tmp_manifest = out_path + ".tmp"
     payload = {
@@ -4871,6 +4905,8 @@ def pack_store_slabs(
         "files": files,
         "meta": meta,
     }
+    if "producer" in previous:
+        payload["producer"] = previous["producer"]
     if slabs_map:
         payload["slab_order"] = slab_order_tag
         payload["slabs"] = slabs_map
@@ -4880,9 +4916,9 @@ def pack_store_slabs(
     return {
         "store_dir": store_dir,
         "slab_order": slab_order_tag,
-        "total_qkv_files": sum(1 for k in files if k.endswith(".qkv")),
+        "total_qkv_files": len(records),
         "packed_qkv_files": len(slabs_map),
-        "direct_large_files": sum(1 for k in files if k.endswith(".qkv")) - len(slabs_map),
+        "direct_large_files": len(records) - len(slabs_map),
         "num_slabs": slab_count,
         "packed_bytes": packed_bytes,
         "slab_bytes": sum(e.stat().st_size for e in os.scandir(slab_dir)
@@ -9348,7 +9384,18 @@ class Prefetcher:
         t_buf = max(0.0, usable / max(rate, 1.0) - overhead)
         if recompute_s > 0.0 and rate > 0.0:
             t_h2d = math.sqrt(recompute_s * max(host, 0.01) * h2d / max(rate, 1.0))
-            return min(t_buf, t_h2d)
+            t_buf = min(t_buf, t_h2d)
+        # Both engines ask for this bound at their admission boundary.
+        # Leave pass size and the minimum useful batch to the caller.
+        if kv_overlap.mode() == "auto" and self.pool.ranges:
+            with self.cv:
+                free = sum(length for _, length in self.pool.spans)
+                if self.upload_pool is not None:
+                    free += sum(length for _, length in self.upload_pool.spans)
+            available_s = free / max(rate, 1.0)
+            if available_s < t_buf:
+                self.overlap_caps = getattr(self, "overlap_caps", 0) + 1
+                return available_s
         return t_buf
 
     def full(self):
@@ -10580,7 +10627,7 @@ def _upload_dump_object_to_s3(
     local_path: str | None = None,
     payload_bytes: bytes | None = None,
 ) -> int:
-    """Upload one dumped object (`.qkv`, `.meta`, `.lmc`, or `_manifest.json`) to S3."""
+    """Upload one dumped object (`.qkvpack`, `.meta`, `.lmc`, or `_manifest.json`) to S3."""
     client, transfer_cfg, bucket, prefix = _get_s3_write_uploader(s3_url)
     s3_key = f"{prefix}/{rel_name}" if prefix else rel_name
     if local_path is not None and os.path.isfile(local_path):
@@ -10607,18 +10654,33 @@ def _snapshot_int32_tokens(prefix_ids, limit: int | None = None):
     return arr[:limit] if limit is not None else arr
 
 
+class BF16Layers(NamedTuple):
+    """Borrow a sequence of [K/V, tokens, heads, dim] views until the write returns."""
+
+    shape: tuple[int, int, int, int, int]
+    layers: Iterable
+
+
 def _raw_bf16_parts(t, header, kv):
-    """Bound synchronous BF16 dump staging even for multi-GiB documents."""
+    """Consume a layer at a time, reusing at most 64 MiB of pinned staging."""
     yield header
-    data = kv.contiguous().view(t.uint8).reshape(-1)
-    capacity = min(data.numel(), 64 << 20)
+    layers = kv.layers if isinstance(kv, BF16Layers) else kv
+    count, *shape = kv.shape
+    capacity = min(math.prod(shape) * 2, 64 << 20)
     if not capacity:
-        return
-    staging = t.empty(capacity, dtype=t.uint8, pin_memory=True) if data.is_cuda else None
-    for part in data.split(capacity):
-        if staging is not None:
-            part = staging[:part.numel()].copy_(part)
-        yield memoryview(part.numpy())
+        raise ValueError("Empty BF16 layer")
+    staging = None
+    for _, layer in zip(range(count), layers, strict=True):
+        if layer.dtype != t.bfloat16 or list(layer.shape) != shape:
+            raise ValueError("Unexpected BF16 layer dtype or layout")
+        data = layer.contiguous().view(t.uint8).reshape(-1)
+        for part in data.split(capacity):
+            if part.is_cuda:
+                if staging is None:
+                    staging = t.empty(capacity, dtype=t.uint8, pin_memory=True)
+                part = staging[:part.numel()].copy_(part)
+            yield memoryview(part.numpy())
+        del layer, data, part
 
 
 def _write_atomic_bytes(
@@ -10739,35 +10801,16 @@ def _build_and_persist_lore_dump(
 
     if s3_url:
         t_s3 = time.perf_counter()
-        if _env("QUAIL_KV_LAZY_SLABS") != "0":
-            slab = f"_slabs/{qkv_name}pack"
-            if qkv_path is not None:
-                # The local manifest builder publishes all metadata in a single PUT.
-                uploaded = _upload_dump_object_to_s3(s3_url, slab, local_path=qkv_path)
-            else:
-                # A direct streaming writer has no local index. Publish metadata
-                # last so discovery can ignore incomplete or abandoned slabs.
-                uploaded = _upload_dump_object_to_s3(s3_url, slab, payload_bytes=b"".join(data_parts))
-                uploaded += _upload_dump_object_to_s3(s3_url, meta_name, payload_bytes=meta_bytes)
-            return host_write_s, 1, uploaded, time.perf_counter() - t_s3
-        if qkv_path is not None and meta_path is not None:
-            b_qkv = _upload_dump_object_to_s3(
-                s3_url, qkv_name, local_path=qkv_path
-            )
-            b_meta = _upload_dump_object_to_s3(
-                s3_url, meta_name, local_path=meta_path
-            )
+        slab = f"_slabs/{qkv_name}pack"
+        if qkv_path is not None:
+            # The local manifest builder publishes all metadata in a single PUT.
+            uploaded = _upload_dump_object_to_s3(s3_url, slab, local_path=qkv_path)
         else:
-            joined = (
-                data_parts[0] if len(data_parts) == 1 else b"".join(data_parts)
-            )
-            b_qkv = _upload_dump_object_to_s3(
-                s3_url, qkv_name, payload_bytes=joined
-            )
-            b_meta = _upload_dump_object_to_s3(
-                s3_url, meta_name, payload_bytes=meta_bytes
-            )
-        return host_write_s, 1, b_qkv + b_meta, time.perf_counter() - t_s3
+            # A direct streaming writer has no local index. Publish metadata
+            # last so discovery can ignore incomplete or abandoned slabs.
+            uploaded = _upload_dump_object_to_s3(s3_url, slab, payload_bytes=b"".join(data_parts))
+            uploaded += _upload_dump_object_to_s3(s3_url, meta_name, payload_bytes=meta_bytes)
+        return host_write_s, 1, uploaded, time.perf_counter() - t_s3
     return host_write_s, 0, 0, 0.0
 
 
@@ -11073,14 +11116,20 @@ def dump_kv_tensor(
     `fp8_e4m3fn`, `fp8_e5m2`, `fp32`, `int8`, packed `nvfp4`/`int4` + optional `kv_scales`)
     into `dump_to` in LORE (`.qkv` + `.meta`) or LMCache (`.lmc` 256-token chunks) format.
     """
+    layered = isinstance(kv, BF16Layers)
+    if layered and (dump_mode != "lore" or codec_name != "bf16" or async_write
+                    or dump_to.startswith("s3://") or logical_dtype is not None
+                    or kv_scales is not None or kv.shape[1] != 2 or min(kv.shape) <= 0):
+        raise ValueError("Layered dumps require a synchronous local BF16 store")
+    dtype = t.bfloat16 if layered else kv.dtype
     if dump_mode == "lore":
-        validate_bf16_kv(kv.dtype, codec_name)
+        validate_bf16_kv(dtype, codec_name)
         if logical_dtype is not None:
             validate_bf16_kv(logical_dtype, codec_name)
     eff_model = (
         model
         if dump_mode == "lmcache"
-        else salted_model_id(model, logical_dtype or kv.dtype)
+        else salted_model_id(model, logical_dtype or dtype)
     )
     local_dir, s3_url, target_id = _resolve_dump_targets(dump_to, write_through_s3)
     if local_dir is not None:
@@ -11160,7 +11209,7 @@ def dump_kv_tensor(
             return qkv_name, os.path.getsize(qkv_path)
 
     _nvcomp_ok = False
-    if kv.is_cuda and codec_name in ("bf16e8", "bf16z"):
+    if codec_name in ("bf16e8", "bf16z") and kv.is_cuda:
         try:
             import nvidia.nvcomp  # noqa: F401
             _nvcomp_ok = True
@@ -11169,7 +11218,7 @@ def dump_kv_tensor(
     use_qkv3 = (
         codec_name in TBP_CODEC_NAMES
         or (codec_name in ("bf16e8", "bf16z") and not _nvcomp_ok)
-        or kv.dtype != t.bfloat16
+        or dtype != t.bfloat16
         or logical_dtype is not None
         or kv_scales is not None
     )
@@ -11211,10 +11260,7 @@ def dump_kv_tensor(
                 total_layers=L,
             )
         else:
-            streaming = (
-                codec_name == "bf16" and local_dir and not s3_url and not async_write
-                and _env("QUAIL_KV_STREAM_DUMP") == "1"
-            )
+            streaming = codec_name == "bf16" and local_dir and not async_write
             payload, ext = (None, (0, 0)) if streaming else encode(t, kv, codec_name)
             if codec_name == "bf16e8" and os.getenv("LORE_BUILD_TILES") == "1":
                 from lore.vllm.hybrid_tiles import pack_tiles
@@ -11234,7 +11280,7 @@ def dump_kv_tensor(
                 _HDR.pack(MAGIC, P, L, H, D, CODECS[codec_name]) + _EXT.pack(*ext)
             ).ljust(HEADER_BYTES, b"\0")
         if payload is None:
-            size = len(hdr) + kv.numel() * kv.element_size()
+            size = len(hdr) + math.prod(kv.shape) * 2
             data_parts = _raw_bf16_parts(t, hdr, kv)
         else:
             size = len(hdr) + len(payload)
@@ -12013,6 +12059,8 @@ class KVStore:
         resident_anchors=None,
     ):
         """The calibrated cost plan with prefix-tree marginal prefill pricing."""
+        self.overlap_order = None
+        self.overlap_read_order = None
         model = read_model(self.load_dir)
         self.plan_model = model
         active = (
@@ -12204,7 +12252,10 @@ class KVStore:
                 shared=shared_tokens,
                 force_all=kv_overlap.mode() == "all",
             )
-            self.overlap_order = chosen
+            # The executor already owns ancestor admission. Never displace
+            # an ancestor by changing the order of a dependent prefetch.
+            if not any(shared_tokens):
+                self.overlap_order = list(chosen)
             if tiers is not None:
                 for a in chosen:
                     assignment.setdefault(a, tiers[a])
@@ -13537,6 +13588,10 @@ class KVStore:
     ):
         """Read the anchors' files in background; plan = [(anchor, prefix_ids)]."""
         self._anchor_sub_plan: dict[int, list[tuple[int, str, int, int]]] = {}
+        if getattr(self, "overlap_order", None) and limits is None and self.columnar_index is None:
+            from lore.quail.scheduling import order_reads
+
+            plan = order_reads(self, plan, planned, shared_offsets)
         if self.columnar_index is not None:
             self.prefetcher = Prefetcher(
                 self.torch,
@@ -15222,7 +15277,7 @@ class KVStore:
             uploaded_documents=(p.uploaded_documents if p else 0),
             read_gap_s=(p.read_gap_seconds() if p else 0.),
             overlap_read_order=getattr(self, "overlap_read_order", None),
-            overlap_caps=getattr(self, 'overlap_caps', 0),
+            overlap_caps=getattr(p, "overlap_caps", 0),
             pinned_capacity=(p.pool.capacity if p else 0),
             upload_capacity_gb=(
                 round(p.upload_capacity / 1e9, 3) if p and p.upload_capacity else 0.0
@@ -15264,7 +15319,6 @@ class KVStore:
             fallback_documents=self.fallback_documents,
             early_fallback_documents=self.early_fallback_documents,
             loaded_lengths=self.loaded_lengths,
-            load_fraction=load_fraction(),
             s3_requests=getattr(remote, "requests", 0),
             s3_bytes=getattr(remote, "bytes_read", 0),
             s3_slabs=bool(getattr(remote, "slabs", None)),

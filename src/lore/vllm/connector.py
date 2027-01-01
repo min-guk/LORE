@@ -1931,8 +1931,13 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         if not self._pending_wave:
             return
         # As in Quail, a required calibration cannot silently degrade to load-all.
-        if self.connector_mode == "lore" and kv_store.plan_mode() != "all":
+        plan = "lmcache" if self.connector_mode == "lmcache" else kv_store.plan_mode()
+        if plan in ("adaptive", "split"):
+            raise ValueError(f"Quail-only KV plan {plan!r} is unsupported by vLLM")
+        if plan == "calibrated":
             kv_store.require_profile()
+            if not kv_store.calibrated():
+                raise RuntimeError("No calibrated KV plan available. Profile this worker first.")
         wave = dict(self._pending_wave)
         self._pending_wave.clear()
         primaries: list[tuple[str, str, int, int, int, int, float]] = []
@@ -2029,13 +2034,10 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         partial = {}
         buffer_order = None
 
-        if self.connector_mode == "lmcache" or kv_store.plan_mode() in (
-            "fraction",
-            "all",
-        ):
+        if plan in ("lmcache", "all"):
             chosen_indices = set(range(len(primaries)))
-        elif not kv_store.calibrated():
-            chosen_indices = set(range(len(primaries)))
+        elif plan == "none":
+            chosen_indices = set()
         else:
             prof_ovh = kv_store.restore_overhead_s()
             fused_on = lore_env("QUAIL_KV_FUSED_SCATTER", "1") != "0"
@@ -3214,64 +3216,39 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         if not isinstance(metadata, LOREConnectorMetadata) or not metadata.dumps:
             return
         dev = _HUB.layer_caches[0].device
-        first = _HUB.layer_caches[0]
         heads, dim = _HUB.heads, _HUB.dim
         if self._save_stream is not None and torch.cuda.is_available():
             self._save_stream.synchronize()
         for item in metadata.dumps:
             t0 = time.perf_counter()
             staged_map = self._staged_layer_dumps.pop(item.req_id, None)
-            if staged_map and len(staged_map) == len(_HUB.layer_caches):
-                layers_kv = [staged_map[i] for i in range(len(_HUB.layer_caches))]
-                kv = torch.stack(layers_kv, dim=0).contiguous()
-                codec_name = "bf16" if self.connector_mode == "lmcache" else kv_store.codec()
-                _, nbytes = kv_store.dump_kv_tensor(
-                    torch,
-                    kv,
-                    item.prompt_ids,
-                    dump_to=dump_dir,
-                    model=_HUB.model_spec,
-                    codec_name=codec_name,
-                    dump_mode=self.connector_mode,
-                    mm_spans=item.mm_spans,
-                    async_write=kv_store.async_dump_enabled(),
-                    stats_sink=_HUB._async_dump_sink,
-                )
-                del kv, layers_kv
-                if nbytes > 0:
-                    _HUB.dumped_documents += 1
-                    _HUB.dumped_bytes += nbytes
-                _HUB.dump_s += time.perf_counter() - t0
-                continue
             slots = item.slot_mapping.to(dev, non_blocking=True)
             block_idxs = slots[:: self._block_size] // self._block_size
-            num_blocks = int(block_idxs.numel())
-            P = num_blocks * self._block_size
-            layers_kv: list[torch.Tensor] = []
-            cast_bf16 = self.connector_mode == "lmcache"
-            if first.ndim == 4:
-                # [num_blocks, heads, block_size, 2 * dim] -> [2, P, heads, dim]
-                for src in _HUB.layer_caches:
-                    picked = src[block_idxs].transpose(1, 2).contiguous()
-                    picked = picked.reshape(P, heads, 2, dim).permute(2, 0, 1, 3)
-                    layers_kv.append(picked.to(torch.bfloat16) if cast_bf16 else picked)
-            elif first.ndim == 5 and first.shape[0] == 2:
-                if int(first.shape[2]) == self._block_size:
-                    for src in _HUB.layer_caches:
-                        k_t = src[0, block_idxs].reshape(P, heads, dim)
-                        v_t = src[1, block_idxs].reshape(P, heads, dim)
-                        stacked = torch.stack((k_t, v_t), dim=0)
-                        layers_kv.append(stacked.to(torch.bfloat16) if cast_bf16 else stacked)
-                else:
-                    for src in _HUB.layer_caches:
-                        k_t = src[0, block_idxs].transpose(1, 2).reshape(P, heads, dim)
-                        v_t = src[1, block_idxs].transpose(1, 2).reshape(P, heads, dim)
-                        stacked = torch.stack((k_t, v_t), dim=0)
-                        layers_kv.append(stacked.to(torch.bfloat16) if cast_bf16 else stacked)
-            if not layers_kv:
-                continue
-            kv = torch.stack(layers_kv, dim=0).contiguous()  # [L, 2, P, H, D]
-            codec_name = "bf16" if self.connector_mode == "lmcache" else kv_store.codec()
+            tokens = int(block_idxs.numel()) * self._block_size
+            count = len(_HUB.layer_caches)
+            shape = (count, 2, tokens, heads, dim)
+            cast = self.connector_mode == "lmcache"
+            codec_name = "bf16" if cast else kv_store.codec()
+            async_write = kv_store.async_dump_enabled()
+            if staged_map and len(staged_map) == count:
+                layers = (staged_map[i] for i in range(count))
+            else:
+                layers = (
+                    self._extract_single_layer_kv(src, block_idxs, tokens, heads, dim, cast)
+                    for src in _HUB.layer_caches
+                )
+            if (self.connector_mode == "lore" and codec_name == "bf16"
+                    and not async_write and not dump_dir.startswith("s3://")):
+                # Keep page ownership through the synchronous write. The reader
+                # sees exactly the usual layer-major QKV1 bytes.
+                kv = kv_store.BF16Layers(shape, layers)
+            else:
+                # Codecs that require a single tensor need only one full buffer.
+                for i, layer in enumerate(layers):
+                    if not i:
+                        kv = layer.new_empty(shape)
+                    kv[i].copy_(layer)
+                    del layer
             _, nbytes = kv_store.dump_kv_tensor(
                 torch,
                 kv,
@@ -3281,10 +3258,10 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                 codec_name=codec_name,
                 dump_mode=self.connector_mode,
                 mm_spans=item.mm_spans,
-                async_write=kv_store.async_dump_enabled(),
+                async_write=async_write,
                 stats_sink=_HUB._async_dump_sink,
             )
-            del kv, layers_kv
+            del kv, layers, staged_map
             if nbytes > 0:
                 _HUB.dumped_documents += 1
                 _HUB.dumped_bytes += nbytes
