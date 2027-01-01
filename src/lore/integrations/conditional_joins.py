@@ -217,6 +217,9 @@ class Executor:
             raise ValueError("Positive wave and probe sizes required")
         self.q, self.p, self.a, self.predict = query, profile, arm, predict
         self.width, self.size = width, size
+        self.prefix_budget = getattr(predict, "prefix_budget", None) if query.priced else None
+        if self.prefix_budget is not None and self.prefix_budget <= 0:
+            raise ValueError("Positive prefix token budget required")
         self.resume_us = resume_us
         self.info = query.spec.info
         self.domains = {a: list(d) for a, d in query.docs.items()}
@@ -226,6 +229,27 @@ class Executor:
         self.resumes = self.pilots = self.switches = 0
         self.planning_s = 0
         self.hints = {}
+
+    def join_waves(self, alias, ids):
+        """Bound the repeated anchors of a cyclic scan before any arm reorders them.
+
+        A large anchor still gets its own wave. Retain the original width boundary
+        so a split cannot change the membership of unrelated later waves.
+        """
+        for group in batches(ids, self.width):
+            if self.prefix_budget is None:
+                yield group
+                continue
+            wave = []
+            tokens = 0
+            for i in group:
+                count = self.q.lengths[alias][i] // 16 * 16
+                if wave and tokens + count > self.prefix_budget:
+                    yield wave
+                    wave, tokens = [], 0
+                wave.append(i)
+                tokens += count
+            yield wave
 
     def plan(self, alias, ids, estimate, *, chain=None, history=None):
         if self.p is None:
@@ -263,6 +287,7 @@ class Executor:
         self.plans.append(
             {
                 "n": len(ids),
+                "prefix_tokens": sum(lengths),
                 "predicted_s": sum(estimate) / self.p.units,
                 "order": list(order),
                 "replay_layer_tokens": sum(sum(r) for r in cuts if r),
@@ -322,7 +347,7 @@ class Executor:
             [self.q.tails[op.id][j] for j in right]
         ]
         lines = [charge(self.p, t) for t in times]
-        for ids in batches(self.domains[a], self.width):
+        for ids in self.join_waves(a, self.domains[a]):
             chain = [[x + y * self.q.lengths[a][i] for x, y in lines] for i in ids]
             weights = history.weights()
             estimate = [
@@ -364,7 +389,7 @@ class Executor:
         samples = []
         chosen = None
         self.planning_s += time.perf_counter() - t0
-        for wave in batches(ids, self.width):
+        for wave in self.join_waves(center, ids):
             t0 = time.perf_counter()
             pilot = route == "pilot" and not samples
             exhaustive = route == "full" or pilot

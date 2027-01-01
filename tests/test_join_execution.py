@@ -231,3 +231,64 @@ def test_archive_trace_multiplicity():
     edges[-1] = {("p", "d"), ("p", "f")}
     assert evidence(edges)["rows"] == 4
     assert evidence(edges)["support_sha256"] != result["support_sha256"]
+
+
+def test_join_prefix_budget_uses_actual_cache_capacity():
+    from lore.vllm.conditional.inference import prefix_budget
+
+    cache = SimpleNamespace(
+        enable_prefix_caching=True, block_size=16, num_gpu_blocks=5120, kv_cache_size_tokens=83536
+    )
+    sched = SimpleNamespace(max_num_batched_tokens=8192, max_num_seqs=32)
+    cfg = SimpleNamespace(cache_config=cache, scheduler_config=sched)
+    llm = SimpleNamespace(llm_engine=SimpleNamespace(vllm_config=cfg))
+    assert prefix_budget(llm) == 74368
+    cache.kv_cache_size_tokens = None
+    assert prefix_budget(llm) == 72752
+    cache.num_gpu_blocks = 128
+    assert prefix_budget(llm) == 16
+    cache.num_gpu_blocks = 0
+    assert prefix_budget(llm) is None
+    cache.enable_prefix_caching = False
+    cache.num_gpu_blocks = 2048
+    assert prefix_budget(llm) is None
+
+
+def test_join_waves_keep_original_boundaries_and_handle_oversize():
+    q = fixture("FEV-7")
+    a = q.spec.info.joins[0].relations[0]
+    ids = list(q.docs[a])
+    ex = Executor(q, Profile(30, 1, 40), SimpleNamespace(prefix_budget=64), width=4)
+    assert list(ex.join_waves(a, ids)) == [ids[:2], ids[2:3], ids[3:4], ids[4:]]
+    assert not list(ex.join_waves(a, []))
+    ex.prefix_budget = 1000
+    assert list(ex.join_waves(a, ids)) == [ids[:4], ids[4:]]
+    with pytest.raises(ValueError):
+        Executor(q, Profile(30, 1, 40), SimpleNamespace(prefix_budget=0))
+
+
+@pytest.mark.parametrize("qid", ["CUAD-13", "FEV-7", "IMDB-9"])
+def test_bounded_join_preserves_support_and_matches_dispatch(qid):
+    q = fixture(qid)
+    many = len(q.spec.info.joins) > 1
+    names = ("cf", "matched_resume", "joint_resume") if many else ("cf", "matched", "joint")
+    outputs, traces = [], []
+    for name in names:
+        calls = []
+
+        def predict(op, keys, hints, phase, calls=calls):
+            calls.append((op.id, phase, tuple(keys)))
+            return [len(k) == 1 or k[0] == k[1] for k in keys]
+
+        predict.prefix_budget = 80
+        ex = Executor(q, Profile(30, 1, 40), predict, arm=ARMS[name], size=1)
+        r = ex.run()
+        outputs.append((r["support_sha256"], r["rows"]))
+        traces.append(calls)
+        assert r["rows"] == 5
+        assert len(ex.plans) >= 3
+        assert len({(op, k) for op, _, keys in calls for k in keys}) == sum(
+            len(keys) for _, _, keys in calls
+        )
+    assert len(set(outputs)) == 1
+    assert traces[1] == traces[2]

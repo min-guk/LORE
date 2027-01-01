@@ -85,10 +85,33 @@ def metadata(keys, hints, phase, submitted, seen, resumed):
         }
 
 
+def prefix_budget(llm):
+    """Read the initialized APC capacity, without changing scheduler limits."""
+    cfg = getattr(getattr(llm, "llm_engine", None), "vllm_config", None)
+    cache = getattr(cfg, "cache_config", None)
+    if not getattr(cache, "enable_prefix_caching", False):
+        return None
+    block = cache.block_size
+    tokens = getattr(cache, "kv_cache_size_tokens", None)
+    if not tokens:
+        tokens = (getattr(cache, "num_gpu_blocks", None) or 0) * block
+    if not tokens:
+        return None
+    # Reserve a scheduler step for suffix tokens, an incomplete prefix and
+    # a partial last block per sequence, and the engine's null page. This is
+    # an admission estimate, not a guarantee that a prefix will stay resident.
+    sched = cfg.scheduler_config
+    reserve = sched.max_num_batched_tokens + 2 * (block - 1) * sched.max_num_seqs + block
+    return max(block, (tokens - reserve) // block * block)
+
+
 class Inference:
     def __init__(self, llm, prompts, query, p, labels=None):
         self.llm, self.prompts, self.query, self.p, self.labels = llm, prompts, query, p, labels
         self.stats = Counter()
+        self.prefix_budget = prefix_budget(llm)
+        if self.prefix_budget is not None:
+            self.stats["prefix_budget"] = self.prefix_budget
         self.current = None
         self.resumed = set()
         self.events = []
