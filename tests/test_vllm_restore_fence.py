@@ -16,6 +16,7 @@ def test_vllm_decode_precedes_page_reuse_fence(monkeypatch, fused, cap, origin):
     import lore.vllm.connector as c
 
     steps = []
+    covered = []
     prior, released = object(), object()
 
     class Event:
@@ -51,6 +52,7 @@ def test_vllm_decode_precedes_page_reuse_fence(monkeypatch, fused, cap, origin):
     stored_length = 35 - origin if origin is not None else 16
     header = (c.kv_store.MAGIC, stored_length, 1, 1, 1, codec, ())
     pf = SimpleNamespace(
+        claim=covered.append,
         take_payload=lambda a: (payload, header, 64, (), (0, 1, SimpleNamespace(key="transfer"))),
         release=lambda handle, ev: steps.append("release"),
     )
@@ -60,18 +62,28 @@ def test_vllm_decode_precedes_page_reuse_fence(monkeypatch, fused, cap, origin):
                         lambda *args: steps.append("decode") or payload.view(torch.int16))
     monkeypatch.setattr(c, "_HUB", SimpleNamespace(
         layer_caches=[payload], heads=1, dim=1, payload_codecs={}, kv_strides=(0, 0, 0, 0), elem_bytes=2,
-        layer_ptrs=payload, anchor_pf={1: pf, 2: pf},
+        layer_ptrs=payload, anchor_pf={1: pf, 2: pf, 3: pf},
+        covered_prefix_segments=0,
         wait_s=0, copy_s=0, loaded_documents=0, loaded_tokens=0,
         loaded_bytes=0, dbg_decode_s=0, dbg_scatter_s=0,
     ))
-    meta = c.LOREConnectorMetadata(loads=[
-        (c._LoadSpec(a, 0, 16, torch.arange(16)) if origin is None
-         else c._LoadSpec(a, 16, 32, torch.arange(16), ((a, origin, 32),)))
-        for a in (1, 2)])
+
+    def load(a):
+        slots = torch.arange(16)
+        if origin is None:
+            return c._LoadSpec(a, 0, 16, slots)
+        # Exercise both a standalone delta and one with a fully cached parent.
+        parent = ((3, 0, 16),) if origin == 16 and a == 1 else ()
+        return c._LoadSpec(a, 16, 32, slots, parent + ((a, origin, 32),))
+
+    meta = c.LOREConnectorMetadata(loads=[load(1), load(2)])
     connector = object.__new__(c.LOREKVConnectorV1)
     connector._block_size = 16
     monkeypatch.setattr(connector, "_get_connector_metadata", lambda: meta)
     connector.start_load_kv(None)
+    assert covered == ([3] if origin == 16 else [])
+    assert c._HUB.covered_prefix_segments == len(covered)
+    assert c._HUB.loaded_documents == 2
     assert c._HUB.payload_codecs == {codec: 2}
     if fused and cap >= 128:
         assert steps == ["prior", "h2d", "decode", "h2d", "decode", "fence",
@@ -565,3 +577,29 @@ def test_slow_chain_demotion_counts_and_claims_each_once(monkeypatch):
     assert claims == [1, 2] and not conn._active_loads
     assert hub.fallback_documents == 1 and not hub.idle_fallback_documents
     assert hub.fallback_reasons == {"slow_read": 1}
+
+
+def test_partial_prefix_stats_do_not_change_whole_request_counts(tmp_path, monkeypatch):
+    import json
+
+    pytest.importorskip("vllm")
+    import lore.vllm.connector as c
+
+    stats = tmp_path / "stats.jsonl"
+    monkeypatch.setenv("LORE_KV_STATS", str(stats))
+    monkeypatch.setenv("QUAIL_KV_STATS", str(stats))
+    monkeypatch.setattr(c._ConnectorHub, "_refresh_hardware", lambda self: None)
+    hub = c._ConnectorHub()
+    assert hub.covered_prefix_segments == 0
+    hub.store_path = str(tmp_path)
+    hub.wave_plans = [{"planned_reads": 6}]
+    hub.loaded_documents = 1
+    hub.covered_prefix_segments = 2
+    hub.redundant_loads = 3
+    hub.flush_stats()
+    row = json.loads(stats.read_text())
+    assert row["covered_prefix_segments"] == 2
+    assert row["redundant_loads"] == 3
+    assert row["loaded_documents"] == 1
+    assert row["fallback_documents"] == 0
+    assert hub.covered_prefix_segments == 0
