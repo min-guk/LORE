@@ -759,3 +759,88 @@ def test_demand_direct_io_respects_slot_and_record_bounds(records, monkeypatch, 
     assert stats["bytes"] == stats[mode + "_bytes"] == store.loaded_bytes == len(raw)
     assert 0 <= stats["buffer_s"] + stats["io_s"] <= stats["seconds"]
     assert stats["private_buffer_s"] == (stats["buffer_s"] if staging == "private" else 0)
+
+
+@pytest.mark.parametrize("pieces,abort", [(1, False), (2, False), (4, False), (1, True)])
+def test_fragmented_gap_streams_only_logical_bytes_in_order(tmp_path, monkeypatch, pieces, abort):
+    t = pytest.importorskip("torch")
+    if not t.cuda.is_available():
+        pytest.skip("requires CUDA")
+    pytest.importorskip("nvidia.nvcomp")
+    for key, value in {
+        "PINNED_GB": "0.002", "UPLOAD_GB": "0", "REUSE_PARENTS": "1",
+        "READERS": "1", "DIRECT": "1", "POOL": "ranges", "SYNC_FREE": "1",
+        "RESTORE_STREAM": "1", "CODEC": "bf16e8",
+    }.items():
+        monkeypatch.setenv("LORE_KV_" + key, value)
+    monkeypatch.setattr(kv, "DIRECT_PIECE", 64 << 10)
+    n = 160
+    width = pieces * kv.DIRECT_PIECE
+    gen = t.Generator().manual_seed(6)
+    bits = t.randint(-32768, 32768, (2, 2, n, 8, 128), dtype=t.int16, generator=gen)
+    data, ext = kv.encode(t, bits.cuda().view(t.bfloat16), "bf16e8")
+    head = kv._HDR.pack(kv.MAGIC, n, 2, 8, 128, kv.CODECS["bf16e8"]) + kv._EXT.pack(*ext)
+    name = str(tmp_path / "parent.qkv")
+    size = Path(name).write_bytes(head.ljust(kv.HEADER_BYTES, b"\0") + bytes(data))
+    assert size > 2 * width
+    rows = t.randperm(n, generator=gen)
+    whole = t.full_like(bits, -7, device="cuda").view(t.bfloat16)
+    store = object.__new__(kv.KVStore)
+    store.torch, store.source = t, kv.LocalSource(tmp_path)
+    store.arena = SimpleNamespace(
+        k=whole[:, 0], kv_all=whole,
+        layer_kv=lambda i: (whole[i, 0], whole[i, 1]),
+        capacity_rows=lambda key: rows,
+        accounting=SimpleNamespace(borrowed_tokens=lambda key: 16),
+    )
+    store._geometry = lambda: (2, 8, 128)
+    store._pinned = None
+    store._restores, store.loaded_lengths = [], []
+    store.direct_read_stats = {}
+    store.loaded_documents = store.loaded_tokens = store.loaded_bytes = 0
+    store.prefetched_documents = 0
+    store.read_s = store.wait_s = store.copy_s = 0.0
+    pf = store.prefetcher = kv.Prefetcher(t, [(0, name)], store.source, parent_names={name})
+    try:
+        wait(pf, 0)
+        handle = pf.take_payload(0)[-1]
+        pf.release(handle, None)
+        with pf.cv:
+            pf._reap()
+            pf.pool.clear_parents()
+            pressure = pf.pool.take(pf.pool.capacity - (2 * width + (32 << 10)))
+            assert pressure is not None
+            spare = pf.pool.free_bytes()
+        offsets = []
+        read = store.source.read_range_into
+
+        def inspect(path, offset, length, view):
+            offsets.append((offset, length))
+            got = read(path, offset, length, view)
+            return got - int(abort and len(offsets) == 3)
+
+        monkeypatch.setattr(store.source, "read_range_into", inspect)
+        ids = list(range(n))
+        if abort:
+            with pytest.raises(IOError, match="Short KV range"):
+                store._load_record(name, 0, ids, 0, "prefix_gap")
+            assert not store.direct_read_stats and whole.view(t.int16).eq(-7).all()
+        else:
+            assert store._load_record(name, 0, ids, 0, "prefix_gap") == n
+            assert offsets == [
+                (i, min(size - i, width)) for i in range(0, size, width)
+            ]
+            out = whole.cpu().view(t.int16)[:, :, rows]
+            assert out[:, :, :16].eq(-7).all() and out[:, :, 16:].equal(bits[:, :, 16:])
+            stats = store.direct_read_stats["prefix_gap"]
+            assert stats["tiled_bytes"] == size
+            assert stats["tiled_reserved_bytes"] == 2 * width
+        t.cuda.synchronize()
+        with pf.cv:
+            pf._reap()
+            assert pf.pool.free_bytes() == spare and not pf.pool.parents
+            pf.pool.give(pressure)
+        assert store._pinned is None
+    finally:
+        pf.close()
+        store.source.close()
