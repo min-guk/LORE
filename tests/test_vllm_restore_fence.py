@@ -556,6 +556,37 @@ def test_wait_once_per_scheduler_step_and_admit_completed_sibling(monkeypatch):
     assert not claims and not hub.fallback_documents
 
 
+def test_slow_read_cannot_bypass_joint_cost_rejection(monkeypatch):
+    conn, _, hub, pf, claims = _partial_chain(monkeypatch)
+    import lore.vllm.connector as c
+
+    monkeypatch.setattr(c.kv_store, "fallback_enabled", lambda: True)
+    monkeypatch.setattr(c.kv_store, "suffix_coalescing", lambda *a: (0, False))
+    monkeypatch.setattr(c.kv_store, "incremental_prefill_seconds", lambda n, start: n - start)
+    conn._arrived_reqs = {}
+    conn._step_admitted = 0
+    conn._live_running_ids = set()
+    conn._req_load_segs = {"doc": ((1, 0, 16), (2, 16, 32))}
+    conn._req_priced_start = {"doc": 8}
+    hub.dbg_wait_ready_s = 0
+    pf.ready.clear()
+    pf.reading.add(1)
+    pf.slower_than_planned = lambda: True
+    pf.wait_ready = lambda *a, **kw: None
+    pf.fallback_choice = lambda *a: pytest.fail("bypassed rejection")
+    costs = []
+
+    def reject(**kwargs):
+        costs.append(kwargs["prefill_fn"](2))
+        return {"demote": []}
+
+    pf.rebalance_plan = reject
+    req = SimpleNamespace(request_id="doc")
+    assert conn.get_num_new_matched_tokens(req, 8) == (None, False)
+    assert costs == [24]
+    assert not claims and not hub.fallback_documents
+
+
 def test_slow_chain_demotion_counts_and_claims_each_once(monkeypatch):
     conn, _, hub, pf, claims = _partial_chain(monkeypatch)
     import lore.vllm.connector as c

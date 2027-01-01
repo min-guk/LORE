@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import heapq
 import math
+from collections import defaultdict, deque
 from dataclasses import dataclass
 
 from lore.core.types import lore_env
@@ -53,6 +54,18 @@ def upload_bytes(files, budget):
 
 
 @dataclass(frozen=True)
+class PendingRead:
+    """A previous vLLM wave still owns this read and its buffer reservation."""
+
+    size: int
+    unread: int
+    restore_s: float
+    uploaded: bool = False
+    lane: str | None = None
+    remaining_s: float | None = None
+
+
+@dataclass(frozen=True)
 class Window:
     engine: str
     pinned: int
@@ -68,6 +81,8 @@ class Window:
     tier_jobs: dict | None = None
     # Quail times from the landed copy. vLLM profiles include the transfer.
     landed: bool = False
+    pending: tuple[PendingRead, ...] = ()
+    local_readers: int = 0
 
     def __post_init__(self):
         if self.engine not in ("vllm", "quail"):
@@ -121,6 +136,25 @@ def read_order(indices, sizes, lengths, window):
     return result
 
 
+def _drive_order(order, window):
+    """Prefer a different NVMe device for the next reader, preserving order per disk."""
+    queues = defaultdict(deque)
+    for pos, i in enumerate(order):
+        queues[window.tier_jobs[i][0]].append((pos, i))
+    if len(queues) < 2:
+        return order
+    previous = next((job.lane for job in reversed(window.pending) if job.unread), None)
+    result = []
+    while queues:
+        # Drain the busiest eligible disk first to avoid leaving a serial tail.
+        lane = min(queues, key=lambda d: (d == previous, -len(queues[d]), queues[d][0][0]))
+        result.append(queues[lane].popleft()[1])
+        if not queues[lane]:
+            del queues[lane]
+        previous = lane
+    return result
+
+
 def quail_budget(chunk, room_bytes, rate, seconds_per_token, knee=1):
     """Keep Quail's next pass within the time until the readers run out of space."""
     if rate <= 0 or seconds_per_token <= 0 or chunk <= 0:
@@ -130,7 +164,7 @@ def quail_budget(chunk, room_bytes, rate, seconds_per_token, knee=1):
 
 
 def predict(order, sizes, restore, replay_s, replay_tokens, fixed, window):
-    """Estimate the finish time on an aggregate NVMe lane and a serial GPU.
+    """Estimate the finish time with measured storage lanes and a serial GPU.
 
     A file takes pinned space before a read can start. An asynchronous copy
     releases pinned bytes at DMA completion and retains device bytes through
@@ -140,6 +174,7 @@ def predict(order, sizes, restore, replay_s, replay_tokens, fixed, window):
     host, device = _Pool(window.pinned), _Pool(window.device)
     io = window.initial_io
     lanes = {}
+    readers = [io] * window.local_readers
     gaps = []
     frontier = io
     copy_end = idle = 0.0
@@ -162,7 +197,7 @@ def predict(order, sizes, restore, replay_s, replay_tokens, fixed, window):
         boundary = 0.0
     gpu = boundary
     staged = 0
-    if not order:
+    if not order and not window.pending:
         return {
             "makespan_s": max(io, work + fixed),
             "gpu_s": work + fixed,
@@ -174,14 +209,36 @@ def predict(order, sizes, restore, replay_s, replay_tokens, fixed, window):
             "chunk_tokens": chunk,
         }
     tail = work - boundary
-    for i in order:
-        n = aligned(sizes[i])
-        if window.tier_jobs:
-            lane, service = window.tier_jobs[i]
+    # Carry the persistent queue into every candidate, including zero new
+    # reads. A partially read file needs its full reservation, only its
+    # unread suffix needs bandwidth, and landed files need no second DMA.
+    pending_work = 0.0
+    for j in range(-len(window.pending), len(order)):
+        if j < 0:
+            job = window.pending[j]
+            size, cost = job.size, job.restore_s
+            lane, service = 0, job.unread / window.bandwidth
+            if job.remaining_s is not None:
+                lane, service = job.lane, job.remaining_s
+            if job.uploaded:
+                install = max(0.0, cost - size / window.h2d)
+                pending_work += install
+                gpu += install
+                device.hold(aligned(size), gpu)
+                continue
+            pending_work += cost
         else:
-            lane, service = 0, window.read_latency + sizes[i] / window.bandwidth
+            i = order[j]
+            size, cost = sizes[i], restore[i]
+            if window.tier_jobs:
+                lane, service = window.tier_jobs[i]
+            else:
+                lane, service = 0, window.read_latency + size / window.bandwidth
+        n = aligned(size)
         # Allocate in queue order even if different drives finish out of order.
         ready = max(frontier, lanes.get(lane, window.initial_io))
+        if readers and service:
+            ready = max(ready, readers[0])
         start = host.available(n, ready)
         if not math.isfinite(start):
             return None
@@ -191,12 +248,14 @@ def predict(order, sizes, restore, replay_s, replay_tokens, fixed, window):
             if len(gaps) < 32:
                 gaps.append((io, start))
         done = start + service
+        if readers and service:
+            heapq.heapreplace(readers, done)
         lanes[lane] = done
         io = max(done, io)
         # In-order installation is conservative when tiers finish out of order.
         device.expire(io)
-        dma = sizes[i] / window.h2d
-        install = restore[i] if window.landed else max(0.0, restore[i] - dma)
+        dma = size / window.h2d
+        install = cost if window.landed else max(0.0, cost - dma)
         if n <= device.free:
             copy_end = max(copy_end, io) + dma
             host.hold(n, copy_end)
@@ -211,9 +270,9 @@ def predict(order, sizes, restore, replay_s, replay_tokens, fixed, window):
             step = min(tail, work / steps if window.engine == "quail" else tail)
             gpu += step
             tail -= step
-    gpu_work = work + fixed + sum(restore[i] for i in order)
+    gpu_work = work + fixed + pending_work + sum(restore[i] for i in order)
     return {
-        "makespan_s": max(gpu + tail, gpu_work, io + fixed / len(order)),
+        "makespan_s": max(gpu + tail, gpu_work, io + fixed / (len(order) + len(window.pending))),
         "gpu_s": gpu_work,
         "io_s": io,
         "buffer_gap_s": idle,
@@ -296,15 +355,27 @@ def choose(
         else:
             order = read_order(selected, sizes, lengths, window)
         fresh = sorted(active - selected)
-        stats = predict(
-            order,
-            sizes,
-            restore,
-            sum(prefill[i] for i in fresh),
-            sum(max(0, lengths[i] - shared[i]) for i in fresh),
-            fixed,
-            window,
-        )
+        replay_s = sum(prefill[i] for i in fresh)
+        tokens = sum(max(0, lengths[i] - shared[i]) for i in fresh)
+        stats = predict(order, sizes, restore, replay_s, tokens, fixed, window)
+        if name == "all" and not tree and window.engine == "vllm":
+            # Include the control's unmodified order. Pairing large and small
+            # documents can help pinned space but also delay the final DMA.
+            control = sorted(selected, key=lambda i: (-lengths[i], i))
+            baseline = (stats if order == control else
+                        predict(control, sizes, restore, replay_s, tokens, fixed, window))
+            scores["all_original_order"] = baseline["makespan_s"] if baseline else None
+            if force_all or (baseline and (not stats or baseline["makespan_s"] <= stats["makespan_s"])):
+                order, stats = control, baseline
+        if not tree and window.schedule and window.local_readers > 1 and not force_all:
+            spread = _drive_order(order, window)
+            if spread != order:
+                trial = predict(spread, sizes, restore, replay_s, tokens, fixed, window)
+                if name == "all":
+                    scores["all_spread"] = trial["makespan_s"] if trial else None
+                if trial and (not stats or trial["makespan_s"] < stats["makespan_s"]):
+                    order, stats = spread, trial
+                    stats["drive_order"] = True
         if name != "prefix":
             scores[name] = stats["makespan_s"] if stats is not None else None
         if stats is None:
@@ -321,6 +392,8 @@ def choose(
         scores["calibrated"] = scores["all"]
     if not calibrated and not force_all:
         scores["none"] = scores["calibrated"]
+    if window.local_readers:
+        stats["read_devices"] = [window.tier_jobs[i][0] for i in order[:64]]
     stats.update(
         choice=name,
         candidates=len(seen),
@@ -329,6 +402,11 @@ def choose(
         pinned_bytes=window.pinned,
         upload_bytes=window.device,
         planned_reads=len(order),
+        local_readers=window.local_readers,
+        prior_reads=len(window.pending),
+        prior_unread_bytes=sum(job.unread for job in window.pending),
+        prior_uploaded_bytes=sum(job.size for job in window.pending if job.uploaded),
+        prefill_s=sum(prefill[i] for i in active.difference(order)),
         bandwidth_Bps=window.bandwidth,
         h2d_Bps=window.h2d,
     )

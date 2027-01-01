@@ -119,6 +119,94 @@ def read_profile(files):
     return {"GBps": size / statistics.median(seconds) / 1e9, "bytes": size, "seconds": seconds}
 
 
+def _device_rates(trace, devices):
+    """Per-device throughput over the union of concurrent reads on that device."""
+    from collections import defaultdict
+
+    windows = defaultdict(list)
+    for event in trace:
+        start = event["start_s"]
+        device = devices[event["queue_index"]]
+        windows[device].append((start, start + event["duration_s"], event["bytes"]))
+    result = {}
+    for device, spans in windows.items():
+        active = total = 0
+        last = min(spans)[0]
+        for start, end, size in sorted(spans):
+            active += max(0.0, end - max(start, last))
+            total += size
+            last = max(last, end)
+        if active > 0:
+            result[device] = total / active
+    return result
+
+
+def lore_read_profile(files):
+    """Profile complete compressed documents through the production host reader.
+
+    The planner adds DMA and buffer stalls separately. Drain every completed
+    slot immediately, charging only the union of active reader intervals.
+    """
+    import torch
+
+    from lore.core import kv_store
+    from lore.core.types import scoped_lore_env
+
+    # Include both large and small documents while bounding calibration I/O.
+    ordered = sorted(files, key=lambda path: -path.stat().st_size)
+    peak = ordered[0].stat().st_size
+    count = min(len(files), 64, max(1, (24 << 30) // peak))
+    sample = [ordered[i * (len(files) - 1) // max(1, count - 1)] for i in range(count)]
+    store = sample[0].parent
+    plan = [(i, str(path)) for i, path in enumerate(sample)]
+    total = sum(path.stat().st_size for path in sample)
+    devices = [str(path.stat().st_dev) for path in sample]
+    seconds, gaps, physical, rates = [], [], [], []
+    with scoped_lore_env({"LORE_KV_UPLOAD_GB": "0"}):
+        for _ in range(3):
+            for path in sample:
+                advise(path)
+            before = read_bytes(store)["process_read_bytes"]
+            with closing(kv_store.LocalSource(str(store))) as source, closing(
+                kv_store.Prefetcher(torch, plan, source, planned=count, persistent=True)
+            ) as reader:
+                pending = set(range(count))
+                while pending:
+                    ready = reader.wait_ready(pending, block=True)
+                    if not ready:
+                        raise RuntimeError("LORE storage probe ended before all documents arrived")
+                    for anchor in ready:
+                        slot = reader.take(anchor)[-1]
+                        reader.release(slot, None)
+                        pending.remove(anchor)
+                if reader.read_bytes != total or len(reader.read_intervals) != count:
+                    raise RuntimeError("Incomplete LORE storage calibration")
+                gap = reader.read_gap_seconds()
+                start = min(a for a, _ in reader.read_intervals)
+                end = max(b for _, b in reader.read_intervals)
+                seconds.append(end - start - gap)
+                gaps.append(gap)
+                readers = reader.num_readers
+                pinned = reader.pool.capacity
+                rates.append(_device_rates(reader.read_trace, devices))
+            physical.append(read_bytes(store)["process_read_bytes"] - before)
+    return {
+        "GBps": total / statistics.median(seconds) / 1e9,
+        "bytes": total,
+        "seconds": seconds,
+        "gap_s": gaps,
+        "physical_bytes": physical,
+        "documents": count,
+        "readers": readers,
+        "pinned_bytes": pinned,
+        "method": "lore_full_documents",
+        "device_Bps": {
+            dev: statistics.median(r[dev] for r in rates)
+            for dev in sorted(set(devices)) if all(dev in r for r in rates)
+        },
+    }
+
+
 def document_profile(files):
     """Measure a real partial-layer read on one drive with the connector's request layout."""
     import torch
@@ -242,7 +330,7 @@ def build_store(args, be, docs, prompts):
         size += meta["bytes"]
         advise(path, sync=True)
     kv_store.write_store_manifest(str(args.store))
-    rate = read_profile(files)
+    rate = lore_read_profile(files) if kv_store.codec() == "bf16e8" else read_profile(files)
     if kv_store.codec() == "bf16":
         rate["one_document"] = document_profile(files)
         if args.defer_cake:

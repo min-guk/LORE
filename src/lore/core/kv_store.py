@@ -999,6 +999,7 @@ def read_model(store):
     rate = 0.53e9
     has_disk_rate = False
     source = "default_local"
+    local_profile = {}
     ssd_prof = _find_ssd_profile_path(store)
     if ssd_prof:
         try:
@@ -1006,6 +1007,8 @@ def read_model(store):
                 sp = json.load(f)
             rate = float(sp.get("best_direct_GBps") or sp["GBps"]) * 1e9
             source = f"ssd_profile:{os.path.basename(ssd_prof)}"
+            if sp.get("method") == "lore_full_documents" and len(sp.get("device_Bps", {})) > 1:
+                local_profile = {"device_Bps": sp["device_Bps"], "readers": sp["readers"]}
             has_disk_rate = True
         except (OSError, ValueError, KeyError):
             pass
@@ -1044,6 +1047,7 @@ def read_model(store):
         connections=1,
         chunk=1 << 62,
         source=source,
+        **local_profile,
     )
 
 
@@ -8204,6 +8208,35 @@ def _staging_size(budget, sizes, persistent=False, source=None):
     return kv_overlap.upload_bytes(sizes, budget)
 
 
+def _persistent_pinned_floor(source):
+    """A one-request first wave should not size every later pair of reads."""
+    floor = host_pinned_ceiling()
+    largest = getattr(source, "staging_sizes", ())
+    if len(largest) < 2:
+        return floor
+    # Use the same RAM guard and allocation granularity as optimal_pinned_bytes.
+    unit = 64 << 20
+    pair = sum(kv_overlap.aligned(size) for size in largest[:2])
+    _, available = host_memory_info()
+    cap = int(0.30 * available) // unit * unit
+    return max(floor, min(cap, ((pair + unit - 1) // unit) * unit))
+
+
+def _profiled_drives(source, model, names):
+    """Use the physical target of each symlink only for calibrated local stores."""
+    rates = model.get("device_Bps")
+    if not rates or not names or not isinstance(source, LocalSource) or source.emulated:
+        return {}
+    jobs = {}
+    for i, name in names.items():
+        path = source._segments[name][0] if name in source._segments else name
+        device = str(os.stat(path).st_dev)
+        if device not in rates or rates[device] <= 0:
+            return {}
+        jobs[i] = (device, source.size(name) / rates[device])
+    return jobs
+
+
 def overlap_window(
     torch,
     engine,
@@ -8215,6 +8248,8 @@ def overlap_window(
     prefetcher=None,
     initial_io_s=0.0,
     tier_jobs=None,
+    pending_costs=None,
+    local_names=None,
 ):
     """Use allocated capacities when available, otherwise price the upcoming pool."""
     persistent = engine == "vllm"
@@ -8244,8 +8279,9 @@ def overlap_window(
                 upload_bytes=device,
             )
             if persistent:
-                pinned = max(pinned, host_pinned_ceiling())
+                pinned = max(pinned, _persistent_pinned_floor(source))
     bps = max(1.0, planned_bps(model))
+    drives = _profiled_drives(source, model, local_names) if persistent and not tier_jobs else {}
     return kv_overlap.Window(
         engine,
         pinned,
@@ -8257,7 +8293,11 @@ def overlap_window(
         float(model.get("file_alpha_s", 0.0)),
         kv_overlap.mode() == "auto",
         max(0.0, initial_io_s),
-        tier_jobs=tier_jobs,
+        tier_jobs=drives or tier_jobs,
+        local_readers=(getattr(prefetcher, "num_readers", model.get("readers", 2)) if drives else 0),
+        pending=(prefetcher.pending_reads(pending_costs, drives=bool(drives))
+                 if persistent and pending_costs and prefetcher is not None and not prefetcher.closed
+                 else ()),
         landed=engine == "quail" and not _env("QUAIL_KV_TDEC_US"),
     )
 
@@ -8772,7 +8812,6 @@ class Prefetcher:
         self._ssd_write_epoch = -1
         self._started = set()  # anchors already picked by a reader thread
         self._tier_recent = {}  # tier -> list[(t, bytes)] for per-tier Goodput
-        self._tier_bytes = {}  # tier -> total bytes reported
         self.read_s = 0.0
         self.slot_wait_s = 0.0  # reader time blocked on a free pinned slot
         self.closed = False
@@ -8817,6 +8856,7 @@ class Prefetcher:
         self.uploaded_documents = 0
         self.hbm_budget = {}
         self.read_intervals = []
+        self.read_trace = []
         self._uploading = 0
         sample_sizes = []
         for a, name in self.plan[:64]:
@@ -8854,7 +8894,7 @@ class Prefetcher:
             total_plan_bytes=total_plan_bytes,
             upload_bytes=self.upload_capacity,
             owner=self,
-            min_bytes=host_pinned_ceiling() if self.persistent else 0,
+            min_bytes=_persistent_pinned_floor(remote) if self.persistent else 0,
         )
         self.slots = self.pool.slots  # id -> tensor of a slot that holds a file
         # Only immutable, complete BF16 parent records qualify. These references
@@ -8874,6 +8914,11 @@ class Prefetcher:
         readers = _env("QUAIL_KV_READERS")
         num = int(readers) if readers is not None else self._default_readers()
         self.num_readers = num
+        # Local vLLM plans simulate ordered reservations. Concurrent readers
+        # must not keep stealing a freed span from an earlier, larger file.
+        self._ordered_slots = (self.persistent and isinstance(raw_source, LocalSource)
+                               and not raw_source.emulated and not self._parents)
+        self._reserving = False
         self._dual_queue = isinstance(raw_source, TieredSource)
         if self._dual_queue:
             c_cpu = max(2, cpu_core_budget())
@@ -9042,53 +9087,49 @@ class Prefetcher:
             tr.append((now, n))
             if len(tr) > 4096:
                 del tr[:2048]
-            self._tier_bytes[tier] = self._tier_bytes.get(tier, 0) + n
 
-    def observed_tier_bps(self, tier: str | None = None) -> float:
-        """Backpressure-excluded sliding-window Goodput (bytes/s) with warm-up blending.
-
-        Before `M_warm = 64 MiB` has arrived, smoothly blends with the offline
-        planned rate so cold-start TTFB noise never triggers spurious demotions.
-        """
-        cache = getattr(self.source, "cache", None)
-        m = (
-            ssd_model(writing_active=bool(cache and cache.writing_active()))
-            if tier == "ssd"
-            else self.model
-        )
-        prior = max(planned_bps(m), 1.0)
+    def _window_rate(self, model, tier=None, *, short=False):
+        """Sample under cv. The two horizons share a history, never a cursor."""
+        prior = max(planned_bps(model), 1.0)
         if self.slot_limited():
             return prior
         now = time.perf_counter()
+        start = getattr(self, "_wave_started", self.started)
         events = self._tier_recent.get(tier, []) if tier else self.recent
-        tot_seen = self._tier_bytes.get(tier, 0) if tier else self.read_bytes
-        chunk_s = min(m["chunk"], 64 << 20) / prior + m["alpha_s"]
-        last = (events[-1][0] if events else self.last_bytes_at) or self.started
+        last = max(start, (events[-1][0] if events else self.last_bytes_at) or start)
         io_active = (
             (bool(self.reading or self.inflight) and self.space_waiters == 0)
             if hasattr(self, "reading")
             else True
         )
-        if io_active and now - last > io_stall_seconds(m, prior):
-            return 1.0  # stalled
-        if tot_seen <= 0 or not events:
+        if io_active and now - last > io_stall_seconds(model, prior):
+            return 1.0
+        chunk_s = min(model["chunk"], 64 << 20) / prior + model["alpha_s"]
+        window = max(0.5, 6 * chunk_s) if short else max(1.0, 8 * chunk_s)
+        begin = max(start, now - window)
+        observed = sum(n for t, n in events if t > begin)
+        if not observed:
             return prior
-        window = max(0.5, 6 * chunk_s)
-        events[:] = [(t, n) for t, n in events if t >= now - window]
-        span = min(window, now - self.started)
-        begin = now - span
-        spans = self.blocked + (
-            [(self.blocked_since, now)] if self.blocked_since is not None else []
-        )
-        self.blocked = [(a, b) for a, b in self.blocked if b > begin]
-        held = sum(max(0.0, min(b, now) - max(a, begin)) for a, b in spans)
-        active_s = max(span - held, 1e-3)
-        obs = max(sum(n for _, n in events) / active_s, 1.0)
-        m_warm = 64 << 20
-        alpha_bytes = min(1.0, tot_seen / m_warm)
+        held = sum(max(0.0, min(b, now) - max(a, begin)) for a, b in self.blocked)
+        active_s = max(now - begin - held, 1e-3)
+        rate = max(observed / active_s, 1.0)
+        if not short:
+            return rate
+        alpha_bytes = min(1.0, observed / (64 << 20))
         alpha_time = min(1.0, max(0.0, active_s - 0.08) / 0.25)
         alpha = max(alpha_bytes, alpha_time)
-        return max(alpha * obs + (1.0 - alpha) * prior, 1.0)
+        return alpha * rate + (1.0 - alpha) * prior
+
+    def observed_tier_bps(self, tier: str | None = None) -> float:
+        """Short-window goodput excluding backpressure, with cold-start blending."""
+        cache = getattr(self.source, "cache", None)
+        model = (
+            ssd_model(writing_active=bool(cache and cache.writing_active()))
+            if tier == "ssd"
+            else self.model
+        )
+        with self.cv:
+            return self._window_rate(model, tier, short=True)
 
     def _effective_rate(self) -> float:
         """Live Goodput rate used by fallback/rebalancing (falls back to planned)."""
@@ -9104,14 +9145,15 @@ class Prefetcher:
         prefill_fn,
         encoder_fn=None,
         deadband_frac: float = 0.12,
+        trace=None,
     ) -> dict[str, list]:
         """Intra-query bidirectional hysteresis rebalancer (Phase 3).
 
         Compares remaining GPU time `W_rem` against live observed I/O time
         `I_rem = B_rem / B_hat(t)` with deadband `delta = max(0.12*W_rem, 2*h_pass)`:
           - Slowdown (`I_rem > W_rem + delta`): proactively demote lowest-ROI
-            unstarted (or <15% read & remaining > p_i) loads to recompute and
-            cancel their S3 requests.
+            unstarted (or <15% read & remaining > p_i) loads only when
+            the resulting GPU and I/O completion times both beat the old tail.
           - Headroom (`I_rem + delta < W_rem` and >50% pinned pool free):
             opportunistically promote highest-ROI pending recompute docs.
           - Dual-tier spillover (`SSD <-> S3`): reroute unstarted cached docs
@@ -9150,6 +9192,9 @@ class Prefetcher:
                         candidates_demote.append((roi, a, rem, p_s))
 
             i_rem = b_rem / max(rate_all, 1.0)
+            if trace is not None:
+                trace.update(observed_Bps=rate_all, remaining_io_s=i_rem,
+                             remaining_gpu_s=w_rem, candidates=len(candidates_demote))
 
             # 1. Slowdown -> Proactive Demotion (lowest ROI first)
             if i_rem > w_rem + delta and candidates_demote:
@@ -9158,9 +9203,17 @@ class Prefetcher:
                 for _roi, a, rem, p_s in candidates_demote:
                     if cur_i <= cur_w + 0.5 * delta:
                         break
-                    cur_i -= rem / max(rate_all, 1.0)
-                    cur_w += p_s
+                    # An idle GPU alone does not justify another full prefill.
+                    # Compare the two critical paths after each discrete move.
+                    next_i = max(0.0, cur_i - rem / max(rate_all, 1.0))
+                    next_w = cur_w + p_s
+                    gain = max(cur_i, cur_w) - max(next_i, next_w)
+                    if gain <= h_pass:
+                        continue
+                    cur_i, cur_w = next_i, next_w
                     demote.append(a)
+                if trace is not None:
+                    trace.update(demotions=len(demote), predicted_gain_s=i_rem - max(cur_i, cur_w))
 
             # 2. Headroom -> Opportunistic Promotion (highest ROI first, downside 0)
             elif (
@@ -9242,35 +9295,9 @@ class Prefetcher:
             self._on_bytes(name, n)
 
     def _read_rate(self):
-        """Bytes per second over a recent window; near zero once reads stop."""
-        now = time.perf_counter()
-        m = self.model
-        if self.slot_limited():
-            # the readers wait for the GPU side to take their files: the store is
-            # not what holds the reads back, so its rate is the planned one
-            return m["agg_Bps"]
-        chunk_s = min(m["chunk"], 64 << 20) / m["agg_Bps"] + m["alpha_s"]
-        last = self.last_bytes_at or self.started
-        io_active = (
-            (bool(self.reading or self.inflight) and self.space_waiters == 0)
-            if hasattr(self, "reading")
-            else True
-        )
-        if io_active and now - last > io_stall_seconds(m):
-            return 1.0  # stalled
-        if self.read_bytes == 0:
-            return m["agg_Bps"]
-        window = max(1.0, 8 * chunk_s)
-        self.recent = [(t, n) for t, n in self.recent if t >= now - window]
-        if not self.recent and not io_active:
-            return m["agg_Bps"]
-        span = min(window, now - self.started)
-        begin = now - span
-        spans = self.blocked + ([(self.blocked_since, now)]
-                                if self.blocked_since is not None else [])
-        self.blocked = [(a, b) for a, b in self.blocked if b > begin]
-        held = sum(max(0.0, min(b, now) - max(a, begin)) for a, b in spans)
-        return max(sum(n for _, n in self.recent) / max(span - held, 1e-3), 1.0)
+        """Long-window goodput used by the slow-read gate."""
+        with self.cv:
+            return self._window_rate(self.model)
 
     def _mean_file_bytes(self):
         """Mean size of the first planned files, or 0 when none has a size."""
@@ -9374,6 +9401,24 @@ class Prefetcher:
             if a in remaining and prefill(a) < remaining[a]:
                 return a
         return None
+
+    def pending_reads(self, costs, *, drives=False):
+        """Snapshot still-owned segments in prefetch order, without waiting on CUDA."""
+        with self.cv:
+            jobs = []
+            for a, name in self.plan:
+                if a not in costs or a in self.claimed:
+                    continue
+                size = self._bytes(a, name)
+                uploaded = a in self.uploaded
+                unread = (0 if uploaded or a in self.ready
+                          else max(0, size - self.progress.get(name, 0)))
+                disk = _profiled_drives(self.source, self.model, {a: name}) if drives else {}
+                lane, seconds = disk.get(a, (None, None))
+                if seconds is not None:
+                    seconds *= unread / max(size, 1)
+                jobs.append(kv_overlap.PendingRead(size, unread, costs[a], uploaded, lane, seconds))
+            return tuple(jobs)
 
     def unread(self):
         """The planned reads left: (seconds, unstarted anchor -> bytes, rate).
@@ -9505,6 +9550,8 @@ class Prefetcher:
                         and self.space_waiters < max(1, (self.num_readers + 1) // 2)
                     ):
                         self.blocked.append((self.blocked_since, now_end))
+                        if len(self.blocked) > 4096:
+                            del self.blocked[:2048]
                         self.blocked_since = None
 
     def _reap(self):
@@ -9718,6 +9765,9 @@ class Prefetcher:
                 while True:
                     if self.closed:
                         return
+                    if self._reserving:
+                        self.cv.wait()
+                        continue
                     picked = self._pick_next_locked(worker_tier)
                     if picked is not None:
                         idx, anchor, name = picked
@@ -9731,6 +9781,7 @@ class Prefetcher:
                         if idx < self.planned:
                             self.inflight.add(anchor)
                         self.reading.add(anchor)
+                        self._reserving = self._ordered_slots
                         break
                     if (
                         worker_tier == "s3"
@@ -9762,6 +9813,13 @@ class Prefetcher:
                     self.error = e
                     self.cv.notify_all()
                 return
+            finally:
+                if self._ordered_slots:
+                    # Let the next reader reserve while this file is in I/O.
+                    # Also advance on cancellation, shutdown and size errors.
+                    with self.cv:
+                        self._reserving = False
+                        self.cv.notify_all()
             with self.cv:
                 self.slot_wait_s += (
                     time.perf_counter() - w0
@@ -9991,6 +10049,11 @@ class Prefetcher:
                 self.reading.discard(anchor)
                 self.read_s += dt
                 self.read_intervals.append((t0, t0 + dt))
+                if self.persistent and len(self.read_trace) < 64:
+                    self.read_trace.append({
+                        "queue_index": self._order_index.get(anchor, idx), "bytes": size,
+                        "start_s": t0 - self.started, "duration_s": dt,
+                    })
                 self.last_ready_at = time.perf_counter()
                 if self.first_ready_s is None:
                     self.first_ready_s = self.last_ready_at - self.started
@@ -10282,9 +10345,7 @@ class Prefetcher:
                 return
             if not (self.reading or self.inflight):
                 now_ap = time.perf_counter()
-                prev_idle = self.last_bytes_at or self.started
-                if now_ap > prev_idle:
-                    self.blocked.append((prev_idle, now_ap))
+                # Exclude earlier waits from rate samples, retaining wait metrics.
                 self.last_bytes_at = now_ap
                 self._wave_started = now_ap
             raw_for_slab = (

@@ -226,6 +226,59 @@ def _measure_tdec_us_on_qkv(calib_dir: str) -> float | None:
         return None
 
 
+def _fit_prefill(xs_list, ys_list):
+    xs = np.asarray(xs_list, dtype=np.float64)
+    ys = np.asarray(ys_list, dtype=np.float64)
+    coeff, _, _, _ = np.linalg.lstsq(xs, ys, rcond=None)
+    if float(coeff[1]) < 1e-9:
+        a2_ms = 1e-9
+        d_toks = xs[:, 0]
+        a1_ms = max(
+            1e-4,
+            float(np.dot(d_toks, ys - a2_ms * xs[:, 1])) / max(1.0, float(np.dot(d_toks, d_toks))),
+        )
+    elif float(coeff[0]) < 1e-4:
+        a1_ms = 1e-4
+        d_sqs = xs[:, 1]
+        a2_ms = max(
+            1e-9,
+            float(np.dot(d_sqs, ys - a1_ms * xs[:, 0])) / max(1.0, float(np.dot(d_sqs, d_sqs))),
+        )
+    else:
+        a1_ms = float(coeff[0])
+        a2_ms = float(coeff[1])
+    return a1_ms, a2_ms
+
+
+def _long_text_prefill(backend, max_model_len):
+    """Direct, single-request prefill timings across vLLM chunk boundaries."""
+    from vllm import SamplingParams
+
+    targets = [n for n in (512, 8192, 16384, 20480, 24576) if n < max_model_len]
+    if len(targets) < 2:
+        return []
+    params = SamplingParams(temperature=0, max_tokens=1, detokenize=False)
+    rng = np.random.default_rng(42)
+    upper = min(32000, backend.tokenizer.vocab_size)
+    samples = {n: [] for n in targets}
+    for order in (targets, targets[::-1], targets):
+        for n in order:
+            # Distinct prefixes even when the backend cannot reset its APC.
+            ids = rng.integers(0, upper, size=n).tolist()
+            backend.reset_query_state()
+            start = time.perf_counter()
+            (out,) = backend.llm.generate([{"prompt_token_ids": ids}], params, use_tqdm=False)
+            elapsed_ms = (time.perf_counter() - start) * 1e3
+            if len(out.prompt_token_ids) != n or getattr(out, "num_cached_tokens", 0):
+                raise RuntimeError("long prefill sample was truncated or reused a cached prefix")
+            samples[n].append(elapsed_ms)
+    return [
+        {"tokens": n, "samples_ms": times, "median_ms": float(np.median(times)),
+         "held_out": n == 20480}
+        for n, times in samples.items()
+    ]
+
+
 def calibrate_multimodal_profile(
     model_name: str,
     output_env_json: str,
@@ -371,6 +424,9 @@ def calibrate_multimodal_profile(
     rec_txt = [_time_rec(b) for b in txt_batches]
     rec_img = [_time_rec(b) for b in img_batches]
     rec_aud = [_time_rec(b) for b in aud_batches]
+    long_prefill = (
+        _long_text_prefill(be_rec, max_model_len) if benchmark_flash and not has_vision else []
+    )
     be_rec.close()
 
     # Phase 2: Materialize all calibration docs into fast `/dev/shm` tmpfs.
@@ -500,26 +556,17 @@ def calibrate_multimodal_profile(
         xs_list.append([d_tok, d_sq])
         ys_list.append(gpu_prefill_diff)
 
-    xs = np.asarray(xs_list, dtype=np.float64)
-    ys = np.asarray(ys_list, dtype=np.float64)
-    coeff, _, _, _ = np.linalg.lstsq(xs, ys, rcond=None)
-    if float(coeff[1]) < 1e-9:
-        a2_ms = 1e-9
-        d_toks = xs[:, 0]
-        a1_ms = max(
-            1e-4,
-            float(np.dot(d_toks, ys - a2_ms * xs[:, 1])) / max(1.0, float(np.dot(d_toks, d_toks))),
-        )
-    elif float(coeff[0]) < 1e-4:
-        a1_ms = 1e-4
-        d_sqs = xs[:, 1]
-        a2_ms = max(
-            1e-9,
-            float(np.dot(d_sqs, ys - a1_ms * xs[:, 0])) / max(1.0, float(np.dot(d_sqs, d_sqs))),
-        )
-    else:
-        a1_ms = float(coeff[0])
-        a2_ms = float(coeff[1])
+    if long_prefill:
+        # A common short baseline removes launch and single-token decode cost.
+        # Keep one unseen length to check extrapolation and the new fit.
+        base = long_prefill[0]
+        for point in long_prefill[1:]:
+            if point["held_out"]:
+                continue
+            n, ref = point["tokens"], base["tokens"]
+            xs_list.append([n - ref, n * n - ref * ref])
+            ys_list.append(point["median_ms"] - base["median_ms"])
+    a1_ms, a2_ms = _fit_prefill(xs_list, ys_list)
 
     # 2. Separate one-time wave startup (`QUAIL_KV_WAVE_SETUP_MS`) from true
     #    marginal per-document restore overhead (`QUAIL_KV_RESTORE_OVERHEAD_US`)
@@ -589,6 +636,11 @@ def calibrate_multimodal_profile(
         "QUAIL_KV_AUD_BASE_MS": round(aud_base_ms, 4),
         "QUAIL_KV_AUD_TOK_MS": round(aud_tok_ms, 6),
     }
+    if long_prefill:
+        profile["long_prefill"] = {
+            "points": long_prefill,
+            "short_fit_ms": _fit_prefill(xs_list[:len(txt_batches)], ys_list[:len(txt_batches)]),
+        }
     os.makedirs(os.path.dirname(os.path.abspath(output_env_json)), exist_ok=True)
     with open(output_env_json, "w") as f:
         json.dump(profile, f, indent=2)

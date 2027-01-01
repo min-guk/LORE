@@ -583,6 +583,8 @@ class _ConnectorHub:
                     upload_bytes=getattr(pf, "upload_capacity", 0),
                     budget=getattr(pf, "hbm_budget", {}),
                     gap_s=getattr(pf, "read_gap_seconds", lambda: 0.0)(),
+                    ordered_reservations=getattr(pf, "_ordered_slots", False),
+                    read_trace=sorted(getattr(pf, "read_trace", ()), key=lambda t: t["start_s"]),
                 )
             )
             for key, count in getattr(pf, "parent_reuse", {}).items():
@@ -1179,6 +1181,25 @@ _HUB = _ConnectorHub()
 _IDLE_POLL_S = 0.005
 
 
+def _running_prefill_s(output, prefix_end):
+    """Price only uncomputed prefixes, starting before the just-scheduled step."""
+    cached = output.scheduled_cached_reqs
+    starts = dict(zip(cached.req_ids, cached.num_computed_tokens, strict=True))
+    starts.update((r.req_id, r.num_computed_tokens) for r in output.scheduled_new_reqs)
+    return sum(
+        kv_store.incremental_prefill_seconds(prefix_end[rid], int(start))
+        for rid, start in starts.items()
+        if rid in output.num_scheduled_tokens and rid in prefix_end and start < prefix_end[rid]
+    )
+
+
+def _record_rebalance(reason, decision):
+    if decision and getattr(_HUB, "wave_plans", None):
+        trace = _HUB.wave_plans[-1].setdefault("rebalance", [])
+        if len(trace) < 16 or decision.get("demotions"):
+            trace.append({"reason": reason, **decision})
+
+
 def _record_fallback(reason, count=1):
     """Count abandoned load requests once, irrespective of segment count."""
     if count:
@@ -1757,25 +1778,21 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                 def _pref_fn(anc: int) -> float:
                     r_id_a = self._active_loads.get(anc, "")
                     tok_a = self._decided.get(r_id_a, ("", 0, aligned_tokens))[2]
-                    return float(kv_store.prefill_seconds(tok_a))
+                    start = self._req_priced_start.get(r_id_a, 0)
+                    return kv_store.incremental_prefill_seconds(tok_a, start)
 
+                decision = {}
                 reb = pf.rebalance_plan(
                     remaining_gpu_s=new_wave_ovh_s,
                     withheld=set(unready_q),
                     pending_recompute=(),
-                    prefill_fn=_pref_fn,
+                    prefill_fn=_pref_fn, trace=decision,
                     encoder_fn=lambda anc: float(self._req_enc_s.get(anc, 0.0)),
                 )
                 demoted = reb.get("demote") or []
-                if not demoted:
-                    pick = pf.fallback_choice(
-                        unready_q,
-                        lambda anc: _pref_fn(anc)
-                        + self._req_enc_s.get(anc, 0.0)
-                        + new_wave_ovh_s,
-                    )
-                    if pick is not None:
-                        demoted = [pick]
+                # Do not bypass the cost and in-flight guards with a second
+                # single-document fallback when the joint plan rejects a move.
+                _record_rebalance("slow_read", decision)
                 if demoted:
                     demoted_this = False
                     for d_anc in demoted:
@@ -2153,6 +2170,7 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                         and not warmup
                         and model.get("agg_Bps", 0) > 0
                     ):
+                        snapshot = time.perf_counter()
                         win = kv_store.overlap_window(
                             torch,
                             "vllm",
@@ -2161,6 +2179,13 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                             getattr(self, "_chunk_tokens", 8192),
                             source=_HUB.source,
                             prefetcher=_HUB.prefetcher,
+                            local_names={i: primaries[i][1] for i in sizes},
+                            pending_costs={
+                                a: launch_overhead_s + (end - start) * t_dec_s
+                                for rid in set(self._active_loads.values())
+                                for a, start, end in self._req_load_segs.get(rid, ())
+                                if a in self._active_loads
+                            },
                             tier_jobs=kv_store.overlap_tiers(sizes, tiers, models, assignment),
                         )
                         ordered, detail = kv_overlap.choose(
@@ -2174,6 +2199,10 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                             parents=parents,
                             shared=[p[5] for p in primaries],
                             force_all=kv_overlap.mode() == "all",
+                        )
+                        detail["snapshot_s"] = snapshot
+                        detail["elapsed_gap_s"] = (
+                            _HUB.prefetcher.read_gap_seconds() if _HUB.prefetcher is not None else 0.0
                         )
                         if win.schedule and not any(p is not None for p in parents):
                             buffer_order = ordered
@@ -2279,7 +2308,8 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
             lambda i: primaries[i][1], shared=bool(explicit_parent),
         )
 
-        if buffer_order is not None and set(buffer_order) == set(ordered_tops):
+        if (buffer_order is not None and set(buffer_order) == set(ordered_tops)
+                and buffer_order != ordered_tops):
             ordered_tops = buffer_order
             if _HUB.wave_plans:
                 _HUB.wave_plans[-1]["overlap_read_order"] = list(ordered_tops)
@@ -2365,7 +2395,7 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                 if _HUB.wave_plans:
                     _HUB.wave_plans[-1]["eoq_pass_cap"] = self._pass_cap
 
-    def _demote_pending(self, pf, scheduled) -> None:
+    def _demote_pending(self, pf, scheduled, running_s=0.0) -> None:
         """Reprice pending, independently owned loads before vLLM allocates blocks."""
         protected = set(self._req_prereq.values()) | set(self._alloc_loads)
         costs = {}
@@ -2383,14 +2413,17 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
             costs[anchor] = kv_store.incremental_prefill_seconds(end, priced_start)
         if not costs:
             return
-        remaining = sum(kv_store.prefill_seconds(row[1]) + row[2]
-                        for row in self._promotable.values())
+        remaining = running_s + sum(
+            kv_store.prefill_seconds(row[1]) + row[2] for row in self._promotable.values()
+        )
         remaining += sum(kv_store.restore_overhead_s() + kv_store.decode_us() * 1e-6
                          * self._req_load_segs[self._active_loads[a]][0][2] for a in costs)
+        decision = {}
         plan = pf.rebalance_plan(
-            remaining_gpu_s=remaining, withheld=set(costs), pending_recompute=(),
+            remaining_gpu_s=remaining, withheld=set(costs), pending_recompute=(), trace=decision,
             prefill_fn=costs.__getitem__, encoder_fn=lambda a: self._req_enc_s.get(a, 0.0),
         )
+        _record_rebalance("early_demote", decision)
         for a in plan["demote"]:
             if a not in costs or a in pf.ready or a in pf.uploaded:
                 continue
@@ -2406,21 +2439,28 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                 trace = _HUB.wave_plans[-1]
                 trace["early_demotions"] = trace.get("early_demotions", 0) + 1
 
-    def _promote_pending(self, scheduled) -> None:
+    def _promote_pending(self, scheduler_output) -> None:
+        scheduled = set(scheduler_output.num_scheduled_tokens) | set(scheduler_output.finished_req_ids)
         pending = self._promotable
         for rid in scheduled:
             pending.pop(rid, None)
         now = time.perf_counter()
         pf = _HUB.prefetcher
         if (now < getattr(self, "_next_rebalance", 0.0) or pf is None or pf.closed
-                or now - pf.started < 0.5 or kv_store.fallback_mode() != 1):
+                or now - getattr(pf, "_wave_started", pf.started) < 0.5
+                or kv_store.fallback_mode() != 1):
             return
         self._next_rebalance = now + 0.25
         _, _, slow, fast = kv_store.rebalance_rates(
             pf, withheld=self._active_loads, pending=pending
         )
+        if not (slow or fast):
+            return
+        # This hook runs *before* the scheduled GPU step. Scheduled requests
+        # have left the waiting pool, but their prefill chunks are still due.
+        running_s = _running_prefill_s(scheduler_output, self._recompute_prefix_end)
         if slow:
-            self._demote_pending(pf, scheduled)
+            self._demote_pending(pf, scheduled, running_s)
         if not fast or not pending:
             return
         used = set(self._hbm_resident_stores)
@@ -2437,7 +2477,7 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
             return
         costs = {a: kv_store.prefill_seconds(row[2]) for a, row in choices.items()}
         result = pf.rebalance_plan(
-            remaining_gpu_s=sum(costs[a] + row[3] for a, row in choices.items()),
+            remaining_gpu_s=running_s + sum(costs[a] + row[3] for a, row in choices.items()),
             withheld=set(), pending_recompute=[(a, row[1]) for a, row in choices.items()],
             prefill_fn=costs.__getitem__, encoder_fn=lambda a: choices[a][3],
         )
@@ -2525,10 +2565,17 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         # Reconstruct exact running request set so preempted requests never linger
         # as ghost IDs in _live_running_ids.
         scheduled_now = set(scheduler_output.num_scheduled_tokens.keys())
+        if scheduled_now and getattr(_HUB, "wave_plans", None):
+            wave = _HUB.wave_plans[-1]
+            steps = wave.setdefault("scheduled_steps", [])
+            if len(steps) < 32:
+                steps.append({"tokens": sum(scheduler_output.num_scheduled_tokens.values()),
+                              "requests": len(scheduled_now),
+                              "restores": len(self._alloc_loads)})
         self._live_running_ids = scheduled_now - set(scheduler_output.finished_req_ids)
         if (self.connector_mode == "lore" and (self._promotable or self._active_loads)
                 and lore_env("QUAIL_KV_NAIVE_OVERLAP", "0") != "1"):
-            self._promote_pending(scheduled_now | set(scheduler_output.finished_req_ids))
+            self._promote_pending(scheduler_output)
         if scheduled_now:
             self._consecutive_empty_steps = 0
             self._idle_read_progress = None

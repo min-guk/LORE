@@ -27,6 +27,28 @@ def hash_fields(query):
     return HASHES
 
 
+def forecast(plans):
+    """Latest conditional forecast, with elapsed time counted exactly once."""
+    if not plans:
+        return None, None, None
+    if all("snapshot_s" in plan for plan in plans):
+        last = plans[-1]
+        elapsed = last["snapshot_s"] - plans[0]["snapshot_s"]
+        all_s = last["scores_s"]["all"]
+        return (
+            elapsed + last["makespan_s"],
+            elapsed + all_s if all_s is not None else None,
+            last["elapsed_gap_s"] + last["buffer_gap_s"],
+        )
+    # Quail and historical traces recorded disjoint per-wave budgets.
+    return (
+        sum(p["makespan_s"] for p in plans),
+        sum(p["scores_s"]["all"] for p in plans)
+        if all(p["scores_s"]["all"] is not None for p in plans) else None,
+        sum(p["buffer_gap_s"] for p in plans),
+    )
+
+
 def decode(engine, trial, reference, profile_hash):
     mode = trial["overlap_mode"]
     epoch = trial["overlap_round"]
@@ -67,7 +89,7 @@ def decode(engine, trial, reference, profile_hash):
     io = trial["io"]
     actual = io["process_read_bytes"]
     node = sum(v for k, v in io.items() if ":" in k)
-    pred = sum(p["buffer_gap_s"] for p in plans) if plans else None
+    prediction, all_prediction, pred = forecast(plans)
     return {
         "engine": engine,
         "round": epoch,
@@ -90,7 +112,7 @@ def decode(engine, trial, reference, profile_hash):
         "plan_waves": len(waves),
         "pred_gap_s": pred,
         "abs_gap_error_s": abs(pred - gaps) if plans else None,
-        "pred_s": sum(p["makespan_s"] for p in plans) if plans else None,
+        "pred_s": prediction,
         "order_changes_enabled": int(
             any(w.get("overlap_read_order") for w in waves) or bool(kv.get("overlap_read_order"))
         ),
@@ -98,9 +120,7 @@ def decode(engine, trial, reference, profile_hash):
         "fallback": kv.get("fallback_documents", 0),
         "choices": "+".join(p["choice"] for p in plans),
         "planned": sum(p["planned_reads"] for p in plans) if plans else None,
-        "score_all_s": sum(p["scores_s"]["all"] for p in plans)
-        if plans and all(p["scores_s"]["all"] is not None for p in plans)
-        else None,
+        "score_all_s": all_prediction,
         "all_evaluated": int(bool(plans) and all("all" in p["scores_s"] for p in plans)),
         **{k: trial[k] for k in fields},
         "matches_reference": int(all(trial[k] == reference[k] for k in fields)),
