@@ -761,8 +761,8 @@ def test_demand_direct_io_respects_slot_and_record_bounds(records, monkeypatch, 
     assert stats["private_buffer_s"] == (stats["buffer_s"] if staging == "private" else 0)
 
 
-@pytest.mark.parametrize("abort", [False, True])
-def test_fragmented_gap_streams_only_logical_bytes_in_order(tmp_path, monkeypatch, abort):
+@pytest.mark.parametrize("pieces,abort", [(1, False), (2, False), (4, False), (1, True)])
+def test_fragmented_gap_streams_only_logical_bytes_in_order(tmp_path, monkeypatch, pieces, abort):
     t = pytest.importorskip("torch")
     if not t.cuda.is_available():
         pytest.skip("requires CUDA")
@@ -774,14 +774,15 @@ def test_fragmented_gap_streams_only_logical_bytes_in_order(tmp_path, monkeypatc
     }.items():
         monkeypatch.setenv("LORE_KV_" + key, value)
     monkeypatch.setattr(kv, "DIRECT_PIECE", 64 << 10)
-    n = 128
+    n = 160
+    width = pieces * kv.DIRECT_PIECE
     gen = t.Generator().manual_seed(6)
     bits = t.randint(-32768, 32768, (2, 2, n, 8, 128), dtype=t.int16, generator=gen)
     data, ext = kv.encode(t, bits.cuda().view(t.bfloat16), "bf16e8")
     head = kv._HDR.pack(kv.MAGIC, n, 2, 8, 128, kv.CODECS["bf16e8"]) + kv._EXT.pack(*ext)
     name = str(tmp_path / "parent.qkv")
     size = Path(name).write_bytes(head.ljust(kv.HEADER_BYTES, b"\0") + bytes(data))
-    assert size > 4 * kv.DIRECT_PIECE
+    assert size > 2 * width
     rows = t.randperm(n, generator=gen)
     whole = t.full_like(bits, -7, device="cuda").view(t.bfloat16)
     store = object.__new__(kv.KVStore)
@@ -807,7 +808,7 @@ def test_fragmented_gap_streams_only_logical_bytes_in_order(tmp_path, monkeypatc
         with pf.cv:
             pf._reap()
             pf.pool.clear_parents()
-            pressure = pf.pool.take(pf.pool.capacity - (160 << 10))
+            pressure = pf.pool.take(pf.pool.capacity - (2 * width + (32 << 10)))
             assert pressure is not None
             spare = pf.pool.free_bytes()
         offsets = []
@@ -827,11 +828,13 @@ def test_fragmented_gap_streams_only_logical_bytes_in_order(tmp_path, monkeypatc
         else:
             assert store._load_record(name, 0, ids, 0, "prefix_gap") == n
             assert offsets == [
-                (i, min(size - i, kv.DIRECT_PIECE)) for i in range(0, size, kv.DIRECT_PIECE)
+                (i, min(size - i, width)) for i in range(0, size, width)
             ]
             out = whole.cpu().view(t.int16)[:, :, rows]
             assert out[:, :, :16].eq(-7).all() and out[:, :, 16:].equal(bits[:, :, 16:])
-            assert store.direct_read_stats["prefix_gap"]["tiled_bytes"] == size
+            stats = store.direct_read_stats["prefix_gap"]
+            assert stats["tiled_bytes"] == size
+            assert stats["tiled_reserved_bytes"] == 2 * width
         t.cuda.synchronize()
         with pf.cv:
             pf._reap()

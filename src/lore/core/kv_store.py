@@ -9563,12 +9563,19 @@ class Prefetcher:
             return self.pool.take(size, protect_pending=True)
 
     def try_gap_tiles(self, name, size):
-        """Borrow two I/O pieces from free space only. Never index partial records."""
+        """Borrow two aligned tiles without reclaiming even one retained parent."""
         with self.cv:
-            if (self.closed or name not in self._bf16e8_parents or not self.pool.ranges
-                    or size <= 2 * DIRECT_PIECE):
+            if self.closed or name not in self._bf16e8_parents or not self.pool.ranges:
                 return None
-            return self.pool._allocate(2 * DIRECT_PIECE)
+            # Amortize range setup, but cap the reservation at 128 MiB. Keep
+            # smaller holes useful when a large document no longer fits.
+            for pieces in (4, 2, 1):
+                needed = 2 * pieces * DIRECT_PIECE
+                if needed < size:
+                    slot = self.pool._allocate(needed)
+                    if slot is not None:
+                        return slot
+            return None
 
     def finish_parent_slot(self, name, slot, hdr, n, event):
         """Publish only successful full reads. The DMA still owns the original handle."""
@@ -14558,20 +14565,23 @@ class KVStore:
         """
         t, pf = self.torch, self.prefetcher
         dev = self.arena.k[0].device
-        io_s = direct_bytes = 0
+        io_s = direct_bytes = fence_s = 0
         try:
-            tiles = pf.slots[slot].split(DIRECT_PIECE)
+            width = pf.slots[slot].numel() // 2
+            tiles = pf.slots[slot].split(width)
             fences = [t.cuda.Event(), t.cuda.Event()]
             stream = self._restore_stream()
             previous = prior_compute_event(t, stream)
             with t.cuda.stream(stream):
                 payload = t.empty(size - HEADER_BYTES, dtype=t.uint8, device=dev)
                 buffer_s = time.perf_counter() - t0
-                for i, offset in enumerate(range(0, size, DIRECT_PIECE)):
+                for i, offset in enumerate(range(0, size, width)):
                     buf, fence = tiles[i % 2], fences[i % 2]
                     if i >= 2:
+                        waiting = time.perf_counter()
                         fence.synchronize()
-                    length = min(DIRECT_PIECE, size - offset)
+                        fence_s += time.perf_counter() - waiting
+                    length = min(width, size - offset)
                     began = time.perf_counter()
                     got = self.source.read_range_into(name, offset, length, memoryview(buf.numpy()))
                     io_s += time.perf_counter() - began
@@ -14603,9 +14613,12 @@ class KVStore:
         pf.release(slot, fence)
         self._record_direct_read("prefix_gap", size, received - t0)
         stats = self.direct_read_stats["prefix_gap"]
-        mode = "o_direct" if direct_bytes == size else "buffered" if not direct_bytes else "mixed"
+        mode = "o_direct" if direct_bytes == size else "buffered"
+        if 0 < direct_bytes < size:
+            mode = "mixed"
         for field, value in (
             ("tiled_records", 1), ("tiled_bytes", size), ("tiled_ranges", i + 1),
+            ("tiled_fence_s", fence_s), ("tiled_reserved_bytes", 2 * width),
             (mode + "_records", 1), ("o_direct_bytes", direct_bytes),
             ("buffered_bytes", size - direct_bytes), ("io_s", io_s), ("buffer_s", buffer_s),
         ):
@@ -14637,12 +14650,12 @@ class KVStore:
         )
         dev = self.arena.k[0].device
         gpu = dev.type == "cuda" and _cuda_ready(self.torch)
+        if (slot is None and reason == "prefix_gap" and gpu and direct and sync_free()
+                and hasattr(pf, "try_gap_tiles")):
+            tiles = pf.try_gap_tiles(name, expected)
+            if tiles is not None:
+                return self._load_tiled_gap(name, key, prefix_ids, start, tiles, expected, t0)
         try:
-            if (slot is None and reason == "prefix_gap" and gpu and direct and sync_free()
-                    and hasattr(pf, "try_gap_tiles")):
-                tiles = pf.try_gap_tiles(name, expected)
-                if tiles is not None:
-                    return self._load_tiled_gap(name, key, prefix_ids, start, tiles, expected, t0)
             # Give the device room for the last aligned sector, just like
             # prefetch. Never extend a view beyond the reserved pool slot.
             if direct:
