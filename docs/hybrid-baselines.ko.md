@@ -114,15 +114,13 @@ for mode in load_all recompute lore; do
     python -m benchmarks.probe_sembench_batch --mode "$mode" --model "$OMNI" \
         --data "$SEM_DATA" --out "$RUN/single/ecomm_prefill" --store "$SSD3/ecomm" || exit 1
 done
-python -m benchmarks.probe_sembench_batch --mode lore --burst-pairs 4 --model "$OMNI" \
-    --data "$SEM_DATA" --out "$RUN/single/ecomm_prefill" --store "$SSD3/ecomm"
 python -m benchmarks.summarize_hybrid "$RUN/single" --out "$RUN/single"
 ```
 
-`batch_probe`는 판정이 바뀐 상품과 점수 차이가 작은 상품을 뽑는다. 단독 실행을 처음과 끝에 반복하고, 같은 상품을 다른 상품들과 묶거나 입력 순서를 바꾼다. `load_all`은 읽을 수 있는 접두사를 전부 복원한다. `recompute`는 외부 KV 없이, `lore`는 원래 정책으로 실행한다. 대상 상품의 입력 토큰 해시가 달라지면 중단한다. `batch`는 제출 건수이고 `steps`는 대상 상품이 들어간 각 스텝의 요청 수, 전체 토큰 수, 대상 토큰 수다. 같은 조건에서 배치 영향만 보려면 복원한 토큰 수와 입력이 동일한 사례끼리 비교한다. 진단 결과는 성능 합계에서 제외한다.
+`batch_probe`는 판정이 바뀐 상품과 점수 차이가 작은 상품을 뽑는다. 단독 실행을 처음과 끝에 반복하고, 같은 상품을 다른 상품들과 묶거나 입력 순서를 바꾼다. `load_all`은 읽을 수 있는 접두사를 전부 복원한다. `recompute`는 외부 KV 없이, `lore`는 기본 비용 계획으로 실행한다. 대상 상품의 입력 토큰 해시가 달라지면 중단한다. `batch`는 제출 건수이고 `steps`는 대상 상품이 들어간 각 스텝의 요청 수, 전체 토큰 수, 대상 토큰 수다. 같은 조건에서 배치 영향만 보려면 복원한 토큰 수와 입력이 동일한 사례끼리 비교한다. 진단 결과는 성능 합계에서 제외한다.
 
 - `apc-상품번호-N`은 기본 vLLM에서 문서 N개의 접두사를 GPU에 먼저 계산한 뒤, 선택한 상품 하나만 평가한다. 외부 저장소는 연결하지 않는다. 접두사를 재사용하지 않는 `single` 및 `repeat`와 비교한다.
-- `trailing-32`와 `burst-32`는 상품 32개와 순서를 유지한다. 후자는 입력 전처리 후 요청을 모아서 엔진에 전달한다. `--burst-pairs 4`는 두 제출 방식을 네 쌍 실행하며 각 쌍에서 먼저 실행하는 방식을 교대로 바꾼다. 그룹 변경만으로 스케줄러가 특정 배치를 구성하도록 강제할 수 없으므로 실제 `steps`를 비교한다.
+- `trailing-32`는 대상 상품이 32개 묶음의 뒤쪽에 오도록 정렬한다. 요청은 vLLM의 공개 `generate` API로 제출한다. 실제 실행 배치는 스케줄러가 결정하므로 `steps`를 비교한다.
 - `batch_probe.csv`에 상품별 판정, 로그 확률 차이, 각 스텝에 스케줄된 요청 수와 토큰 수가 남는다. 쿼리 결과의 `added_ids`와 `removed_ids`는 기준 실행과 비교한 차집합이다. 참값을 판정하려면 별도 정답이 필요하다.
 
 ## 측정과 해석

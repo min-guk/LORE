@@ -49,6 +49,7 @@ def native(monkeypatch):
         for name in (
             "KV_OVERLAP_PATH",
             "KV_OVERLAP",
+            "KV_PLAN",
             "KV_UPLOAD_GB",
             "KV_SELECTOR",
             "HYBRID_VARIANT",
@@ -68,8 +69,9 @@ def test_device_capacity_real_payload_and_headroom():
 def test_manifest_and_manual_override(monkeypatch):
     source = SimpleNamespace(staging_sizes=(2 * GiB, GiB))
     assert store._staging_size(8 * GiB, [64 * MiB], True, source) == 4 * GiB
-    monkeypatch.setenv("LORE_KV_OVERLAP", "legacy")
-    assert store._staging_size(8 * GiB, [64 * MiB], True, source) == GiB
+    monkeypatch.setenv("LORE_KV_UPLOAD_GB", "1.25")
+    assert store._staging_size(8 * GiB, [64 * MiB], True, source) == 1_250_000_000
+    monkeypatch.delenv("LORE_KV_UPLOAD_GB")
     monkeypatch.setenv("QUAIL_KV_UPLOAD_GB", "0")
     assert store._staging_size(8 * GiB, [64 * MiB], True, source) == 0
 
@@ -81,13 +83,87 @@ def test_activation_budget_counts_reusable_hbm_once():
     assert reserve >= int(4.8 * GiB)
 
 
+def test_calibrated_auto_is_the_default(monkeypatch, tmp_path):
+    from benchmarks.overlap_report import ARMS
+    from lore.config import LOREConfig, primary_policy_env
+
+    assert m.MODES == ARMS == ("auto", "all")
+    assert m.mode() == "auto" and store.overlap_enabled()
+    assert primary_policy_env()["QUAIL_KV_PLAN"] == "calibrated"
+    monkeypatch.setattr(store, "calibrated", lambda: True)
+    path = tmp_path / "lore.json"
+    path.write_text('{"planner": {}}')
+    for config in (LOREConfig(), LOREConfig.create(), LOREConfig.load_json(path)):
+        assert config.planner.mode == "calibrated"
+        with config.activate():
+            assert store.plan_mode() == "calibrated" and m.mode() == "auto"
+    monkeypatch.setenv("LORE_KV_PLAN", "cost")
+    assert store.plan_mode() == "calibrated"
+    monkeypatch.setenv("LORE_KV_PLAN", "all")
+    assert m.mode() == "all" and not store.fallback_mode()
+
+
+def test_hybrid_cli_uses_lore_when_mode_is_omitted(monkeypatch, tmp_path):
+    import sys
+
+    from benchmarks import run_hybrid
+
+    calls = []
+    monkeypatch.setattr(run_hybrid, "run", calls.append)
+    argv = ["run_hybrid", "--suite", "sembench", "--groups", "EComm", "--model", "test"]
+    for arg in ("--data", "--store", "--out"):
+        argv.extend((arg, str(tmp_path)))
+    monkeypatch.setattr(sys, "argv", argv)
+    run_hybrid.main()
+    assert calls[0].mode == "lore" and calls[0].overlap_rounds == 0
+
+
+def test_report_uses_load_all_from_the_matching_round():
+    from collections import defaultdict
+
+    from benchmarks.overlap_report import summarize
+
+    def row(mode, epoch, elapsed):
+        return defaultdict(
+            int, engine="vllm", mode=mode, round=epoch, query_s=elapsed,
+            matches_reference=1, all_evaluated=1,
+        )
+
+    auto, control = summarize([
+        row("all", 1, 4), row("auto", 1, 1),
+        row("auto", 2, 8), row("all", 2, 4),
+    ])
+    assert auto["mode"] == "auto" and auto["speedup_reference"] == "all"
+    assert auto["median_paired_speedup"] == (4 + 0.5) / 2
+    assert auto["paired_wins"] == 1
+    assert control["mode"] == "all" and control["median_paired_speedup"] == 1
+
+
+@pytest.mark.parametrize("removed", ["legacy", "upload", "cost"])
+def test_removed_modes_are_rejected(monkeypatch, tmp_path, removed):
+    monkeypatch.setenv("LORE_KV_OVERLAP", removed)
+    with pytest.raises(ValueError, match="Expected 'auto' or 'all'"):
+        m.mode()
+    control = tmp_path / "mode.json"
+    control.write_text('{"mode":"' + removed + '"}')
+    monkeypatch.setenv("LORE_KV_OVERLAP_PATH", str(control))
+    with pytest.raises(ValueError, match="Expected 'auto' or 'all'"):
+        m.mode()
+
+
 def test_variants_not_silently_replanned(monkeypatch, tmp_path):
     control = tmp_path / "mode.json"
     monkeypatch.setenv("LORE_KV_OVERLAP_PATH", str(control))
-    control.write_text('{"mode":"cost"}')
-    assert m.mode() == "cost"
+    control.write_text('{"mode":"auto"}')
+    assert m.mode() == "auto"
+    control.write_text('{"mode":"all"}')
+    assert m.mode() == "all"
     monkeypatch.setenv("LORE_HYBRID_VARIANT", "lore_cf_grid")
-    assert m.mode() == "legacy"
+    assert m.mode() == "external" and not store.overlap_enabled()
+    assert store._staging_size(8 * GiB, [2 * GiB], True) == 4 * GiB
+    monkeypatch.delenv("LORE_HYBRID_VARIANT")
+    monkeypatch.setenv("LORE_KV_SELECTOR", "recompute_only")
+    assert not store.overlap_enabled()
     control.write_text('{"mode":"oops"}')
     with pytest.raises(ValueError):
         m.mode()
@@ -117,7 +193,7 @@ def test_read_gap_merges_overlapping_workers():
 def test_all_scored_even_if_prior_empty():
     order, stats = m.choose([1000] * 2, {0: MiB, 1: MiB}, {0: 4.0, 1: 4.0}, [0.2, 0.2], [], 0, V)
     assert stats["choice"] == "all"
-    assert stats["scores_s"]["all"] < stats["scores_s"]["legacy"]
+    assert stats["scores_s"]["all"] < stats["scores_s"]["calibrated"]
     assert order == [0, 1]
 
 
@@ -162,7 +238,7 @@ def test_quail_actual_free_space_and_prefetch(monkeypatch):
     assert scheduling.order_reads(kv, [0, 1], False) == [1, 0]
     assert scheduling.order_reads(kv, [0, 1], True) == [0, 1]
     assert scheduling.order_reads(kv, [1], False) == [1]
-    monkeypatch.setenv("LORE_KV_OVERLAP", "cost")
+    monkeypatch.setenv("LORE_KV_OVERLAP", "all")
     assert scheduling.prefill_room(ex, 1000) == 1000
     assert scheduling.order_reads(kv, [0, 1], False) == [0, 1]
 
@@ -270,8 +346,8 @@ def test_persistent_hbm_reuses_inactive_whole_segments_only(monkeypatch):
     assert telemetry["driver_free_bytes"] == 6 * GiB
     assert store._staging_size(budget[1], [2 * GiB], True) >= 2 * GiB
     assert sum(store._hbm_transfer_budget(torch, GiB)) == 7 * GiB
-    monkeypatch.setenv("LORE_KV_OVERLAP", "legacy")
-    assert sum(store._hbm_transfer_budget(torch, GiB, persistent=True)) == 7 * GiB
+    monkeypatch.setenv("LORE_KV_OVERLAP", "all")
+    assert sum(store._hbm_transfer_budget(torch, GiB, persistent=True)) == 14 * GiB
 
 
 def test_gpu_identity_includes_negotiated_width(monkeypatch):

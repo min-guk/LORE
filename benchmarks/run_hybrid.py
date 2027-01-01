@@ -510,7 +510,7 @@ def data_for(args):
 
 
 def run(args):
-    from benchmarks.hybrid_environment import FIELDS, digest, ensure
+    from benchmarks.hybrid_environment import FIELDS, bind_lore_profile, digest, ensure
     from lore.config import primary_policy_env
 
     # Both compressors and the device-wide probes must finish before *any*
@@ -665,17 +665,12 @@ def run(args):
         ):
             raise ValueError("Store was prepared for a different profiling environment")
     if args.mode == "lore":
-        os.environ.update(
-            LORE_KV_MEASURED_PROFILE=str((args.out / "profile.json").resolve()),
-            LORE_KV_RUN_FINGERPRINT=run_id,
-            LORE_KV_SSD_PROFILE=str((args.store / ".rate.json").resolve()),
-            LORE_KV_RATE_SHA256=digest(record["rate"]),
-        )
+        bind_lore_profile(args.out, args.store, run_id, record["rate"])
     if args.overlap_rounds:
         from lore.core.kv_overlap import MODES
 
         control = output / "overlap.json"
-        save(control, {"mode": "legacy"})
+        save(control, {"mode": MODES[0]})
         os.environ["LORE_KV_OVERLAP_PATH"] = str(control.resolve())
     backend = VLLMMultimodalBackend(
         model_name=args.model,
@@ -803,9 +798,8 @@ def run(args):
                 waves = kv.get("wave_plans", [])
                 if not waves or any(w.get("overlap_mode") != output.name for w in waves):
                     raise RuntimeError("LORE scheduler did not apply the requested mode")
-                if output.name in ("cost", "auto", "all"):
-                    if any("all" not in w.get("overlap", {}).get("scores_s", {}) for w in waves):
-                        raise RuntimeError("Load All was not evaluated")
+                if any("all" not in w.get("overlap", {}).get("scores_s", {}) for w in waves):
+                    raise RuntimeError("Load All was not evaluated")
                 if output.name == "all":
                     expected = sum(w["overlap"]["planned_reads"] for w in waves)
                     if kv.get("fallback_documents") or kv.get("loaded_documents") != expected:
@@ -863,7 +857,7 @@ def main():
             "lore_raw",
             *VARIANTS,
         ),
-        required=True,
+        default="lore",
     )
     ap.add_argument("--model", required=True)
     for key in ("data", "store", "out", "labels"):
@@ -881,7 +875,7 @@ def main():
     ap.add_argument("--control-pairs", type=int, default=0)
     ap.add_argument("--trials", type=int, default=0)
     ap.add_argument("--overlap-rounds", type=int, default=0,
-                    help="One warmup and rotated LORE buffer/scheduling comparisons")
+                    help="Compare default LORE and forced Load All in alternating order after warmup")
     ap.add_argument("--profile-root", type=Path)
     ap.add_argument("--no-read-control", action="store_true")
     args = ap.parse_args()

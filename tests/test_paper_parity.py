@@ -247,7 +247,7 @@ def test_cli_fails_for_p95_flip_and_duplicate_ids(tmp_path):
         verify_outputs([("a", True), ("a", False)], {})
     assert not verify_outputs({1: True}, {2: True}).passed
 
-def test_legacy_planner_honors_shared_prefix_and_overhead(monkeypatch):
+def test_cost_plan_honors_shared_prefix_and_overhead(monkeypatch):
     from lore.core import kv_store
 
     monkeypatch.setattr(kv_store, "incremental_prefill_seconds", lambda p, shared: 0.003)
@@ -271,7 +271,6 @@ def test_default_serving_path_uses_generate_only(monkeypatch):
     from lore.runtime.multimodal import VLLMMultimodalBackend
 
     backend = object.__new__(VLLMMultimodalBackend)
-    backend.legacy_wave_buffering = False
     backend._render_prompt_and_mm = lambda d, s, p: d.doc_id + s
     seen = []
 

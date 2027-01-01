@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -54,7 +53,6 @@ def main():
     if torch.cuda.device_count() != 1:
         raise RuntimeError("Select one idle GPU")
     props = torch.cuda.get_device_properties(0)
-    os.environ["LORE_KV_OVERLAP"] = "auto"
     sizes = sorted(f.stat().st_size for f in args.store.glob("*.qkv"))
     if not sizes:
         raise ValueError("No measured payloads")

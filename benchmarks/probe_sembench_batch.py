@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from benchmarks.hybrid_environment import FIELDS, digest, ensure
+from benchmarks.hybrid_environment import FIELDS, bind_lore_profile, digest, ensure
 from benchmarks.run_hybrid import reset, save
 
 
@@ -160,7 +160,7 @@ def probe(be, args, directory):
             flush=True,
         )
         save(
-            directory / (args.mode + ("_pairs" if args.burst_pairs else "") + ".json"),
+            directory / (args.mode + ".json"),
             {
                 "kind": "untimed",
                 "profile_sha256": args.profile_id,
@@ -172,18 +172,6 @@ def probe(be, args, directory):
         )
 
     focus = [by_id[p] for p in ids]
-    if args.burst_pairs:
-        # Hold all product IDs and their order fixed. Alternate the arrival
-        # pattern to avoid consistently measuring one pattern second.
-        batch = others[: 32 - len(ids)] + focus
-        if len(batch) != 32:
-            raise ValueError("Too many target rows in controlled batch")
-        for pair in range(args.burst_pairs):
-            for burst in (False, True) if pair % 2 == 0 else (True, False):
-                be.legacy_wave_buffering = burst
-                run(batch, f"pair-{pair}-" + ("burst" if burst else "normal"))
-        be.legacy_wave_buffering = False
-        return
     for pid in ids:
         run([by_id[pid]], "single-" + pid)
     # Keep the same leading context for every target within a sweep.
@@ -201,32 +189,18 @@ def probe(be, args, directory):
                 run([row], f"apc-{pid}-{n}", others[: n - 1] + [row])
     for pid in ids:
         run([by_id[pid]], "repeat-" + pid)
-    if args.mode == "lore":
-        # Image preprocessing can let the GPU drain every request before
-        # the next one arrives. Also release prepared requests together.
-        # No wave hint is passed to the planner or to the engine.
-        be.legacy_wave_buffering = True
-        try:
-            for n in (4, 8, 16, 32):
-                if n >= len(ids):
-                    run(others[: n - len(ids)] + focus, f"burst-{n}")
-        finally:
-            be.legacy_wave_buffering = False
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--mode", choices=["recompute", "lore", "load_all"], required=True)
+    ap.add_argument("--mode", choices=["recompute", "lore", "load_all"], default="lore")
     ap.add_argument("--model", required=True)
     for name in ("out", "data", "store"):
         ap.add_argument("--" + name, type=Path, required=True)
     ap.add_argument("--chunk", type=int, default=512)
     ap.add_argument("--batch-size", type=int, default=512)
     ap.add_argument("--profile-root", type=Path)
-    ap.add_argument("--burst-pairs", type=int, default=0)
     args = ap.parse_args()
-    if args.burst_pairs < 0:
-        ap.error("--burst-pairs must be nonnegative")
     args.suite = "sembench"
     os.environ.update(VLLM_USE_V2_MODEL_RUNNER="0", VLLM_USE_FLASHINFER_SAMPLER="0")
     bundle = ensure(args)
@@ -268,6 +242,7 @@ def main():
         if args.mode == "lore":
             os.environ.update(primary_policy_env())
             os.environ.update(LORE_KV_PLAN="calibrated", QUAIL_KV_REQUIRE_PROFILE="1")
+            bind_lore_profile(args.out, store, args.profile_id, info["rate"])
     for name in FIELDS:
         key = "QUAIL_KV_" + name
         os.environ[key] = os.environ["LORE_KV_" + name] = str(

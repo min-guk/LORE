@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from lore.core.types import lore_env
 
 ALIGN = 4096
-MODES = ("legacy", "upload", "cost", "auto", "all")
+DEFAULT_MODE = "auto"
+MODES = (DEFAULT_MODE, "all")
 
 
 def mode():
@@ -21,11 +22,13 @@ def mode():
         with open(path) as handle:
             value = json.load(handle)["mode"]
     else:
-        value = lore_env("LORE_KV_OVERLAP", "auto")
+        value = lore_env("LORE_KV_OVERLAP", DEFAULT_MODE)
     if value not in MODES:
-        raise ValueError(f"Unknown LORE_KV_OVERLAP {value!r}")
+        raise ValueError(f"Unknown LORE_KV_OVERLAP {value!r}. Expected 'auto' or 'all'.")
     if lore_env("LORE_HYBRID_VARIANT") or lore_env("LORE_KV_SELECTOR", "native") != "native":
-        return "legacy"
+        return "external"
+    if lore_env("LORE_KV_PLAN") == "all":
+        return "all"
     return value
 
 
@@ -258,10 +261,10 @@ def choose(
 
     full = {i for i in available if feasible(i)}
     tree = any(parents[i] in full for i in full)
-    old = set(prior) & full
+    calibrated = set(prior) & full
     # An oversize document must not disqualify all smaller independent jobs.
     fitting = {i for i in full if aligned(sizes[i]) <= window.pinned}
-    candidates = [("all", full), ("legacy", old), ("none", set())]
+    candidates = [("all", full), ("calibrated", calibrated), ("none", set())]
     if not tree and not force_all:
         rank = sorted(fitting, key=lambda i: (-(prefill[i] - restore[i]) / max(1, sizes[i]), i))
         # Bound planning latency for stages with thousands of anchors.
@@ -270,7 +273,7 @@ def choose(
             set(range(1, n))
             if n <= 32
             else {
-                *range(max(1, len(old) - 3), min(n, len(old) + 4)),
+                *range(max(1, len(calibrated) - 3), min(n, len(calibrated) + 4)),
                 *[n * j // 8 for j in range(1, 8)],
                 n - 1,
             }
@@ -314,10 +317,10 @@ def choose(
         raise ValueError("Load All exceeds the pinned buffer")
     _, name, order, stats = best
     # Distinct plans can coincide, e.g. the existing selector loaded everything.
-    if old == full:
-        scores["legacy"] = scores["all"]
-    if not old and not force_all:
-        scores["none"] = scores["legacy"]
+    if calibrated == full:
+        scores["calibrated"] = scores["all"]
+    if not calibrated and not force_all:
+        scores["none"] = scores["calibrated"]
     stats.update(
         choice=name,
         candidates=len(seen),

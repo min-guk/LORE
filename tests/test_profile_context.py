@@ -186,3 +186,20 @@ def test_required_s3_costs_cannot_silently_use_defaults(profile, monkeypatch):
     monkeypatch.delenv("LORE_KV_IO_PROFILE", raising=False)
     with pytest.raises(RuntimeError, match="S3"):
         kv.read_model("s3://test-bucket/fixture")
+
+
+def test_quail_plugin_rejects_unprofiled_store_without_explicit_plan(profile, monkeypatch):
+    from types import SimpleNamespace
+
+    from lore.quail.plugin import LOREQuailPlugin
+
+    for name in ("PLAN", "BF16_ONLY", "REQUIRE_PROFILE"):
+        monkeypatch.delenv("QUAIL_KV_" + name, raising=False)
+        monkeypatch.delenv("LORE_KV_" + name, raising=False)
+    kv.set_hardware("unmeasured hardware")
+    executor = SimpleNamespace(prefixes=[[1, 2, 3]])
+    store = SimpleNamespace(source=object(), has=lambda p: True)
+    plugin = LOREQuailPlugin()
+    monkeypatch.setattr(plugin, "_get_or_create_store", lambda executor: store)
+    with pytest.raises(RuntimeError, match="no complete profile"):
+        plugin.plan_anchors(executor, {})

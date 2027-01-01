@@ -1193,7 +1193,7 @@ def _run_prefill_subbatch_on_worker(
         from lore.config import LOREConfig
 
         eff_store = store_dir or _env("QUAIL_KV_STORE")
-        cfg = LOREConfig.create(plan_mode="none" if force_recompute else "cost")
+        cfg = LOREConfig.create(plan_mode="none" if force_recompute else "calibrated")
         with _worker_cuda_device_context(worker.torch, dev), worker.torch.no_grad():
             eng = CLOREEngine(
                 worker.pipeline,

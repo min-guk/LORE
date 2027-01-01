@@ -8,7 +8,8 @@ import json
 import statistics
 from pathlib import Path
 
-ARMS = ("legacy", "upload", "cost", "auto", "all")
+# This reporting script can also run directly from a result archive without torch.
+ARMS = ("auto", "all")
 HASHES = ("inputs_sha256", "answers_sha256", "multiset_sha256", "ordered_sha256")
 
 
@@ -41,11 +42,12 @@ def decode(engine, trial, reference, profile_hash):
     kv = trial["kv"]
     waves = [kv.get("initial_selection") or {}] if engine == "quail" else kv["wave_plans"]
     plans = [w["overlap"] for w in waves if w.get("overlap")]
-    if mode in ("auto", "cost", "all"):
-        if not plans or len(plans) != len(waves):
-            raise ValueError(f"Missing finite-buffer plan for {engine} {mode}")
-        if any("all" not in p["scores_s"] for p in plans):
-            raise ValueError("No Load All score")
+    if mode not in ARMS:
+        raise ValueError(f"Unknown comparison mode {mode!r}")
+    if not plans or len(plans) != len(waves):
+        raise ValueError(f"Missing finite-buffer plan for {engine} {mode}")
+    if any("all" not in p["scores_s"] for p in plans):
+        raise ValueError("No Load All score")
     if mode == "all":
         if kv["loaded_documents"] != reference["calls"] or kv.get("fallback_documents", 0):
             raise ValueError("Load All entered the fallback path")
@@ -163,7 +165,7 @@ def load_engine(engine, path, rounds, query="RUNS-1"):
 
 
 def summarize(rows):
-    groups = {(t["engine"], t["round"]): t for t in rows if t["mode"] == "legacy"}
+    groups = {(t["engine"], t["round"]): t for t in rows if t["mode"] == "all"}
     summary = []
     for engine in sorted({t["engine"] for t in rows}):
         for mode in ARMS:
@@ -182,6 +184,7 @@ def summarize(rows):
                     "min_s": min(t["query_s"] for t in subset),
                     "median_s": median("query_s"),
                     "max_s": max(t["query_s"] for t in subset),
+                    "speedup_reference": "all",
                     "median_paired_speedup": statistics.median(pairs),
                     "paired_wins": sum(x > 1 for x in pairs),
                     "exact": sum(t["matches_reference"] for t in subset),
@@ -223,7 +226,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--quail", type=Path)
     ap.add_argument("--vllm", type=Path)
-    ap.add_argument("--rounds", type=int, default=5)
+    ap.add_argument("--rounds", type=int, default=4)
     ap.add_argument("--query", choices=("RUNS-1", "EComm-Q13"), default="RUNS-1")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()

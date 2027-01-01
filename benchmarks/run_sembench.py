@@ -28,7 +28,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--root", default=DEFAULT_SEMBENCH_ROOT)
     parser.add_argument("--runtime", choices=["reference", "standalone"], default="standalone")
-    parser.add_argument("--mode", required=True, choices=[
+    parser.add_argument("--mode", default="lore", choices=[
         "mock", "materialize", "recompute", "lmcache_official", "load_all", "lore",
     ])
     parser.add_argument("--model", default="Qwen/Qwen2.5-Omni-7B")
@@ -36,8 +36,6 @@ def main():
     parser.add_argument("--tier", choices=["s3", "nvme", "dram", "none"], default="none")
     parser.add_argument("--profile", type=Path)
     parser.add_argument("--join-flip", action="store_true")
-    parser.add_argument("--legacy-waves", action="store_true",
-                        help="Use archived internal vLLM request buffering on the standalone side")
     parser.add_argument("--revision", help="Immutable local model snapshot ID for measured runs")
     parser.add_argument("--scenario", choices=["movie", "mmqa", "wildlife", "cars", "ecomm"])
     parser.add_argument("--repeat", type=int, default=3)
@@ -91,7 +89,6 @@ def main():
             model_name=args.model, mode=args.mode, store_dir=args.store,
             direct_io=args.tier == "nvme", s3_client="crt" if args.tier == "s3" else None,
             gpu_memory_utilization=0.88,
-            **({"legacy_wave_buffering": args.legacy_waves} if args.runtime == "standalone" else {}),
         )
     with closing(backend), memory_reader as read_memory:
         if args.mode == "materialize":
@@ -121,7 +118,7 @@ def main():
             "kind": "smoke" if args.mode == "mock" else "measured",
             "runtime": args.runtime, "conditions": conditions, "cases": [],
             "submission": ("mock" if args.mode == "mock" else
-                           "legacy" if args.runtime == "reference" or args.legacy_waves else "public"),
+                           "reference" if args.runtime == "reference" else "public"),
         }
         with closing(session.con):
             for scenario in dict.fromkeys(q.split("-")[0] for q in queries):

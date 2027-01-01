@@ -346,6 +346,16 @@ def calibrate(args, directory):
     return result
 
 
+def bind_lore_profile(output, store, run_id, rate):
+    """Let vLLM verify the measured coefficients and disk probe before each plan."""
+    os.environ.update(
+        LORE_KV_MEASURED_PROFILE=str((output / "profile.json").resolve()),
+        LORE_KV_RUN_FINGERPRINT=run_id,
+        LORE_KV_SSD_PROFILE=str((store / ".rate.json").resolve()),
+        LORE_KV_RATE_SHA256=digest(rate),
+    )
+
+
 def ensure(args):
     """Only the current environment can reuse a full, committed measurement set."""
     slot = args.profile_root or args.out.parent / ".profiles"

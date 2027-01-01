@@ -6,7 +6,7 @@ LORE plans reuse of transformer KV states across a batch. The standalone CLORE e
 
 For the vLLM V1 comparison on QUAIL-B and SemBench, see the [Cake, CacheFlow and LORE experiment guide](docs/hybrid-baselines.ko.md).
 
-The [buffer and scheduling guide](docs/kv-overlap.ko.md) covers native Quail and vLLM, the Load All control, and verification of paired trials.
+LORE defaults to a calibrated planner on native Quail and vLLM. It sizes the upload buffer from document sizes and available HBM, estimates stalls under buffer pressure, and includes Load All in each plan. The [buffer and scheduling guide](docs/kv-overlap.ko.md) covers native Quail and vLLM, the Load All control, and verification of paired trials.
 
 ## Getting started
 
@@ -50,8 +50,8 @@ with TemporaryDirectory() as root:
 
 `BatchAdmissionRouter.route_batch(...).dispatch(load=..., recompute=...)` submits each wave to a caller-provided backend and restores input order. Use a dedicated uncached backend for the recompute callback. Request hints only affect systems that read them.
 
-- The vLLM connector uses V1 registration. The standard multimodal submission path calls `LLM.generate`. Historical wave buffering requires `legacy_wave_buffering=True` and depends on private EngineCore methods. The experimental weight loader uses single-rank vLLM internals. Normal generation on `CLOREWorker` delegates to vLLM. The separate `execute_columnar_batch` RPC invokes its columnar runner. Paged restores use the layer wait hook only for callbacks and events explicitly supplied by the application.
-- `build_lore_kv_transfer_config("lmcache_official")` selects the LMCache MP connector. The legacy `"lmcache"` mode emulates a local cache. A measured MP run needs the actual server, a matching chunk configuration and cache population.
+- The vLLM connector uses V1 registration. The standard multimodal submission path calls `LLM.generate`. The experimental weight loader uses single-rank vLLM internals. Normal generation on `CLOREWorker` delegates to vLLM. The separate `execute_columnar_batch` RPC invokes its columnar runner. Paged restores use the layer wait hook only for callbacks and events explicitly supplied by the application.
+- `build_lore_kv_transfer_config("lmcache_official")` selects the LMCache MP connector. The `"lmcache"` mode emulates a local cache for controlled comparisons. A measured MP run needs the actual server, a matching chunk configuration and cache population.
 - The SGLang HiCache adapter, Quail hook proposal, and QUAIL-B workload adapter are separate. The workload adapter uses the optional `quail-b` benchmark package, including its official plans and reference scorer. It does not import the Quail execution engine.
 - The test environment used Python 3.12 and installed the optional vLLM, SQL and Hugging Face dependencies. Run `python -m pytest tests` with these and the dev dependencies installed. The optional benchmark scripts live under [benchmarks](benchmarks/).
 

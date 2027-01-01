@@ -17,7 +17,6 @@ from lore.core import (
     kv_branch_store,
     kv_columnar,
     kv_policy,
-    kv_qcol_paged,
     kv_store,
 )
 from lore.core.types import lore_env
@@ -92,6 +91,7 @@ class LOREQuailPlugin:
             self._planned[id(executor)] = set()
             return set()
 
+        kv_store.require_profile()
         mode = kv_store.plan_mode()
         sfx_tok = int(
             max(

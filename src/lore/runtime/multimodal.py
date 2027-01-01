@@ -400,7 +400,6 @@ class VLLMMultimodalBackend(MultimodalBackendBase):
         s3_client: str | None = None,
         io_profile: str | None = None,
         extra_env: dict[str, str] | None = None,
-        legacy_wave_buffering: bool = False,
         trust_remote_code: bool = False,
         hybrid_chunk_tokens: int = 512,
         benchmark_flash: bool = False,
@@ -410,7 +409,6 @@ class VLLMMultimodalBackend(MultimodalBackendBase):
 
         self.model_name = model_name
         self.mode: ExecutionMode = mode
-        self.legacy_wave_buffering = legacy_wave_buffering
         self.store_dir = store_dir
         self.block_size = block_size
         self.patch_factor = 32 if "Qwen3" in model_name else 28
@@ -503,7 +501,7 @@ class VLLMMultimodalBackend(MultimodalBackendBase):
             if store_dir:
                 os.environ["QUAIL_KV_STORE"] = store_dir
                 os.environ["LORE_KV_STORE"] = store_dir
-            os.environ["QUAIL_KV_PLAN"] = "all" if mode == "load_all" else "cost"
+            os.environ["QUAIL_KV_PLAN"] = "all" if mode == "load_all" else "calibrated"
             if mode in ("clore", "clore_worker"):
                 os.environ.setdefault("LORE_KV_COLUMNAR", "auto")
             kv_transfer_cfg = KVTransferConfig(
@@ -551,17 +549,6 @@ class VLLMMultimodalBackend(MultimodalBackendBase):
             llm_kwargs["worker_cls"] = "lore.vllm.hybrid_worker.LoreAuditWorker"
         if mode == "clore_worker":
             llm_kwargs["worker_cls"] = "lore.vllm.CLOREWorker"
-
-        self._wave_seq = 0
-        self._wave_hint_path = os.path.join(
-            "/dev/shm" if os.path.isdir("/dev/shm") else "/tmp",
-            f"lore_vllm_wave_{os.getpid()}.hint",
-        )
-        if legacy_wave_buffering:
-            os.environ["QUAIL_KV_WAVE_HINT"] = self._wave_hint_path
-        else:
-            self._wave_hint_path = None
-            os.environ.pop("QUAIL_KV_WAVE_HINT", None)
 
         if os.environ.get("QUAIL_KV_DUMP") and mode in ("lore", "load_all") and "QUAIL_KV_PREFIX_END_TOKENS" not in os.environ:
             # Delimit reusable document prefix right at ALIGN_PAD_TEXT BEFORE spawning EngineCore
@@ -626,12 +613,6 @@ class VLLMMultimodalBackend(MultimodalBackendBase):
         except Exception:
             pass
         gc.collect()
-        hint_p = getattr(self, "_wave_hint_path", None)
-        if hint_p and os.path.exists(hint_p):
-            try:
-                os.unlink(hint_p)
-            except OSError:
-                pass
         srv = getattr(self, "_official_lmcache_server", None)
         if srv is not None:
             self._official_lmcache_server = None
@@ -950,96 +931,8 @@ class VLLMMultimodalBackend(MultimodalBackendBase):
                 choice=list(choices)
             )
         sp = SamplingParams(**sp_kwargs)
-        n_batch = len(prompts)
-        # Use the public API by default. The archived wave experiment below
-        # depends on the internal EngineCore client and is opt-in.
-        if not self.legacy_wave_buffering:
-            outputs = self.llm.generate(prompts, sp, use_tqdm=False)
-            return self._texts(outputs, n_batch)
-        # Buffer `engine_core.add_request` across the `input_processor` loop into
-        # anchor-aligned atomic waves:
-        #   - Standard batches (`n_batch <= 640`, covering all non-join operators)
-        #     flush as 1 atomic wave so `LOREKVConnectorV1` plans the full batch
-        #     with zero 1-by-1 drip-feeding.
-        #   - Multi-thousand-pair joins (`n_batch > 640`, e.g., 2.6k..10k join pairs)
-        #     flush in ~512-request anchor-complete waves so GPU execution starts
-        #     after ~0.5s and overlaps 100% with remaining CPU input preprocessing.
-        ec = getattr(getattr(self.llm, "llm_engine", None), "engine_core", None)
-        orig_add = getattr(ec, "add_request", None) if ec is not None else None
-        hint_p = getattr(self, "_wave_hint_path", None)
-        if n_batch > 1 and orig_add is None:
-            raise RuntimeError("This vLLM version cannot run the legacy buffered wave experiment")
-        if n_batch > 1:
-            wave_sizes: list[int] = []
-            if n_batch <= 640:
-                wave_sizes.append(n_batch)
-            else:
-                prev_end = 0
-                for idx_d in range(n_batch):
-                    span_len = idx_d + 1 - prev_end
-                    is_last = idx_d + 1 == n_batch
-                    anc_boundary = is_last or (
-                        docs[idx_d + 1].doc_id != docs[idx_d].doc_id
-                    )
-                    if is_last or (span_len >= 512 and anc_boundary) or span_len >= 1024:
-                        wave_sizes.append(span_len)
-                        prev_end = idx_d + 1
-
-            staged_reqs: list[Any] = []
-            wave_cursor = 0
-
-            def _flush_staged() -> None:
-                nonlocal wave_cursor
-                if not staged_reqs:
-                    return
-                c_len = len(staged_reqs)
-                self._wave_seq = getattr(self, "_wave_seq", 0) + 1
-                if hint_p:
-                    try:
-                        tmp_h = f"{hint_p}.tmp"
-                        with open(tmp_h, "w") as hf:
-                            hf.write(f"{self._wave_seq} {c_len}\n")
-                        os.replace(tmp_h, hint_p)
-                    except OSError:
-                        pass
-                for r_item in staged_reqs:
-                    orig_add(r_item)
-                staged_reqs.clear()
-                if wave_cursor + 1 < len(wave_sizes):
-                    wave_cursor += 1
-
-            # Pre-publish first wave size before the first request can arrive
-            if hint_p and wave_sizes:
-                try:
-                    tmp_h = f"{hint_p}.tmp"
-                    with open(tmp_h, "w") as hf:
-                        hf.write(f"{getattr(self, '_wave_seq', 0) + 1} {wave_sizes[0]}\n")
-                    os.replace(tmp_h, hint_p)
-                except OSError:
-                    pass
-
-            def _buffered_add(req_obj: Any) -> None:
-                staged_reqs.append(req_obj)
-                if len(staged_reqs) >= wave_sizes[wave_cursor]:
-                    _flush_staged()
-
-            ec.add_request = _buffered_add  # type: ignore[method-assign]
-            try:
-                outputs = self.llm.generate(prompts, sp, use_tqdm=False)
-            finally:
-                if staged_reqs:
-                    _flush_staged()
-                ec.add_request = orig_add  # type: ignore[method-assign]
-        else:
-            if hint_p:
-                try:
-                    self._wave_seq = getattr(self, "_wave_seq", 0) + 1
-                    with open(hint_p, "w") as hf:
-                        hf.write(f"{self._wave_seq} {n_batch}\n")
-                except OSError:
-                    pass
-            outputs = self.llm.generate(prompts, sp, use_tqdm=False)
-        return self._texts(outputs, n_batch)
+        outputs = self.llm.generate(prompts, sp, use_tqdm=False)
+        return self._texts(outputs, len(prompts))
 
     @staticmethod
     def _texts(outputs, expected):

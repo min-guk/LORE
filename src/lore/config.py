@@ -32,7 +32,7 @@ CodecName = Literal[
     "fp32e8",
     "int8zz",
 ]
-PlanPolicy = Literal["cost", "all", "none"]
+PlanPolicy = Literal["calibrated", "cost", "all", "none"]
 ColumnarPolicy = Literal["off", "auto", "force"]
 ColumnarExecMode = Literal["auto", "fast", "memory_efficient"]
 EarlyExitPolicy = Literal["off", "auto", "logit_lens", "pilot_ltt", "pilot_crc"]
@@ -69,7 +69,8 @@ def primary_policy_manifest() -> dict[str, Any]:
     root = Path(__file__).parent / "core"
     hashes = {
         name: hashlib.sha256((root / name).read_bytes()).hexdigest()
-        for name in ("kv_policy.py", "kv_branch_store.py", "kv_store.py", "profile_context.py")
+        for name in ("kv_policy.py", "kv_branch_store.py", "kv_store.py", "kv_overlap.py",
+                     "profile_context.py", "hybrid_calibration.py")
     }
     return {"settings": primary_policy_env(), "sources": hashes}
 
@@ -95,7 +96,7 @@ class StorageConfig:
 class PlannerConfig:
     """Batch & multi-query cost-based optimization policy."""
 
-    mode: PlanPolicy = "cost"
+    mode: PlanPolicy = "calibrated"
     enable_tree_dp: bool = True
     enable_join_anchor_flip: bool = False
     min_join_reuse_degree: int = 2
@@ -146,7 +147,7 @@ class LOREConfig:
         store_dir: str | None = None,
         dump_dir: str | None = None,
         codec: CodecName = "bf16e8",
-        plan_mode: PlanPolicy = "cost",
+        plan_mode: PlanPolicy = "calibrated",
         columnar: ColumnarPolicy = "off",
         columnar_exec_mode: ColumnarExecMode = "auto",
         layer_slab_gb: float = 2.0,

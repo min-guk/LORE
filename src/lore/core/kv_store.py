@@ -43,9 +43,8 @@ Environment:
   QUAIL_KV_DIRECT=1        read a local store with O_DIRECT (no page cache), in
                            16 MiB pieces
                            (defaults 8 x 3.7 GB)
-  QUAIL_KV_PLAN            adaptive | cost | calibrated; calibrated is the cost
-                           plan with the store's read model, plus opportunistic
-                           reads of the other documents
+  QUAIL_KV_PLAN            calibrated (default), all, none or adaptive
+  LORE_KV_OVERLAP         auto (buffer-aware scheduling) or all (Load All control)
   QUAIL_KV_DECODE=gpu|cpu  where compressed KV is decoded (default gpu)
   QUAIL_KV_EMULATE_GBPS=b  cap the readers' total rate at b GB/s
   QUAIL_KV_EMULATE_S3=alpha_ms:conn_MBps:agg_GBps
@@ -609,7 +608,7 @@ def fallback_gated() -> bool:
     """
     value = _env("QUAIL_KV_FALLBACK_GATE")
     return (
-        plan_mode() in ("calibrated", "cost", "adaptive")
+        plan_mode() in ("calibrated", "adaptive")
         if value is None
         else value != "0"
     )
@@ -630,7 +629,10 @@ def plan_mode():
             raise RuntimeError("KV selection needs a calibrated profile")
         return "calibrated"
     plan = lore_env("QUAIL_KV_PLAN", "calibrated")
-    return plan if plan in ("fraction", "all") or calibrated() else "fraction"
+    # Existing configuration files may still call the calibrated planner "cost".
+    if plan == "cost":
+        plan = "calibrated"
+    return plan if plan in ("fraction", "all", "none") or calibrated() else "fraction"
 
 
 def chunk_tokens() -> int:
@@ -781,7 +783,7 @@ def _profile_required() -> bool:
     required = _env("QUAIL_KV_REQUIRE_PROFILE")
     if required is None:
         plan = _env("QUAIL_KV_PLAN")
-        if plan is None and _env("QUAIL_KV_BF16_ONLY") == "1":
+        if plan is None and (_env("QUAIL_KV_BF16_ONLY") == "1" or _env("QUAIL_KV_STORE")):
             plan = "calibrated"
         required = "1" if plan in ("cost", "calibrated", "adaptive") else "0"
     return required == "1"
@@ -5107,7 +5109,6 @@ class S3Source:
         self.coalesced_batches = 0
         self.coalesced_docs = 0
         self.cancelled = set()
-        self._active_crt = {}  # legacy single-name map
         self._active_crt_reqs = []  # list[(s3_req, tuple_of_names)] for shared/duplicate cancel safety
         self.lock = threading.Lock()
         self.index = {}
@@ -5285,7 +5286,6 @@ class S3Source:
         req_holder[0] = s3_req
         req_entry = (s3_req, (name,))
         with self.lock:
-            self._active_crt[name] = s3_req
             self._active_crt_reqs.append(req_entry)
         stalled = False
         try:
@@ -5322,8 +5322,6 @@ class S3Source:
                 raise
         finally:
             with self.lock:
-                if self._active_crt.get(name) is s3_req:
-                    del self._active_crt[name]
                 try:
                     self._active_crt_reqs.remove(req_entry)
                 except ValueError:
@@ -5495,8 +5493,6 @@ class S3Source:
             req_holder[0] = s3_req
             req_entry = (s3_req, tuple(names))
             with self.lock:
-                for nm in names:
-                    self._active_crt[nm] = s3_req
                 self._active_crt_reqs.append(req_entry)
             try:
                 while True:
@@ -5529,9 +5525,6 @@ class S3Source:
                     raise
             finally:
                 with self.lock:
-                    for nm in names:
-                        if self._active_crt.get(nm) is s3_req:
-                            del self._active_crt[nm]
                     try:
                         self._active_crt_reqs.remove(req_entry)
                     except ValueError:
@@ -5672,10 +5665,8 @@ class S3Source:
         )
         s3_req = self.crt.make_request(**make_kw)
         req_holder[0] = s3_req
-        active_key = f"{name}@{start_offset}"
         req_entry = (s3_req, (name,))
         with self.lock:
-            self._active_crt[active_key] = s3_req
             self._active_crt_reqs.append(req_entry)
         try:
             s3_req.finished_future.result()
@@ -5685,8 +5676,6 @@ class S3Source:
             raise
         finally:
             with self.lock:
-                if self._active_crt.get(active_key) is s3_req:
-                    del self._active_crt[active_key]
                 try:
                     self._active_crt_reqs.remove(req_entry)
                 except ValueError:
@@ -7737,7 +7726,7 @@ def _hbm_transfer_budget(
         free_hbm, total_hbm = torch.cuda.mem_get_info()
     except Exception:
         return 0, 0
-    cached = _releasable_cuda_bytes(torch) if persistent and kv_overlap.mode() != "legacy" else 0
+    cached = _releasable_cuda_bytes(torch) if persistent else 0
     pool_free = min(int(total_hbm), int(free_hbm) + int(held_upload) + cached)
     compute_reserve = max(int(0.06 * total_hbm), int(0.45 * pool_free))
     transfer_budget = max(0, pool_free - compute_reserve)
@@ -8231,17 +8220,13 @@ class DeviceUploadPool:
 
 
 def overlap_enabled():
-    return kv_overlap.mode() in ("auto", "cost", "all")
+    return kv_overlap.mode() in kv_overlap.MODES
 
 
 def _staging_size(budget, sizes, persistent=False, source=None):
     limit = _env("QUAIL_KV_UPLOAD_GB")
     if limit is not None:
         return max(0, int(float(limit) * 1e9))
-    if kv_overlap.mode() == "legacy":
-        ceiling = min(int(budget * 0.40), 1024 << 20)
-        peak = max(sizes, default=0)
-        return ceiling if persistent or not peak else min(ceiling, max(256 << 20, _pad16(peak)))
     if persistent and getattr(source, "staging_sizes", ()):
         sizes = [*sizes, *source.staging_sizes]
     return kv_overlap.upload_bytes(sizes, budget)

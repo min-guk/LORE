@@ -105,7 +105,13 @@ class Native:
             os.environ["QUAIL_KV_STORE"] = str(self.args.store)
             for p in self.files:
                 advise(p)
-        os.environ["LORE_KV_OVERLAP"] = mode if mode in kv_overlap.MODES else "legacy"
+        # Exercise the production default with no override on the automatic arm.
+        if mode == "all":
+            os.environ["LORE_KV_OVERLAP"] = "all"
+        else:
+            os.environ.pop("LORE_KV_OVERLAP", None)
+        if mode in kv_overlap.MODES and kv_overlap.mode() != mode:
+            raise RuntimeError("Unexpected Quail scheduling mode")
         torch.cuda.synchronize()
 
     @torch.inference_mode()
@@ -276,6 +282,6 @@ if __name__ == "__main__":
     ap.add_argument("--chunk", type=int, default=8192)
     ap.add_argument("--preview", type=int, default=16)
     ap.add_argument("--arena-gb", type=int, default=35)
-    ap.add_argument("--rounds", type=int, default=5)
+    ap.add_argument("--rounds", type=int, default=4)
     ap.add_argument("--wait", type=Path)
     main(ap.parse_args())

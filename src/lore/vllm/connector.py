@@ -1268,9 +1268,6 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         self._idle_read_progress = None
         self._step_waited_pf = None
         self._seen_epoch = -1
-        self._first_arrived_t: float = 0.0
-        self._last_wave_seq: int = -1
-        self._wave_seen_count: int = 0
         extra_cfg = (getattr(self._kv_transfer_config, 'kv_connector_extra_config', None) or {})
         from lore.core.types import lore_env
         lw_env = (lore_env('LORE_VLLM_LAYERWISE') or '').strip().lower() in ('1', 'true', 'yes')
@@ -1286,8 +1283,6 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
 
     def _clear_scheduler_state(self) -> None:
         self._arrived_reqs.clear()
-        self._first_arrived_t = 0.0
-        self._wave_seen_count = 0
         self._unmatched_wave_gpu_s = 0.0
         self._pending_wave.clear()
         self._decided.clear()
@@ -1452,33 +1447,7 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         self._sync_epoch()
         req_id = request.request_id
         if req_id not in self._decided:
-            if not self._arrived_reqs:
-                self._first_arrived_t = time.perf_counter()
             self._arrived_reqs[req_id] = request
-
-    def _awaiting_wave_burst(self) -> bool:
-        """Return True briefly while an in-flight ZMQ batch burst is still arriving."""
-        if not self._arrived_reqs:
-            return False
-        hint_p = lore_env("QUAIL_KV_WAVE_HINT")
-        if not hint_p or not os.path.exists(hint_p):
-            return False
-        try:
-            with open(hint_p) as hf:
-                parts = hf.read().strip().split()
-            if len(parts) < 2:
-                return False
-            w_seq, w_expect = int(parts[0]), int(parts[1])
-        except (OSError, ValueError):
-            return False
-        if w_seq != getattr(self, "_last_wave_seq", -1):
-            self._last_wave_seq = w_seq
-            self._wave_seen_count = 0
-        remaining_expect = w_expect - getattr(self, "_wave_seen_count", 0)
-        if len(self._arrived_reqs) >= remaining_expect:
-            return False
-        # Wait at most 60ms for the rest of the flushed ZMQ burst to arrive
-        return (time.perf_counter() - getattr(self, "_first_arrived_t", 0.0)) < 0.06
 
     def _ingest_arrived_wave(
         self, first_req: Request, first_computed: int
@@ -1490,12 +1459,10 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         """
         arrived = dict(self._arrived_reqs)
         self._arrived_reqs.clear()
-        self._first_arrived_t = 0.0
         if first_req.request_id not in arrived and first_req.request_id not in self._decided:
             arrived[first_req.request_id] = first_req
         if not arrived:
             return
-        self._wave_seen_count = getattr(self, "_wave_seen_count", 0) + len(arrived)
 
         first_pids = first_req.prompt_token_ids or ()
         shared_sys_prefix = (
@@ -1644,12 +1611,8 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         self._sync_epoch()
         req_id = request.request_id
         if req_id not in self._decided and req_id not in self._arrived_reqs:
-            if not self._arrived_reqs:
-                self._first_arrived_t = time.perf_counter()
             self._arrived_reqs[req_id] = request
         if self._arrived_reqs:
-            if self._awaiting_wave_burst():
-                return None, False
             self._ingest_arrived_wave(request, num_computed_tokens)
 
         state = self._decided.get(req_id)
