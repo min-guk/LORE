@@ -4176,17 +4176,9 @@ class LocalSource:
                     raise ReadCancelledError(name)
             elif direct_fd is not None:
                 got = self._read_direct(direct_fd, view, size, name)
-            elif read_split(size) > 1 and size >= 2 * SPLIT_MIN_BYTES:
-                got = self._read_split(fd, view, size, name)
             else:
-                got = 0
-                while got < size:
-                    r = os.readv(fd, [view[got:size]])
-                    if not r:
-                        break
-                    got += r
-                if self.on_bytes is not None:
-                    self.on_bytes(name, got)
+                parts = read_split(size) if size >= 2 * SPLIT_MIN_BYTES else 1
+                got = self._read_buffered(fd, view, name, [(0, size, 0)], parts)
         finally:
             if (
                 (direct_fd is not None or _env("QUAIL_KV_DIRECT") == "1")
@@ -4203,28 +4195,46 @@ class LocalSource:
             raise IOError(f"short read {got}/{size} from {name}")
         return size
 
-    def _read_split(self, fd, view, size, name):
-        """Read a file as read_split(size) byte ranges on as many threads at once."""
-        parts = read_split(size)
-        step = -(-size // parts)
-        step = -(-step // _ALIGN) * _ALIGN
+    def _read_buffered(self, fd, view, name, spans, parts):
+        """Report progress during local reads, including full multi-GiB documents.
 
-        def piece(offset):
-            got = 0
-            end = min(size, offset + step)
-            while offset + got < end:
-                r = os.preadv(fd, [view[offset + got : end]], offset + got)
-                if not r:
+        Each span is (file offset, length, destination offset). Waiting for the
+        last stripe before reporting any bytes can trigger a false I/O stall.
+        """
+        report = self.on_bytes
+
+        def read_span(src, size, dst):
+            done = 0
+            while done < size:
+                count = size - done
+                if report is not None:
+                    count = min(count, DIRECT_PIECE)
+                start = dst + done
+                n = os.preadv(fd, [view[start : start + count]], src + done)
+                if not n:
                     break
-                got += r
-            return got
+                if report is not None:
+                    report(name, n)
+                done += n
+            return done
 
+        if len(spans) == 1:
+            src, size, dst = spans[0]
+            if parts <= 1 or size == 0:
+                return read_span(src, size, dst)
+            step = -(-size // parts)
+            step = -(-step // _ALIGN) * _ALIGN
+            spans = [
+                (src + pos, min(step, size - pos), dst + pos)
+                for pos in range(0, size, step)
+            ]
+        if not spans:
+            return 0
         pool = _split_pool(parts)
-        got = sum(f.result() for f in [pool.submit(piece, o)
-                                       for o in range(0, size, step)])
-        if self.on_bytes is not None:
-            self.on_bytes(name, got)
-        return got
+        futures = [pool.submit(read_span, *span) for span in spans]
+        # A failing stripe must not release a descriptor or slot still in use.
+        concurrent.futures.wait(futures)
+        return sum(f.result() for f in futures)
 
     def _open_direct(self, name, view, size):
         """An O_DIRECT descriptor when QUAIL_KV_DIRECT=1 and `view` allows one, or None.
@@ -4380,31 +4390,8 @@ class LocalSource:
                     if self.on_bytes is not None:
                         self.on_bytes(name, r)
         else:
-            def buffered_piece(rel, end):
-                pos = rel
-                while pos < end:
-                    stop = end if self.on_bytes is None else min(end, pos + DIRECT_PIECE)
-                    r = os.preadv(fd, [view[pos:stop]], offset + pos)
-                    if not r:
-                        break
-                    if self.on_bytes is not None:
-                        self.on_bytes(name, r)
-                    pos += r
-                return pos - rel
-
-            parts = optimal_local_io_threads(length)
-            if parts > 1 and length >= (4 << 20):
-                step = -(-length // parts)
-                step = -(-step // _ALIGN) * _ALIGN
-                pool = _split_pool(parts)
-                futures = [
-                    pool.submit(buffered_piece, r, min(length, r + step))
-                    for r in range(0, length, step)
-                ]
-                concurrent.futures.wait(futures)
-                got = sum(f.result() for f in futures)
-            else:
-                got = buffered_piece(0, length)
+            parts = optimal_local_io_threads(length) if length >= (4 << 20) else 1
+            got = self._read_buffered(fd, view, name, [(offset, length, 0)], parts)
         if got != length:
             raise IOError(f"short range read {got}/{length} from {name}@{offset}")
         return length
@@ -4457,23 +4444,8 @@ class LocalSource:
                 else:
                     tasks.append((foff, flen, boff))
 
-            def _read_span(task):
-                s_off, s_len, s_boff = task
-                done = 0
-                while done < s_len:
-                    r = os.preadv(
-                        fd, [view[s_boff + done : s_boff + s_len]], s_off + done
-                    )
-                    if not r:
-                        break
-                    done += r
-                return done
-
             parts = min(len(tasks), max(2, optimal_local_io_threads(total_expected)))
-            pool = _split_pool(parts)
-            got = sum(f.result() for f in [pool.submit(_read_span, tk) for tk in tasks])
-            if self.on_bytes is not None and got > 0:
-                self.on_bytes(name, got)
+            got = self._read_buffered(fd, view, name, tasks, parts)
         if got != total_expected:
             raise IOError(
                 f"short multi-range read {got}/{total_expected} from {name}"
