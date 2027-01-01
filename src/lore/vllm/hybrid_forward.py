@@ -6,11 +6,12 @@ from dataclasses import replace
 from itertools import accumulate
 
 import torch
-from vllm.forward_context import override_forward_context
 
 
-def embed_slice(model, state, start, end, device, encoded, meter=None):
+def embed_slice(model, state, start, end, device, encoded=None, meter=None):
     """Recompute encoder outputs for intersected media and preserve original M-RoPE."""
+    if encoded is None and (state.mm_features or state.mrope_positions is not None):
+        raise ValueError("Expected text-only Qwen3 input")
     ids = torch.tensor(state.prompt_token_ids[start:end], device=device, dtype=torch.long)
     if state.mrope_positions is None:
         if state.mm_features:
@@ -98,8 +99,14 @@ def prefix_context(ctx, names, batch, block, device):
     )
 
 
-def recompute(runner, ctx, names, block, spans, limits, encoded, meter=None):
-    """Packed prefill for a non-increasing per-request sequence of layer ends."""
+def recompute(runner, ctx, names, block, spans, limits, encoded=None, meter=None):
+    """Run packed prefix prefill over non-increasing layer ends.
+
+    Conditional joins omit the media cache to enforce text-only input.
+    Hybrid prefill passes its per-request encoder cache, including when empty.
+    """
+    from vllm.forward_context import override_forward_context
+
     model = runner.get_model()
     decoder = getattr(model, "language_model", model).model
     device = runner.device

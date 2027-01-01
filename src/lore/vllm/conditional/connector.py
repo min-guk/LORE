@@ -17,10 +17,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from lore.core import kv_store
 from lore.core.types import lore_env
 from lore.planner.workload.conditional import Profile
-from lore.vllm.conditional.forward import recompute
 from lore.vllm.conditional.io import page_view
 from lore.vllm.conditional.plan import Hit, cacheflow, join_decision, read_ranges
 from lore.vllm.connector import _ConnectorHub, _extract_mm_spans
+from lore.vllm.hybrid_forward import recompute
 
 
 @dataclass

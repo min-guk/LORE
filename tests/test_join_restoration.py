@@ -185,3 +185,29 @@ def test_join_rejects_page_remapping_before_fit(monkeypatch, name):
         check_allocator()
     monkeypatch.setenv(name, "expandable_segments:False")
     check_allocator()
+
+
+def test_join_and_hybrid_use_the_same_text_positions():
+    from types import SimpleNamespace
+
+    from lore.vllm.hybrid_forward import embed_slice
+
+    state = SimpleNamespace(prompt_token_ids=list(range(48)), mm_features=[], mrope_positions=None)
+    model = SimpleNamespace(embed_input_ids=lambda ids: ids[:, None] * 3)
+    join = embed_slice(model, state, 16, 32, "cpu")
+    hybrid = embed_slice(model, state, 16, 32, "cpu", {})
+    assert torch.equal(join[0], hybrid[0])
+    assert torch.equal(join[1], hybrid[1])
+    assert join[0][:, 0].tolist() == [i * 3 for i in range(16, 32)]
+    assert join[1].tolist() == list(range(16, 32))
+
+
+@pytest.mark.parametrize("media,positions", [([object()], None), ([], torch.zeros(3, 8))])
+def test_join_rejects_non_text_before_embedding(media, positions):
+    from types import SimpleNamespace
+
+    from lore.vllm.hybrid_forward import embed_slice
+
+    state = SimpleNamespace(prompt_token_ids=list(range(8)), mm_features=media, mrope_positions=positions)
+    with pytest.raises(ValueError, match="text-only"):
+        embed_slice(None, state, 0, 8, "cpu")
