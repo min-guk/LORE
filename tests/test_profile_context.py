@@ -238,7 +238,13 @@ def test_allocator_check_does_not_start_cuda(monkeypatch):
         get_allocator_backend=lambda: "native",
         get_per_process_memory_fraction=lambda device: 0.75 if device == 1 else 1.0,
     )
-    assert profile_context._cuda_allocator() == [1, "native", .75]
+    assert profile_context._cuda_allocator() == [1, "native", .75, None]
+    config = SimpleNamespace(_accelerator_getAllocatorSettings=lambda: "garbage_collection_threshold:0.8")
+    monkeypatch.setitem(profile_context.sys.modules, "torch", SimpleNamespace(cuda=cuda, _C=config))
+    before = profile_context.identify("key", "vllm", {}, "bf16e8")
+    config._accelerator_getAllocatorSettings = lambda: "expandable_segments:False"
+    after = profile_context.identify("key", "vllm", {}, "bf16e8")
+    assert before["runtime"] != after["runtime"]
 
 
 def test_missing_fit_never_relabels_a_native_run_as_load_all(profile, monkeypatch):

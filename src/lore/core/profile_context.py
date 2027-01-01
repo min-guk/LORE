@@ -64,14 +64,19 @@ def _pid_namespace():
 
 def _cuda_allocator():
     """Inspect an existing worker without importing torch or initializing CUDA."""
-    cuda = getattr(sys.modules.get("torch"), "cuda", None)
+    torch = sys.modules.get("torch")
+    cuda = getattr(torch, "cuda", None)
     if cuda is None or not cuda.is_initialized():
         return None
     current = cuda.current_device()
     memory = cuda.memory
     fraction = getattr(memory, "get_per_process_memory_fraction", None)
     backend = getattr(memory, "get_allocator_backend", None)
-    return [current, backend() if backend else None, fraction(current) if fraction else None]
+    # A runtime may replace the allocator configuration after startup without
+    # changing the environment or the per-process limit. Avoid a heap snapshot.
+    settings = getattr(getattr(torch, "_C", None), "_accelerator_getAllocatorSettings", None)
+    return [current, backend() if backend else None, fraction(current) if fraction else None,
+            settings() if callable(settings) else None]
 
 
 def _storage():
