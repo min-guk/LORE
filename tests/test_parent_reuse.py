@@ -761,21 +761,23 @@ def test_demand_direct_io_respects_slot_and_record_bounds(records, monkeypatch, 
     assert stats["private_buffer_s"] == (stats["buffer_s"] if staging == "private" else 0)
 
 
-@pytest.mark.parametrize("pieces,abort", [(1, False), (2, False), (4, False), (1, True)])
-def test_fragmented_gap_streams_only_logical_bytes_in_order(tmp_path, monkeypatch, pieces, abort):
+@pytest.mark.parametrize(
+    "pieces,abort", [(1, False), (2, False), (4, False), (1, True), (0, False), (0, True)]
+)
+def test_tiled_gap_streams_only_logical_bytes_in_order(tmp_path, monkeypatch, pieces, abort):
     t = pytest.importorskip("torch")
     if not t.cuda.is_available():
         pytest.skip("requires CUDA")
     pytest.importorskip("nvidia.nvcomp")
     for key, value in {
-        "PINNED_GB": "0.002", "UPLOAD_GB": "0", "REUSE_PARENTS": "1",
+        "PINNED_GB": "0.002" if pieces else "0.005", "UPLOAD_GB": "0", "REUSE_PARENTS": "1",
         "READERS": "1", "DIRECT": "1", "POOL": "ranges", "SYNC_FREE": "1",
         "RESTORE_STREAM": "1", "CODEC": "bf16e8",
     }.items():
         monkeypatch.setenv("LORE_KV_" + key, value)
-    monkeypatch.setattr(kv, "DIRECT_PIECE", 64 << 10)
+    monkeypatch.setattr(kv, "DIRECT_PIECE", (64 if pieces else 16) << 10)
     n = 160
-    width = pieces * kv.DIRECT_PIECE
+    width = (pieces or 4) * kv.DIRECT_PIECE
     gen = t.Generator().manual_seed(6)
     bits = t.randint(-32768, 32768, (2, 2, n, 8, 128), dtype=t.int16, generator=gen)
     data, ext = kv.encode(t, bits.cuda().view(t.bfloat16), "bf16e8")
@@ -808,8 +810,10 @@ def test_fragmented_gap_streams_only_logical_bytes_in_order(tmp_path, monkeypatc
         with pf.cv:
             pf._reap()
             pf.pool.clear_parents()
-            pressure = pf.pool.take(pf.pool.capacity - (2 * width + (32 << 10)))
-            assert pressure is not None
+            pressure = None
+            if pieces:
+                pressure = pf.pool.take(pf.pool.capacity - (2 * width + (32 << 10)))
+                assert pressure is not None
             spare = pf.pool.free_bytes()
         offsets = []
         read = store.source.read_range_into
@@ -833,13 +837,29 @@ def test_fragmented_gap_streams_only_logical_bytes_in_order(tmp_path, monkeypatc
             out = whole.cpu().view(t.int16)[:, :, rows]
             assert out[:, :, :16].eq(-7).all() and out[:, :, 16:].equal(bits[:, :, 16:])
             stats = store.direct_read_stats["prefix_gap"]
-            assert stats["tiled_bytes"] == size
-            assert stats["tiled_reserved_bytes"] == 2 * width
+            if pieces:
+                assert stats["tiled_bytes"] == size
+                assert stats["tiled_reserved_bytes"] == 2 * width
+            else:
+                assert stats["streamed_bytes"] == size
+                assert stats["streamed_ranges"] == len(offsets)
+                # The second call must reuse the intact parent even while its
+                # first copy is still owned by the prefetcher.
+                monkeypatch.setattr(
+                    store.source, "read_range_into", lambda *a: pytest.fail("reread")
+                )
+                whole.fill_(0)
+                assert store._load_record(name, 0, ids, 0, "prefix_gap") == n
+                out = whole.cpu().view(t.int16)[:, :, rows]
+                assert out[:, :, :16].eq(0).all() and out[:, :, 16:].equal(bits[:, :, 16:])
+                assert stats["records"] == 1
         t.cuda.synchronize()
         with pf.cv:
             pf._reap()
-            assert pf.pool.free_bytes() == spare and not pf.pool.parents
-            pf.pool.give(pressure)
+            assert pf.pool.free_bytes() == spare
+            assert bool(pf.pool.parents) == (not pieces and not abort)
+            if pressure is not None:
+                pf.pool.give(pressure)
         assert store._pinned is None
     finally:
         pf.close()
