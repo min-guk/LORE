@@ -311,3 +311,23 @@ def test_local_calibration_uses_the_target_of_a_symlink(tmp_path):
         assert store._profiled_drives(source, {"device_Bps": {"unknown": 1}}, {1: str(link)}) == {}
     finally:
         source.close()
+
+
+def test_lore_storage_sample_keeps_rare_devices_even_between_quantiles():
+    from benchmarks.run_hybrid import _lore_probe_files
+
+    # The fourth device has one record outside the old size quantiles.
+    class Record:
+        def __init__(self, rank):
+            self.st_dev = 3 if rank == 2 else rank % 3
+            self.st_size = 2600 * (1 << 20) - rank
+
+        def stat(self):
+            return self
+
+    files = [Record(i) for i in range(16)]
+    selected = _lore_probe_files(files)
+    assert len(set(selected)) == 9
+    assert {f.st_dev for f in selected} == {0, 1, 2, 3}
+    assert selected[0] is files[0] and selected[-1] is files[-1]
+    assert _lore_probe_files(files[:8]) == files[:8]

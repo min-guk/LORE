@@ -141,6 +141,22 @@ def _device_rates(trace, devices):
     return result
 
 
+def _lore_probe_files(files):
+    """Cover devices first, then span the remaining document sizes."""
+    rows = sorted(((p, p.stat()) for p in files), key=lambda row: -row[1].st_size)
+    first = {}
+    for i, (_, info) in enumerate(rows):
+        first.setdefault(info.st_dev, i)
+    # Keep at least one complete file per drive within the 64-event trace.
+    count = min(len(rows), 64, max(len(first), (24 << 30) // rows[0][1].st_size))
+    chosen = set(list(first.values())[:count])
+    remaining = [i for i in range(len(rows)) if i not in chosen]
+    extra = count - len(chosen)
+    for i in range(extra):
+        chosen.add(remaining[(i + 1) * len(remaining) // extra - 1])
+    return [rows[i][0] for i in sorted(chosen)]
+
+
 def lore_read_profile(files):
     """Profile complete compressed documents through the production host reader.
 
@@ -152,11 +168,8 @@ def lore_read_profile(files):
     from lore.core import kv_store
     from lore.core.types import scoped_lore_env
 
-    # Include both large and small documents while bounding calibration I/O.
-    ordered = sorted(files, key=lambda path: -path.stat().st_size)
-    peak = ordered[0].stat().st_size
-    count = min(len(files), 64, max(1, (24 << 30) // peak))
-    sample = [ordered[i * (len(files) - 1) // max(1, count - 1)] for i in range(count)]
+    sample = _lore_probe_files(files)
+    count = len(sample)
     store = sample[0].parent
     plan = [(i, str(path)) for i, path in enumerate(sample)]
     total = sum(path.stat().st_size for path in sample)
