@@ -32,7 +32,6 @@ Environment:
                            (lossless, CPU decode) | fp8 | int4 (lossy)
   QUAIL_KV_ZALGO           nvCOMP algorithm of bf16z (default ANS)
   QUAIL_FORCE_PAGED=1      run the paged path without a store (the control)
-  QUAIL_KV_LOAD_FRACTION=f load stored documents up to fraction f of tokens
   QUAIL_KV_PREFETCH=0|1    read loaded documents on background threads
                            (default 1 with QUAIL_KV_STORE)
   QUAIL_KV_READERS=n       documents read at once (default 2)
@@ -43,7 +42,7 @@ Environment:
   QUAIL_KV_DIRECT=1        read a local store with O_DIRECT (no page cache), in
                            16 MiB pieces
                            (defaults 8 x 3.7 GB)
-  QUAIL_KV_PLAN            calibrated (default), all, none or adaptive
+  QUAIL_KV_PLAN            calibrated (default), all or none. Quail also has split and adaptive.
   LORE_KV_OVERLAP         auto (buffer-aware scheduling) or all (Load All control)
   QUAIL_KV_DECODE=gpu|cpu  where compressed KV is decoded (default gpu)
   QUAIL_KV_EMULATE_GBPS=b  cap the readers' total rate at b GB/s
@@ -66,8 +65,8 @@ Environment:
   QUAIL_KV_FALLBACK_GATE=0|1
                            1: fall back only when the store reads below half
                            the planned rate (default under the calibrated
-                           plan); 0: whenever the GPU would wait (default
-                           under the load-all plan: recompute only on GPU idle)
+                           plan); 0: whenever the GPU would wait.
+                           Load All and recompute-only disable fallback.
   QUAIL_KV_FALLBACK_CAP_S  prefill seconds one fallback adds at most
                            (default 1, and never more than the seconds of
                            reading the pinned slots hold); the next fallback
@@ -229,6 +228,8 @@ def apply_config_file():
 
 
 def store_dir():
+    if _env("QUAIL_KV_PLAN") == "none" and backend_mode() == "lore":
+        return None
     return _env("QUAIL_KV_STORE")
 
 
@@ -286,9 +287,14 @@ def backend_mode() -> str:
     return "lmcache" if _env("QUAIL_KV_BACKEND") == "lmcache" else "lore"
 
 
+def bf16_only() -> bool:
+    """Native stores default to BF16. Standalone format tools may inspect any dtype."""
+    return bool(store_dir() or dump_dir() or _env("LORE_KV_BF16_ONLY") == "1")
+
+
 def validate_bf16_kv(dtype, codec_name: str) -> None:
     """Require native BF16 cache bits in the paper protocol, including before QKV3 dispatch."""
-    if lore_env("LORE_KV_BF16_ONLY") != "1":
+    if not bf16_only():
         return
     if str(dtype).removeprefix("torch.").lower() not in ("bfloat16", "bf16"):
         raise ValueError(f"Expected BF16 KV, got {dtype!s}. Refusing implicit conversion.")
@@ -307,6 +313,8 @@ def codec() -> str:
 
 def prefetch_enabled() -> bool:
     """Whether background readers read stored KV; on by default with a store."""
+    if _env("QUAIL_KV_PLAN") == "none" and backend_mode() == "lore":
+        return False
     value = _env("QUAIL_KV_PREFETCH")
     if value is None:
         return _env("QUAIL_KV_STORE") is not None
@@ -578,14 +586,9 @@ def fallback_mode() -> int:
     if (backend_mode() == "lmcache" or kv_policy.selector() != "native"
             or kv_overlap.mode() == "all"):
         return 0
-    # Enable live hysteresis fallback by default for calibrated/cost plans too;
-    # keep OFF only for unconditional load-all / lmcache (and explicit FALLBACK=0).
-    default = (
-        0
-        if lore_env("QUAIL_KV_PLAN", "calibrated") == "all"
-        else 1
-    )
-    return int(_env("QUAIL_KV_FALLBACK") or default) if calibrated() else 0
+    if _requested_plan() in ("all", "none"):
+        return 0
+    return int(_env("QUAIL_KV_FALLBACK") or "1") if calibrated() else 0
 
 
 def fallback_balance() -> bool:
@@ -602,9 +605,7 @@ def fallback_balance() -> bool:
 def fallback_gated() -> bool:
     """Whether the GPU-idle fallback waits for reads slower than the plan assumed.
 
-    Gated by default under calibrated/cost/adaptive plans, which already split
-    the documents between reads and prefill; under the fraction/load-all plan the
-    fallback prefills a withheld document whenever the GPU would wait for its read.
+    Calibrated and adaptive plans wait for evidence of slow reads.
     """
     value = _env("QUAIL_KV_FALLBACK_GATE")
     return (
@@ -614,25 +615,30 @@ def fallback_gated() -> bool:
     )
 
 
-def plan_mode():
-    """The load plan; load-all until the time constants are measured here.
+def _requested_plan():
+    # Accept the old spelling at the boundary. There is only one cost planner.
+    if _env("QUAIL_KV_LOAD_FRACTION") is not None:
+        raise ValueError("QUAIL_KV_LOAD_FRACTION was removed. Use calibrated, all or none.")
+    plan = lore_env("LORE_KV_PLAN", "calibrated")
+    if plan == "cost":
+        return "calibrated"
+    if plan not in ("calibrated", "all", "none", "adaptive", "split"):
+        raise ValueError(f"Unknown LORE_KV_PLAN {plan!r}")
+    return plan
 
-    QUAIL_KV_PLAN: calibrated (default: whole documents chosen up front by the cost
-    model and kept as made), fraction (load-all with the dynamic fallback), all
-    (unconditional load of every stored document), split (chunks of chunked files:
-    split_plan), cost, adaptive.
-    """
+
+def plan_mode():
+    """Resolve policy independently of profile availability on both engines."""
     if backend_mode() == "lmcache":
         return "lmcache"
+    plan = _requested_plan()
+    if plan == "none":
+        return plan
     if kv_policy.selector() != "native":
         if not calibrated():
             raise RuntimeError("KV selection needs a calibrated profile")
         return "calibrated"
-    plan = lore_env("QUAIL_KV_PLAN", "calibrated")
-    # Existing configuration files may still call the calibrated planner "cost".
-    if plan == "cost":
-        plan = "calibrated"
-    return plan if plan in ("fraction", "all", "none") or calibrated() else "fraction"
+    return plan
 
 
 def chunk_tokens() -> int:
@@ -736,7 +742,7 @@ def parse_header(raw):
         from lore.core import kv_codec
 
         qhdr = kv_codec.parse_qkv3_header(bytes(raw[:HEADER_BYTES]))
-        if _env("LORE_KV_BF16_ONLY") == "1" and qhdr.primary_dtype_id != kv_codec.DTypeId.BF16:
+        if bf16_only() and qhdr.primary_dtype_id != kv_codec.DTypeId.BF16:
             raise ValueError(f"Expected BF16 KV in QKV3, got dtype id {qhdr.primary_dtype_id}")
         return (
             MAGIC3,
@@ -748,7 +754,7 @@ def parse_header(raw):
             (qhdr.total_c_bytes, qhdr.total_r_bytes),
         )
     magic, P, L, H, D, cid = _HDR.unpack_from(raw)
-    if (_env("LORE_KV_BF16_ONLY") == "1" and magic in (MAGIC, MAGIC2)
+    if (bf16_only() and magic in (MAGIC, MAGIC2)
             and cid not in (CODECS["bf16"], *PIECE_TABLE_CODECS)):
         raise ValueError(f"Expected a BF16 KV payload, got codec id {cid}")
     return magic, P, L, H, D, cid, _EXT.unpack_from(raw, _HDR.size)
@@ -781,12 +787,17 @@ def decode_qkv_file_bytes(t, raw_bytes: bytes | bytearray | memoryview, *, devic
 # ---------------------------------------------------------------- read cost model
 def _profile_required() -> bool:
     required = _env("QUAIL_KV_REQUIRE_PROFILE")
-    if required is None:
-        plan = _env("QUAIL_KV_PLAN")
-        if plan is None and (_env("QUAIL_KV_BF16_ONLY") == "1" or _env("QUAIL_KV_STORE")):
-            plan = "calibrated"
-        required = "1" if plan in ("cost", "calibrated", "adaptive") else "0"
-    return required == "1"
+    if backend_mode() == "lmcache":
+        return required == "1"
+    # Offline tools can use manual coefficients. A live native store must
+    # validate its actual fit even if the caller inherited an old opt-out.
+    if store_dir() and _requested_plan() in ("calibrated", "adaptive", "split"):
+        return True
+    if required is not None:
+        return required == "1"
+    if not _env("QUAIL_KV_PLAN") and _env("QUAIL_KV_BF16_ONLY") != "1":
+        return False
+    return _requested_plan() in ("calibrated", "adaptive", "split")
 
 
 def _bound_storage() -> bool:
@@ -1127,8 +1138,8 @@ DECODE_US = {
 # The plan and the fallback weigh prefill seconds against read seconds. The prefill and
 # restore times depend on the GPU and the model, so they are measured: every run with a
 # store times its forward passes and restores, and the fit is kept per GPU and model.
-# Nothing measured on another GPU is used: until a fit exists the plan is load-all and
-# the fallback is off (plan_mode, fallback_mode).
+# A costed run requires its own complete profile. Collection uses an explicit
+# control so a missing calibration cannot silently change the benchmark arm.
 _HARDWARE = {"key": None}
 
 
@@ -1137,8 +1148,8 @@ def profiling() -> bool:
 
     Every coefficient the cost model decides from comes from a profiling run on the
     hardware (GPU, CPU, model) it runs on; other runs only read them, so a query's
-    decisions do not drift with the runs before it. Hardware without a profile gets
-    no cost decisions (plan load-all, fallback off) until it is profiled.
+    decisions do not drift with the runs before it. Use the explicit Load All
+    control when collecting restore and I/O measurements.
     """
     return _env("QUAIL_KV_PROFILE") == "1"
 
@@ -1379,9 +1390,7 @@ def require_profile() -> None:
     Profiling and unplanned diagnostics can run before calibration. The primary
     policy requires a measured fit on both engines.
     """
-    if profiling():
-        return
-    if not _profile_required():
+    if profiling() or not _profile_required():
         return
     bundle = _env("QUAIL_KV_MEASURED_PROFILE")
     if bundle:
@@ -2349,7 +2358,7 @@ def rebalance_rates(pf, *, withheld, pending):
 def replan_enabled() -> bool:
     """Whether online early-pass selectivity/limit replanning is enabled."""
     return (kv_policy.selector() == "native" and _env("QUAIL_KV_REPLAN") != "0"
-            and kv_overlap.mode() != "all")
+            and kv_overlap.mode() != "all" and _env("QUAIL_KV_PLAN") != "none")
 
 
 def tree_plan_enabled() -> bool:
@@ -2909,8 +2918,8 @@ def shared_prefix_lengths(lengths, names, stored):
 
 
 def load_fraction():
-    f = _env("QUAIL_KV_LOAD_FRACTION")
-    return None if f is None else float(f)
+    """Compatibility hook for the Quail stage executor."""
+    return None
 
 
 # ----------------------------------------------------- sources & hardware solvers
@@ -4619,8 +4628,10 @@ def pack_store_slabs(
 
     The build directory retains its inputs for layout comparisons. Publish the
     manifest and only the referenced slabs via lore.core.slab_store.publish.
-    slab_only=False reproduces the legacy mixed layout.
     """
+    # Existing benchmark publishers pass slab_only=True explicitly.
+    if slab_only is not True:
+        raise ValueError("Mixed KV writes were removed. Use slab-only packing.")
     if slab_max_bytes <= 0 or max_item_bytes <= 0:
         raise ValueError("Slab and item sizes must be positive")
     flush_async_dumps()
@@ -4654,8 +4665,6 @@ def pack_store_slabs(
             files[entry.name] = sz
             if sz <= 0:
                 raise ValueError(f"Empty KV record: {entry.path}")
-            if not slab_only and sz >= max_item_bytes:
-                continue
             tokens = 0
             try:
                 with open(entry.path, "rb") as qf:
@@ -4860,6 +4869,9 @@ def pack_store_slabs(
             except OSError:
                 pass
 
+    records = {name for name in files if name.endswith(".qkv")}
+    if slabs_map.keys() != records:
+        raise RuntimeError("Incomplete KV slab packing")
     out_path = os.path.join(store_dir, MANIFEST_NAME)
     tmp_manifest = out_path + ".tmp"
     payload = {
@@ -4876,9 +4888,9 @@ def pack_store_slabs(
     return {
         "store_dir": store_dir,
         "slab_order": slab_order_tag,
-        "total_qkv_files": sum(1 for k in files if k.endswith(".qkv")),
+        "total_qkv_files": len(records),
         "packed_qkv_files": len(slabs_map),
-        "direct_large_files": sum(1 for k in files if k.endswith(".qkv")) - len(slabs_map),
+        "direct_large_files": len(records) - len(slabs_map),
         "num_slabs": slab_count,
         "packed_bytes": packed_bytes,
         "slab_bytes": sum(e.stat().st_size for e in os.scandir(slab_dir)
@@ -15203,7 +15215,6 @@ class KVStore:
             fallback_documents=self.fallback_documents,
             early_fallback_documents=self.early_fallback_documents,
             loaded_lengths=self.loaded_lengths,
-            load_fraction=load_fraction(),
             s3_requests=getattr(remote, "requests", 0),
             s3_bytes=getattr(remote, "bytes_read", 0),
             s3_slabs=bool(getattr(remote, "slabs", None)),

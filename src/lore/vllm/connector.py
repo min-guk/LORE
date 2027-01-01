@@ -1914,8 +1914,13 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         if not self._pending_wave:
             return
         # As in Quail, a required calibration cannot silently degrade to load-all.
-        if self.connector_mode == "lore" and kv_store.plan_mode() != "all":
+        plan = "lmcache" if self.connector_mode == "lmcache" else kv_store.plan_mode()
+        if plan in ("adaptive", "split"):
+            raise ValueError(f"Quail-only KV plan {plan!r} is unsupported by vLLM")
+        if plan == "calibrated":
             kv_store.require_profile()
+            if not kv_store.calibrated():
+                raise RuntimeError("No calibrated KV plan available. Profile this worker first.")
         wave = dict(self._pending_wave)
         self._pending_wave.clear()
         primaries: list[tuple[str, str, int, int, int, int, float]] = []
@@ -2012,13 +2017,10 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
         partial = {}
         buffer_order = None
 
-        if self.connector_mode == "lmcache" or kv_store.plan_mode() in (
-            "fraction",
-            "all",
-        ):
+        if plan in ("lmcache", "all"):
             chosen_indices = set(range(len(primaries)))
-        elif not kv_store.calibrated():
-            chosen_indices = set(range(len(primaries)))
+        elif plan == "none":
+            chosen_indices = set()
         else:
             prof_ovh = kv_store.restore_overhead_s()
             fused_on = lore_env("QUAIL_KV_FUSED_SCATTER", "1") != "0"

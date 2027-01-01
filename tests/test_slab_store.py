@@ -7,12 +7,12 @@ import pytest
 from lore.core import kv_store, slab_store
 
 
-def _build(path, mixed=False):
+def _build(path):
     src = {"a.qkv": b"a" * 100, "b.qkv": b"b" * 500, "c.qkv": b"c" * 9800}
     for name, data in src.items():
         (path / name).write_bytes(data)
         (path / name.replace(".qkv", ".meta")).write_text(json.dumps({"name": name, "tokens": 16}))
-    kv_store.pack_store_slabs(str(path), order="id", max_item_bytes=1024, slab_only=not mixed)
+    kv_store.pack_store_slabs(str(path), order="id", max_item_bytes=1024)
     return src
 
 
@@ -87,8 +87,13 @@ def test_publish_and_stage(tmp_path, monkeypatch):
 
 
 def test_legacy_mixed_or_invalid_mapping(tmp_path):
-    src = _build(tmp_path, mixed=True)
-    m = json.loads((tmp_path / "_manifest.json").read_bytes())
+    src = _build(tmp_path)
+    path = tmp_path / "_manifest.json"
+    m = json.loads(path.read_bytes())
+    # Simulate an existing store whose largest record was never packed.
+    slab, _, _, _ = m["slabs"].pop("c.qkv")
+    (tmp_path / slab).unlink()
+    path.write_text(json.dumps(m))
     assert "c.qkv" not in m["slabs"]
     with pytest.raises(ValueError, match="Missing slab"):
         slab_store.inventory(m)
@@ -194,3 +199,34 @@ def test_prefix_identity_and_position_are_independent_of_matching_byte_lengths()
     manifest["meta"]["a.meta"]["tokens"] = 32
     with pytest.raises(ValueError, match="Missing KV parent"):
         slab_store.index(manifest, require_all=False)
+
+
+def test_slab_writer_never_excludes_large_records(tmp_path):
+    src = _build(tmp_path)
+    manifest = json.loads((tmp_path / "_manifest.json").read_bytes())
+    assert manifest["slabs"].keys() == src.keys()
+    info = kv_store.pack_store_slabs(str(tmp_path), max_item_bytes=1, order="id", slab_only=True)
+    assert info["packed_qkv_files"] == info["num_slabs"] == len(src)
+    assert info["direct_large_files"] == 0
+    sealed = (tmp_path / "_manifest.json").read_bytes()
+    with pytest.raises(ValueError, match="Mixed KV writes"):
+        kv_store.pack_store_slabs(str(tmp_path), slab_only=False)
+    assert (tmp_path / "_manifest.json").read_bytes() == sealed
+    assert all((tmp_path / k).read_bytes() == v for k, v in src.items())
+
+
+@pytest.mark.parametrize("setting", ["LORE_KV_STORE", "QUAIL_KV_DUMP"])
+def test_runtime_defaults_to_lossless_bf16(monkeypatch, tmp_path, setting):
+    for ns in ("LORE", "QUAIL"):
+        for suffix in ("CODEC", "BF16_ONLY"):
+            monkeypatch.delenv(f"{ns}_KV_{suffix}", raising=False)
+    monkeypatch.setenv(setting, str(tmp_path))
+    assert kv_store.bf16_only() and kv_store.codec() == "bf16e8"
+    kv_store.validate_bf16_kv("torch.bfloat16", kv_store.codec())
+    with pytest.raises(ValueError, match="Expected BF16"):
+        kv_store.validate_bf16_kv("float16", kv_store.codec())
+    with pytest.raises(ValueError, match="lossless BF16"):
+        kv_store.validate_bf16_kv("bfloat16", "fp8ans")
+    monkeypatch.setenv("LORE_KV_BF16_ONLY", "0")
+    with pytest.raises(ValueError, match="Expected BF16"):
+        kv_store.validate_bf16_kv("float16", kv_store.codec())

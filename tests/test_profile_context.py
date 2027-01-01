@@ -203,3 +203,85 @@ def test_quail_plugin_rejects_unprofiled_store_without_explicit_plan(profile, mo
     monkeypatch.setattr(plugin, "_get_or_create_store", lambda executor: store)
     with pytest.raises(RuntimeError, match="no complete profile"):
         plugin.plan_anchors(executor, {})
+
+
+@pytest.mark.parametrize("name", [
+    "PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF", "VLLM_USE_V2_MODEL_RUNNER",
+    "VLLM_WEIGHT_OFFLOADING_DISABLE_UVA", "VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY",
+])
+def test_worker_change_rejects_a_warm_profile(profile, monkeypatch, name):
+    monkeypatch.setenv(name, "changed-after-validation")
+    with pytest.raises(RuntimeError, match="no complete profile"):
+        kv.require_profile()
+
+
+@pytest.mark.parametrize("getter,changed", [
+    ("_pid_namespace", "pid:[different-container]"),
+    ("_cuda_allocator", [0, "native", 0.45]),
+])
+def test_actual_runtime_change_invalidates_the_fit(profile, monkeypatch, getter, changed):
+    from lore.core import profile_context
+    monkeypatch.setattr(profile_context, getter, lambda: changed)
+    with pytest.raises(RuntimeError, match="no complete profile"):
+        kv.require_profile()
+
+
+def test_allocator_check_does_not_start_cuda(monkeypatch):
+    from types import SimpleNamespace
+    from lore.core import profile_context
+    cuda = SimpleNamespace(is_initialized=lambda: False)
+    monkeypatch.setitem(profile_context.sys.modules, "torch", SimpleNamespace(cuda=cuda))
+    assert profile_context._cuda_allocator() is None
+    cuda.is_initialized = lambda: True
+    cuda.current_device = lambda: 1
+    cuda.memory = SimpleNamespace(
+        get_allocator_backend=lambda: "native",
+        get_per_process_memory_fraction=lambda device: 0.75 if device == 1 else 1.0,
+    )
+    assert profile_context._cuda_allocator() == [1, "native", .75]
+
+
+def test_missing_fit_never_relabels_a_native_run_as_load_all(profile, monkeypatch):
+    for ns in ["LORE", "QUAIL"]:
+        for key in ["PLAN", "REQUIRE_PROFILE", "BF16_ONLY"]:
+            monkeypatch.delenv(f"{ns}_KV_{key}", raising=False)
+    kv.set_hardware("no profile here")
+    assert kv.plan_mode() == "calibrated"
+    for required in [None, "0", "1"]:
+        if required is not None:
+            monkeypatch.setenv("LORE_KV_REQUIRE_PROFILE", required)
+        with pytest.raises(RuntimeError, match="no complete profile"):
+            kv.require_profile()
+    monkeypatch.delenv("LORE_KV_REQUIRE_PROFILE")
+    monkeypatch.setenv("LORE_KV_PLAN", "all")
+    kv.require_profile()
+    assert kv.plan_mode() == "all" and not kv.fallback_enabled()
+
+
+def test_none_does_not_launch_reads_or_disable_writes(profile, monkeypatch):
+    monkeypatch.setenv("LORE_KV_PLAN", "none")
+    monkeypatch.setenv("LORE_KV_PREFETCH", "1")
+    monkeypatch.setenv("LORE_KV_DUMP", "test-dump")
+    assert kv.plan_mode() == "none"
+    assert kv.store_dir() is None and kv.dump_dir() == "test-dump"
+    assert not kv.prefetch_enabled() and not kv.fallback_enabled() and not kv.replan_enabled()
+
+
+@pytest.mark.parametrize("key,value", [
+    ("PLAN", "fraction"), ("PLAN", "misspelled"), ("LOAD_FRACTION", "0.4")
+])
+def test_obsolete_plans_do_not_change_selected_work(profile, monkeypatch, key, value):
+    monkeypatch.setenv("LORE_KV_" + key, value)
+    with pytest.raises(ValueError):
+        kv.plan_mode()
+
+
+def test_disable_flag_cannot_bypass_runtime_recalibration(profile, monkeypatch):
+    monkeypatch.setenv("LORE_KV_REQUIRE_PROFILE", "0")
+    monkeypatch.setenv("LORE_KV_A1_MS", "1")
+    with pytest.raises(RuntimeError, match="manual cost"):
+        kv.require_profile()
+    monkeypatch.delenv("LORE_KV_A1_MS")
+    monkeypatch.setenv("LORE_KV_PINNED_GB", "12")
+    with pytest.raises(RuntimeError, match="no complete profile"):
+        kv.require_profile()

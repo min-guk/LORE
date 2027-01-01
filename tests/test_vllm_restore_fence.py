@@ -603,3 +603,17 @@ def test_partial_prefix_stats_do_not_change_whole_request_counts(tmp_path, monke
     assert row["loaded_documents"] == 1
     assert row["fallback_documents"] == 0
     assert hub.covered_prefix_segments == 0
+
+
+@pytest.mark.parametrize("plan", ["adaptive", "split", "fraction"])
+def test_unsupported_plan_cannot_drain_vllm_wave(monkeypatch, plan):
+    pytest.importorskip("vllm")
+    import lore.vllm.connector as c
+
+    monkeypatch.setenv("LORE_KV_PLAN", plan)
+    monkeypatch.setenv("LORE_KV_SELECTOR", "native")
+    request = object()
+    state = SimpleNamespace(connector_mode="lore", _pending_wave={"r": request})
+    with pytest.raises(ValueError, match="Quail-only|Unknown LORE_KV_PLAN"):
+        c.LOREKVConnectorV1._plan_pending_wave(state)
+    assert state._pending_wave == {"r": request}
