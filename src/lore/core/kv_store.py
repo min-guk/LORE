@@ -8947,6 +8947,7 @@ class Prefetcher:
         # come out of the existing pinned pool, never a second host allocation.
         self._parent_links = parent_links or {}
         self._pending_parents = {}
+        self._bf16e8_parents = set()
         candidates = self._parent_links.values() if self._parent_links else parent_names
         self._parents = collections.Counter(candidates) if (
             _env("QUAIL_KV_REUSE_PARENTS") != "0" and not self.decode_cpu
@@ -9528,6 +9529,8 @@ class Prefetcher:
                 or n <= 0):
             return
         self.pool.remember_parent(name, slot, hdr, n)
+        if hdr[5] == CODECS["bf16e8"]:
+            self._bf16e8_parents.add(name)
 
     def _reuse_parent(self, name, reason):
         """Never wait for a parent. Each consumer owns its own CUDA event."""
@@ -9558,6 +9561,14 @@ class Prefetcher:
                 return None
             self._reap_nonblocking()
             return self.pool.take(size, protect_pending=True)
+
+    def try_gap_tiles(self, name, size):
+        """Borrow two I/O pieces from free space only. Never index partial records."""
+        with self.cv:
+            if (self.closed or name not in self._bf16e8_parents or not self.pool.ranges
+                    or size <= 2 * DIRECT_PIECE):
+                return None
+            return self.pool._allocate(2 * DIRECT_PIECE)
 
     def finish_parent_slot(self, name, slot, hdr, n, event):
         """Publish only successful full reads. The DMA still owns the original handle."""
@@ -10445,6 +10456,7 @@ class Prefetcher:
         with self.cv:
             self.closed = True
             self._pending_parents.clear()
+            self._bf16e8_parents.clear()
             self.pool.clear_parents()
             cancel = getattr(self.source, "cancel", None)
             if cancel is not None:
@@ -14538,6 +14550,73 @@ class KVStore:
             return covered_end
         return self._load_record(self.name(prefix_ids), key, prefix_ids, 0, reason)
 
+    def _load_tiled_gap(self, name, key, prefix_ids, start, slot, size, t0):
+        """Stream an evicted QKV1 record into the usual device decode buffer.
+
+        A fragmented pool need not allocate a private record-sized pinned buffer.
+        Each tile can be refilled after its own H2D, independently of the scatter.
+        """
+        t, pf = self.torch, self.prefetcher
+        dev = self.arena.k[0].device
+        io_s = direct_bytes = 0
+        try:
+            tiles = pf.slots[slot].split(DIRECT_PIECE)
+            fences = [t.cuda.Event(), t.cuda.Event()]
+            stream = self._restore_stream()
+            previous = prior_compute_event(t, stream)
+            with t.cuda.stream(stream):
+                payload = t.empty(size - HEADER_BYTES, dtype=t.uint8, device=dev)
+                buffer_s = time.perf_counter() - t0
+                for i, offset in enumerate(range(0, size, DIRECT_PIECE)):
+                    buf, fence = tiles[i % 2], fences[i % 2]
+                    if i >= 2:
+                        fence.synchronize()
+                    length = min(DIRECT_PIECE, size - offset)
+                    began = time.perf_counter()
+                    got = self.source.read_range_into(name, offset, length, memoryview(buf.numpy()))
+                    io_s += time.perf_counter() - began
+                    if got != length:
+                        raise IOError(f"Short KV range: expected {length}, got {got}")
+                    if self.source._delivery.direct:
+                        direct_bytes += got
+                    if i == 0:
+                        hdr = parse_header(bytes(buf[:HEADER_BYTES].numpy()))
+                        if hdr[0] != MAGIC or hdr[5] != CODECS["bf16e8"]:
+                            raise ValueError("Expected a complete BF16 QKV1 parent")
+                        pieces = piece_table(buf[HEADER_BYTES : HEADER_BYTES + 4 + 8 * 4096].numpy())
+                    lo = HEADER_BYTES if i == 0 else 0
+                    at = offset + lo - HEADER_BYTES
+                    payload[at : at + length - lo].copy_(buf[lo:length], non_blocking=True)
+                    fence.record()
+                received = time.perf_counter()
+                count = self._restore_payload(
+                    payload, hdr, size - HEADER_BYTES, key, prefix_ids, pieces,
+                    arena_ready=previous, start_off=start,
+                )
+                done = t.cuda.Event()
+                done.record()
+            t.cuda.current_stream(dev).wait_event(done)
+        except BaseException:
+            t.cuda.synchronize(dev)
+            pf.release(slot, None)
+            raise
+        pf.release(slot, fence)
+        self._record_direct_read("prefix_gap", size, received - t0)
+        stats = self.direct_read_stats["prefix_gap"]
+        mode = "o_direct" if direct_bytes == size else "buffered" if not direct_bytes else "mixed"
+        for field, value in (
+            ("tiled_records", 1), ("tiled_bytes", size), ("tiled_ranges", i + 1),
+            (mode + "_records", 1), ("o_direct_bytes", direct_bytes),
+            ("buffered_bytes", size - direct_bytes), ("io_s", io_s), ("buffer_s", buffer_s),
+        ):
+            stats[field] = stats.get(field, 0) + value
+        self.copy_s += time.perf_counter() - received
+        self.loaded_documents += 1
+        self.loaded_lengths.append(count)
+        self.loaded_tokens += count
+        self.loaded_bytes += size
+        return count
+
     def _load_record(self, name, key, prefix_ids, start, reason, *, cached=None):
         """Try a retained parent before falling back to a blocking device read."""
         take = getattr(self.prefetcher, "take_parent", None)
@@ -14559,6 +14638,11 @@ class KVStore:
         dev = self.arena.k[0].device
         gpu = dev.type == "cuda" and _cuda_ready(self.torch)
         try:
+            if (slot is None and reason == "prefix_gap" and gpu and direct and sync_free()
+                    and hasattr(pf, "try_gap_tiles")):
+                tiles = pf.try_gap_tiles(name, expected)
+                if tiles is not None:
+                    return self._load_tiled_gap(name, key, prefix_ids, start, tiles, expected, t0)
             # Give the device room for the last aligned sector, just like
             # prefetch. Never extend a view beyond the reserved pool slot.
             if direct:
