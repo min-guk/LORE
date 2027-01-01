@@ -1,6 +1,7 @@
 """Parent payloads stay immutable across independent consumers and cancellation."""
 
 import time
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -147,6 +148,37 @@ def test_never_publish_a_partial_parent(records):
         assert pf.take_parent(names[0], "prefix_gap") is None
     finally:
         pf.close()
+
+
+@pytest.mark.parametrize("finish", ["write_stats", "close"])
+def test_private_staging_lifetime(monkeypatch, finish):
+    t = pytest.importorskip("torch")
+    for key in ("STORE", "DUMP", "STATS"):
+        for prefix in ("LORE_KV_", "QUAIL_KV_"):
+            monkeypatch.delenv(prefix + key, raising=False)
+    monkeypatch.setattr(kv, "_cuda_ready", lambda t: False)
+    layer = t.empty((1, 1, 8), dtype=t.bfloat16)
+    arena = SimpleNamespace(k=[layer], dtype=layer.dtype, layer_kv=lambda i: (layer, layer))
+    store = kv.KVStore(t, arena)
+    store._buffer(1024)
+    scratch = weakref.ref(store._pinned)
+    fences = []
+
+    def synchronize():
+        assert scratch() is not None and store._pinned is scratch()
+        fences.append(True)
+
+    store._direct_copy = SimpleNamespace(synchronize=synchronize)
+    store._wait_direct_copy()
+    assert store._buffer(512).data_ptr() == scratch().data_ptr()
+    store._direct_copy = SimpleNamespace(synchronize=synchronize)
+    if finish == "write_stats":
+        store.write_stats("stage", 0)
+    else:
+        store.close()
+    assert scratch() is None and store._pinned is None
+    store.close()
+    assert fences == [True, True]
 
 
 @pytest.mark.parametrize("stage_miss", [False, True])

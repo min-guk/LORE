@@ -13556,6 +13556,12 @@ class KVStore:
             self.copy_s += time.perf_counter() - started
             self._direct_copy = None
 
+    def _release_direct_buffer(self):
+        # A finished executor may outlive its stage. Keep the private scratch
+        # reusable between reads, then drop our reference after the last DMA.
+        self._wait_direct_copy()
+        self._pinned = None
+
     def _buffer(self, nbytes):
         t = self.torch
         pin = _cuda_ready(t)
@@ -14635,7 +14641,7 @@ class KVStore:
         self.s3_upload_s += float(snap["s3_upload_s"])
 
     def close(self) -> None:
-        self._wait_direct_copy()
+        self._release_direct_buffer()
         self.flush_dumps()
         if self.prefetcher is not None:
             self.prefetcher.close()
@@ -15176,7 +15182,7 @@ class KVStore:
         }
 
     def write_stats(self, label, fresh_tokens):
-        self._wait_direct_copy()
+        self._release_direct_buffer()
         if async_dump_detach():
             dump_flush_wait_s = 0.0
         else:
