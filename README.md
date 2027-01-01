@@ -15,6 +15,19 @@ lore verify reference.json candidate.json --min-agreement 1 --min-f1 1
 
 `lore explain` estimates costs using a hardware profile. `lore verify` compares row decisions. `lore compare` checks repeated measured SemBench runs, including operator time, query time and sampled device-wide peak memory. These commands answer different questions.
 
+## QUAIL-B joins
+
+The [QUAIL-B adapter](src/lore/integrations/quailb.py) selects the [conditional executor](src/lore/integrations/conditional_joins.py) for 12 verified ID-only queries. The five single joins use `joint`. The seven multiway joins use `joint_resume`, which finishes both branches for every surviving document. Other plans retain their relational operators. A plain prediction callback uses unit predicate costs. The Qwen3-14B runner uses measured costs to plan document order and layer cuts.
+
+See the [node guide](docs/conditional-joins-handoff.ko.md) for inputs, installation and calibration. With those inputs staged, preview the live run or check the stored answers on CPU.
+
+```bash
+benchmarks/conditional_joins/node.sh plan /tmp/lore-joins smoke
+benchmarks/conditional_joins/node.sh cpu /tmp/lore-joins smoke
+```
+
+Live inference runs one plan once. Use `--compare` for the CacheFlow controls, `--arms` for a subset, and `controlled` for branches driven by stored answers. The [CPU evidence](benchmarks/conditional_joins/results/executor.json) checks output equality and work counts. GPU latency requires paired measurements.
+
 ## Standalone text inference
 
 The following example expects a local dense BF16 Qwen3 checkpoint. It queries two partners per document, then decodes up to eight tokens for the first partner.
