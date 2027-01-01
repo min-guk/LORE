@@ -8285,6 +8285,8 @@ def overlap_window(
     initial_io_s=0.0,
     tier_jobs=None,
     pending_costs=None,
+    pending_suffixes=None,
+    suffix_tokens=(),
     local_names=None,
 ):
     """Use allocated capacities when available, otherwise price the upcoming pool."""
@@ -8331,7 +8333,8 @@ def overlap_window(
         max(0.0, initial_io_s),
         tier_jobs=drives or tier_jobs,
         local_readers=(getattr(prefetcher, "num_readers", model.get("readers", 2)) if drives else 0),
-        pending=(prefetcher.pending_reads(pending_costs, drives=bool(drives))
+        suffix_tokens=suffix_tokens,
+        pending=(prefetcher.pending_reads(pending_costs, drives=bool(drives), suffixes=pending_suffixes)
                  if persistent and pending_costs and prefetcher is not None and not prefetcher.closed
                  else ()),
         landed=engine == "quail" and not _env("QUAIL_KV_TDEC_US"),
@@ -9449,7 +9452,7 @@ class Prefetcher:
                 return a
         return None
 
-    def pending_reads(self, costs, *, drives=False):
+    def pending_reads(self, costs, *, drives=False, suffixes=None):
         """Snapshot still-owned segments in prefetch order, without waiting on CUDA."""
         with self.cv:
             jobs = []
@@ -9458,13 +9461,17 @@ class Prefetcher:
                     continue
                 size = self._bytes(a, name)
                 uploaded = a in self.uploaded
+                if uploaded and self.upload_pool is not None:
+                    # The staged payload excludes the on-disk header.
+                    size = self.uploaded[a][2]
                 unread = (0 if uploaded or a in self.ready
                           else max(0, size - self.progress.get(name, 0)))
                 disk = _profiled_drives(self.source, self.model, {a: name}) if drives else {}
                 lane, seconds = disk.get(a, (None, None))
                 if seconds is not None:
                     seconds *= unread / max(size, 1)
-                jobs.append(kv_overlap.PendingRead(size, unread, costs[a], uploaded, lane, seconds))
+                suffix = (suffixes or {}).get(a, 1)
+                jobs.append(kv_overlap.PendingRead(size, unread, costs[a], uploaded, lane, seconds, suffix))
             return tuple(jobs)
 
     def unread(self):

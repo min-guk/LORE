@@ -94,10 +94,62 @@ def test_pending_reads_hold_full_buffers_but_only_pay_remaining_io(pf):
     assert sim["makespan_s"] == pytest.approx(3.5)
     # Recomputing the new wave does not cancel old reads.
     assert overlap.predict([], [], [], 0, 0, 0, win)["makespan_s"] == pytest.approx(1.0)
-    pf.uploaded[1] = object()
-    assert pf.pending_reads({1: 0.5})[0].unread == 0
+    pf.upload_pool = object()
+    pf.uploaded[1] = (0, None, 2000 * MB - store.HEADER_BYTES, None, None)
+    landed = pf.pending_reads({1: 0.5}, suffixes={1: 72})[0]
+    assert landed.unread == 0
+    assert landed.size == 2000 * MB - store.HEADER_BYTES
+    assert landed.suffix_tokens == 72
     pf.claimed.add(1)
     assert pf.pending_reads({1: 0.5}) == ()
+
+
+def test_first_fit_waits_for_a_contiguous_range_and_merges_both_sides():
+    pool = overlap._Pool(10)
+    pool.hold(4, 1.0)
+    pool.hold(5, 2.0)
+    pool.expire(1.0)
+    # The leading four and trailing one cannot hold a single five-byte file.
+    assert not pool.fits(5)
+    assert pool.available(5, 1.0) == 2.0
+    assert pool.fits(10)
+
+
+def test_parallel_readers_wait_for_second_dma_when_first_span_is_too_small():
+    unit = 1 << 20
+    win = overlap.Window(
+        "vllm", 10 * unit, 10 * unit, 10 * unit, 10 * unit, 8192,
+        tier_jobs={0: ("a", 0.4), 1: ("b", 1.0), 2: ("a", 0.5)}, local_readers=2,
+    )
+    sim = overlap.predict([0, 1, 2], [4 * unit, 5 * unit, 5 * unit], [0.5] * 3, 0, 0, 0, win)
+    assert sim["read_stops_s"] == [(1.0, 1.5)]
+    assert sim["io_s"] == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize("suffix,ready,admitted", [(10, 0.5, 2), (11, 0.5, 1), (10, 1.1, 1)])
+def test_vllm_final_chunk_accounts_for_ready_prefixes_and_suffix_budget(suffix, ready, admitted):
+    unit = 1 << 20
+    # 180 replay tokens leave 20 slots in the second step. An older load
+    # already needs ten, and both its read and the new read can overlap.
+    job = overlap.PendingRead(unit, unit, 0.1, False, "a", 0.3, 10)
+    win = overlap.Window(
+        "vllm", 2 * unit, 2 * unit, unit, 10 * unit, 100, tier_jobs={0: ("b", ready)},
+        pending=(job,), local_readers=2, suffix_tokens=(suffix,),
+    )
+    sim = overlap.predict([0], [unit], [0.1], 1.8, 180, 0, win)
+    assert sim["last_step_restores"] == admitted
+
+
+def test_recomputed_suffix_consumes_the_remaining_vllm_budget():
+    unit = 1 << 20
+    win = overlap.Window("vllm", unit, unit, 10 * unit, 10 * unit, 100, suffix_tokens=(10, 11))
+    # The second prefix cannot be read. Its suffix leaves only nine slots.
+    order, sim = overlap.choose(
+        [1000, 180], {0: unit}, {0: 10.0, 1: 1.8}, [0.1, 0.1], [0], 0, win,
+    )
+    assert order == [0]
+    assert sim["chunks"] == 2
+    assert sim["last_step_restores"] == 0
 
 
 def test_current_step_has_not_executed_when_connector_replans(monkeypatch):

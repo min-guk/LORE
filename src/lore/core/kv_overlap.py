@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import heapq
 import math
 from collections import defaultdict, deque
@@ -63,6 +64,7 @@ class PendingRead:
     uploaded: bool = False
     lane: str | None = None
     remaining_s: float | None = None
+    suffix_tokens: int = 1
 
 
 @dataclass(frozen=True)
@@ -83,6 +85,7 @@ class Window:
     landed: bool = False
     pending: tuple[PendingRead, ...] = ()
     local_readers: int = 0
+    suffix_tokens: tuple[int, ...] = ()
 
     def __post_init__(self):
         if self.engine not in ("vllm", "quail"):
@@ -94,26 +97,49 @@ class Window:
 
 
 class _Pool:
-    """Track when each byte reservation is released, in simulated seconds."""
+    """Simulate the first-fit byte ranges used by the host and upload pools."""
 
     def __init__(self, size):
-        self.free = size
+        self.spans = [(0, size)]
         self.events = []
 
     def expire(self, now):
         while self.events and self.events[0][0] <= now:
-            self.free += heapq.heappop(self.events)[1]
+            _, start, end = heapq.heappop(self.events)
+            i = bisect.bisect_left(self.spans, (start,))
+            if i and self.spans[i - 1][1] == start:
+                i -= 1
+                start = self.spans.pop(i)[0]
+            if i < len(self.spans) and self.spans[i][0] == end:
+                end = self.spans.pop(i)[1]
+            self.spans.insert(i, (start, end))
+
+    def fits(self, size):
+        for start, end in self.spans:
+            if end - start >= size:
+                return True
+        return False
 
     def available(self, size, now):
         self.expire(now)
-        while self.free < size and self.events:
+        while not self.fits(size):
+            if not self.events:
+                return math.inf
             now = self.events[0][0]
             self.expire(now)
-        return now if self.free >= size else math.inf
+        return now
 
     def hold(self, size, until):
-        self.free -= size
-        heapq.heappush(self.events, (until, size))
+        for i, (start, end) in enumerate(self.spans):
+            if end - start < size:
+                continue
+            if start + size == end:
+                del self.spans[i]
+            else:
+                self.spans[i] = (start + size, end)
+            heapq.heappush(self.events, (until, start, start + size))
+            return
+        raise ValueError("No contiguous KV buffer reservation")
 
 
 def read_order(indices, sizes, lengths, window):
@@ -169,7 +195,7 @@ def predict(order, sizes, restore, replay_s, replay_tokens, fixed, window):
     A file takes pinned space before a read can start. An asynchronous copy
     releases pinned bytes at DMA completion and retains device bytes through
     installation. Otherwise the host allocation lives through installation.
-    The model ignores allocator fragmentation and aggregate-rate fluctuations.
+    Rates are constant within each planning window.
     """
     host, device = _Pool(window.pinned), _Pool(window.device)
     io = window.initial_io
@@ -205,31 +231,49 @@ def predict(order, sizes, restore, replay_s, replay_tokens, fixed, window):
             "buffer_gap_s": 0.0,
             "read_stops_s": [],
             "staged": 0,
+            "last_step_restores": 0,
             "chunks": steps,
             "chunk_tokens": chunk,
         }
     tail = work - boundary
+    # The final vLLM prefill step can also install completed loads. Restored
+    # prefix tokens do not consume its token budget, their suffixes do.
+    join_last = window.engine == "vllm" and steps > 1 and bool(window.suffix_tokens)
+    room = steps * chunk - replay_tokens
+    joined = 0
     # Carry the persistent queue into every candidate, including zero new
     # reads. A partially read file needs its full reservation, only its
     # unread suffix needs bandwidth, and landed files need no second DMA.
     pending_work = 0.0
-    for j in range(-len(window.pending), len(order)):
+    # Already uploaded files own HBM at the snapshot, before any new DMA.
+    pending = [job for job in window.pending if not job.uploaded]
+    for job in window.pending:
+        if not job.uploaded:
+            continue
+        if join_last and tail > 0:
+            if job.suffix_tokens <= room:
+                room -= job.suffix_tokens
+                joined += 1
+            else:
+                gpu += tail
+                tail = 0.0
+        install = max(0.0, job.restore_s - job.size / window.h2d)
+        pending_work += install
+        gpu += install
+        device.hold(aligned(job.size), gpu)
+    for j in range(-len(pending), len(order)):
         if j < 0:
-            job = window.pending[j]
+            job = pending[j]
             size, cost = job.size, job.restore_s
+            suffix = job.suffix_tokens
             lane, service = 0, job.unread / window.bandwidth
             if job.remaining_s is not None:
                 lane, service = job.lane, job.remaining_s
-            if job.uploaded:
-                install = max(0.0, cost - size / window.h2d)
-                pending_work += install
-                gpu += install
-                device.hold(aligned(size), gpu)
-                continue
             pending_work += cost
         else:
             i = order[j]
             size, cost = sizes[i], restore[i]
+            suffix = window.suffix_tokens[i] if join_last else 0
             if window.tier_jobs:
                 lane, service = window.tier_jobs[i]
             else:
@@ -252,11 +296,18 @@ def predict(order, sizes, restore, replay_s, replay_tokens, fixed, window):
             heapq.heapreplace(readers, done)
         lanes[lane] = done
         io = max(done, io)
+        if join_last and tail > 0:
+            if io <= boundary and suffix <= room:
+                room -= suffix
+                joined += 1
+            else:
+                gpu += tail
+                tail = 0.0
         # In-order installation is conservative when tiers finish out of order.
         device.expire(io)
         dma = size / window.h2d
         install = cost if window.landed else max(0.0, cost - dma)
-        if n <= device.free:
+        if device.fits(n):
             copy_end = max(copy_end, io) + dma
             host.hold(n, copy_end)
             gpu = max(gpu, copy_end) + install
@@ -266,7 +317,7 @@ def predict(order, sizes, restore, replay_s, replay_tokens, fixed, window):
             gpu = max(gpu, io) + dma + install
             host.hold(n, gpu)
         # Model the next runnable prefill chunk interleaved with the restore.
-        if tail > 0:
+        if tail > 0 and not join_last:
             step = min(tail, work / steps if window.engine == "quail" else tail)
             gpu += step
             tail -= step
@@ -278,6 +329,7 @@ def predict(order, sizes, restore, replay_s, replay_tokens, fixed, window):
         "buffer_gap_s": idle,
         "read_stops_s": gaps,
         "staged": staged,
+        "last_step_restores": joined,
         "chunks": steps,
         "chunk_tokens": chunk,
     }
@@ -357,6 +409,10 @@ def choose(
         fresh = sorted(active - selected)
         replay_s = sum(prefill[i] for i in fresh)
         tokens = sum(max(0, lengths[i] - shared[i]) for i in fresh)
+        if window.engine == "vllm" and window.suffix_tokens:
+            # Fixed already prices these suffixes, but they occupy slots in
+            # the running requests before vLLM admits any waiting restores.
+            tokens += sum(window.suffix_tokens[i] for i in fresh)
         stats = predict(order, sizes, restore, replay_s, tokens, fixed, window)
         if name == "all" and not tree and window.engine == "vllm":
             # Include the control's unmodified order. Pairing large and small

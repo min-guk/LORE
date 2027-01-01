@@ -2182,6 +2182,10 @@ class _BaseExternalKVConnectorV1(KVConnectorBase_V1):
                             source=_HUB.source,
                             prefetcher=_HUB.prefetcher,
                             local_names={i: primaries[i][1] for i in sizes},
+                            pending_suffixes=getattr(self, "_anchor_suffix", {}),
+                            suffix_tokens=tuple(
+                                max(1, req_total_len[p[0]] - p[3]) for p in primaries
+                            ) if not any(p is not None for p in parents) else (),
                             pending_costs={
                                 a: launch_overhead_s + (end - start) * t_dec_s
                                 for rid in set(self._active_loads.values())
