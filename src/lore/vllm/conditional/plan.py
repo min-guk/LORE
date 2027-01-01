@@ -165,15 +165,13 @@ def read_ranges(hits, plan, depth_limit=8):
 
 
 def join_decision(hits, hints, layers, block):
-    """Validate an optional SQL plan. APC has priority over the planned replay.
+    """Validate the SQL plan. APC has priority over the planned replay.
 
     'pending_s' is the estimated tail *outside* the submitted generate call.
     The scheduler model already accounts for the current step. Only the first
     request for an anchor may advertise pending work.
     """
-    if not hints:
-        return None, 0.0, "cf"
-    if set(hints) != {h.request for h in hits}:
+    if not hints or set(hints) != {h.request for h in hits}:
         raise ValueError("Missing join plan")
     modes = {x["mode"] for x in hints.values()}
     if len(modes) != 1 or not modes <= {"cf", "stats", "cuts"}:

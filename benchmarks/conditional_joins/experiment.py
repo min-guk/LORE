@@ -14,10 +14,20 @@ from quail_b import get_query
 from quail_b.substrait import output_name
 from tokenizers import Tokenizer
 
-from benchmarks.conditional_joins.quail import CATALOG, Prompts, aliases, tables_for, truth_for
+from benchmarks.conditional_joins.quail import CATALOG, tables_for, truth_for
 from lore.core import kv_store
+from lore.integrations.conditional_joins import (
+    ARMS,
+    SINGLES,
+    STARS,
+    Executor,
+    Query,
+    aliases,
+    default_arm,
+    evidence,
+)
+from lore.vllm.conditional.inference import Prompts
 
-from .executor import ARMS, SINGLES, STARS, Executor, Query, evidence
 from .extract import archive_hash
 from .stages import data, profile
 
@@ -26,7 +36,7 @@ REVISION = "40c069824f4251a91eefaf281ebe4c544efd3e18"
 MODEL_SPEC = MODEL + "@" + REVISION
 CAT = {r["id"]: r for r in CATALOG["queries"]}
 SUITES = {"smoke": ("FEV-7",), "single": SINGLES, "multi": STARS, "all": SINGLES + STARS}
-DEFAULTS = {
+COMPARISONS = {
     True: (
         "cf",
         "stats",
@@ -100,9 +110,18 @@ def reference(executor, result):
 
 def arms(args, q):
     many = q in STARS
-    names = args.arms or DEFAULTS[many]
-    if len(names) < 2 or len(set(names)) != len(names) or "cf" not in names:
-        raise ValueError("Use unique arms including cf")
+    if args.arms:
+        names = args.arms
+    elif args.compare:
+        names = (
+            ("cf", "cf_resume", "matched_resume", "joint_resume")
+            if args.smoke
+            else COMPARISONS[many]
+        )
+    else:
+        names = [default_arm(q)]
+    if len(set(names)) != len(names) or (len(names) > 1 and "cf" not in names):
+        raise ValueError("Comparisons require unique arms including cf")
     for name in names:
         a = ARMS[name]
         if (not many and a.route != "full") or (many and a.online):
@@ -112,6 +131,11 @@ def arms(args, q):
     return list(names)
 
 
+def audit_modes(groups):
+    controls = any(ARMS[name].mode != "cuts" for names in groups.values() for name in names)
+    return ("read", "mixed", "cf") if controls else ("read", "mixed")
+
+
 def replay(args, queries, truth):
     p = profile(data(), 1)
     totals = {}
@@ -119,12 +143,12 @@ def replay(args, queries, truth):
     for q, query in queries.items():
         many = q in STARS
         names = arms(args, q)
-        if not args.arms and many:
+        if args.compare and many and not args.smoke:
             names += ["ordered_pilot", "joint_pilot"]
         label = Labels(query.spec, truth)
         records = {}
         for name in dict.fromkeys(["cf", *names]):
-            ex = Executor(query, p, ARMS[name], label, resume_us=args.resume_us)
+            ex = Executor(query, p, label, arm=ARMS[name], resume_us=args.resume_us)
             r = ex.run()
             for key in ("planning_s", "evidence_s"):
                 r.pop(key)
@@ -207,7 +231,7 @@ def inputs(args):
     }
     print(json.dumps(summary), flush=True)
     truth = None
-    if args.action in ("replay", "check") or (args.action == "run" and args.mode == "controlled"):
+    if args.action == "replay" or (args.action == "run" and args.mode == "controlled"):
         truth = truth_for(specs, args.cache)
     return prompts, queries, truth, prefixes, summary
 
@@ -244,12 +268,16 @@ def main():
     subset = parser.add_mutually_exclusive_group()
     subset.add_argument("--suite", choices=SUITES, default="smoke")
     subset.add_argument("--queries", nargs="+", choices=SINGLES + STARS)
-    parser.add_argument("--arms", nargs="+", choices=ARMS)
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--arms", nargs="+", choices=ARMS)
+    selection.add_argument(
+        "--compare", action="store_true", help="Run the comparison matrix in the selected mode"
+    )
     parser.add_argument(
         "--work", type=Path, required=True, help="Dedicated output directory for one set of queries"
     )
-    parser.add_argument("--mode", choices=("controlled", "live"), default="controlled")
-    parser.add_argument("--trials", type=int, default=3)
+    parser.add_argument("--mode", choices=("controlled", "live"), default="live")
+    parser.add_argument("--trials", type=int)
     parser.add_argument(
         "--cpu-offload-gb",
         type=float,
@@ -263,8 +291,8 @@ def main():
         parser.error("--cpu-offload-gb must be finite and nonnegative")
     args.work = args.work.resolve()
     args.smoke = args.queries is None and args.suite == "smoke"
-    if args.smoke and not args.arms:
-        args.arms = ["cf", "cf_resume", "matched_resume", "joint_resume"]
+    if args.trials is None:
+        args.trials = 3 if args.compare or (args.arms and len(args.arms) > 1) else 1
     args.queries = list(args.queries or SUITES[args.suite])
     if (
         len(set(args.queries)) != len(args.queries)
@@ -297,7 +325,7 @@ def main():
         return
     from .gpu import execute
 
-    execute(args, prompts, queries, truth, prefixes, summary)
+    return execute(args, prompts, queries, truth, prefixes, summary)
 
 
 if __name__ == "__main__":

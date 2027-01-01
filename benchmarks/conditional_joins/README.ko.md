@@ -1,10 +1,19 @@
 # 조건부 조인 실험
 
-`lore-kv`의 선택적 연구 모듈이다. vLLM과 Quail의 기본 동작은 그대로다. 전체 논증은 원고 저장소의 `cacheflow_vs_lore_planner_analysis.ko.md` §6.5–6.12에 있다.
+[설치 패키지의 조인 실행기](../../src/lore/integrations/conditional_joins.py)를 CPU 라벨 재생과 vLLM 추론이 함께 사용한다. `lore.integrations.quailb.execute`가 지원하는 12개 ID 조인에는 같은 분기 규칙을 적용한다. 문서 길이와 보정값이 없는 예측 콜백에서는 비교 한 번을 비용 한 단위로 센다. 나머지 질의는 일반 관계 연산을 사용한다.
+
+| 목적 | 선택 | 실행 내용 |
+|---|---|---|
+| 기본 추론 | `node.sh live WORK QUERY` | 실제 모델 응답으로 단일 조인 `joint` 또는 다중 조인 `joint_resume`을 한 번 실행 |
+| 고정 라벨 검산 | `node.sh cpu WORK QUERY` | 정답으로 전수 검사한 결과와 해당 기본 계획을 대조 |
+| 같은 분기 재현 | `node.sh controlled WORK QUERY` | 실제로 추론하고 분기는 저장 라벨로 결정 |
+| 비교 실험 | 각 실행에 `--compare` 추가 | 축소 4개, 단일 8개, 다중 9개 계획. GPU에서는 기본 3회 반복. 전체 CPU 재생은 다중 조인 파일럿 2개도 검산 |
+
+`--arms`로 일부 계획을 고를 수 있다. 둘 이상 비교할 때는 `cf`를 포함한다. 전체 논증은 원고 저장소의 `cacheflow_vs_lore_planner_analysis.ko.md` §6.5–6.12, §8.6에 있다.
 
 **GPU 노드로 넘길 때는 [실행 인계서](../../docs/conditional-joins-handoff.ko.md)를 먼저 읽는다.** 아래는 모형 실험을 재생하는 절차다. 실제 vLLM 요청을 제출하는 명령은 `node.sh`에 분리했다.
 
-## 재현
+## 비용 모형 재현
 
 저장소 루트에서 Python 3.10 이상으로 실행한다. 묶음의 `replay`에서 실행할 때는 아래 첫 줄의 환경 변수 설정을 생략한다. 입력을 다시 추출하거나 테스트를 실행하는 경우를 제외하면 표준 라이브러리로 충분하다.
 
@@ -47,4 +56,4 @@ python -m pytest -q tests/test_conditional_joins.py
 
 기본값은 GPU에 BF16 가중치를 모두 올린다. 메모리 제약이 있는 장비에서만 vLLM의 가중치 CPU 오프로딩을 `--cpu-offload-gb`로 지정할 수 있다. 값의 단위는 GiB다. 엔진의 기본값과 비교할 때는 매 단계의 인자와 환경을 기록한다. CPU 오프로딩을 사용한 결과는 장비 제약이 있는 기능 검증용으로 분리하고 GPU 상주 성능 표에서 제외한다.
 
-전용 작업 폴더를 만든 뒤 `node.sh`의 `cpu`, `gpu`, `controlled`, `live` 단계 모두에 같은 옵션을 전달한다. `gpu` 단계에서는 보정과 KV 생성을 같은 엔진 설정으로 실행한다. 오프로딩 크기와 관련 환경 변수, GPU, 드라이버, 부팅 세션 또는 CPU 자원 제약이 바뀌면 새 폴더에서 보정부터 다시 실행한다. 실행 기록의 `weight_offload_diagnostic`으로 이 조건을 확인할 수 있다.
+전용 작업 폴더를 만든 뒤 `node.sh`의 `gpu`, `controlled`, `live` 단계에 같은 옵션을 전달한다. `gpu` 단계에서는 보정과 KV 생성을 같은 엔진 설정으로 실행한다. 오프로딩 크기와 관련 환경 변수, GPU, 드라이버, 부팅 세션 또는 CPU 자원 제약이 바뀌면 새 폴더에서 보정부터 다시 실행한다. 실행 기록의 `weight_offload_diagnostic`으로 이 조건을 확인할 수 있다.

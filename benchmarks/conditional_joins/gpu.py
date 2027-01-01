@@ -10,32 +10,18 @@ import shutil
 import subprocess
 import time
 from collections import Counter
-from copy import copy
 from importlib.metadata import version
 from pathlib import Path
 
-from benchmarks.conditional_joins.quail import aliases
 from lore.core import kv_store
+from lore.integrations.conditional_joins import ARMS, Executor, batches
 from lore.planner.workload.conditional import Profile
+from lore.vllm.conditional import ENGINE, join_engine_options
+from lore.vllm.conditional.inference import Inference
 
 from .calibration import advise, calibrate, document_profile, read_profile, reset
-from .executor import ARMS, Executor, batches
-from .experiment import MODEL_SPEC, Labels, arms, digest, write
+from .experiment import MODEL_SPEC, Labels, arms, audit_modes, digest, write
 
-ENGINE = {
-    "dtype": "bfloat16",
-    "enable_prefix_caching": True,
-    "block_size": 16,
-    "enforce_eager": True,
-    "attention_backend": "FLASH_ATTN",
-    "max_model_len": 32768,
-    "max_num_batched_tokens": 8192,
-    "max_num_seqs": 32,
-    "gpu_memory_utilization": 0.84,
-    "tensor_parallel_size": 1,
-    "seed": 0,
-    "disable_log_stats": True,
-}
 COMPONENTS = {
     "config.json": "e73c3664ca09b10a673fef0c22e8a6b456201d49bd4713c9691f775720e8857a",
     "model.safetensors.index.json": "62d7ad35757bae5e7baa452cb1483178b7daa50e869e923226b8da10871f7ebc",
@@ -180,25 +166,11 @@ def engine(args, store=None, profile=None, stats=None):
         )
     if profile is not None:
         os.environ.update(
-            QUAIL_KV_A1_MS=str(profile.linear / 1e12),
-            QUAIL_KV_A2_MS=str(profile.quadratic / 1e12),
             QUAIL_KV_STORE=str(store),
             QUAIL_KV_STATS=str(stats),
             QUAIL_KV_SSD_PROFILE=str(store / ".rate.json"),
         )
-        options.update(
-            worker_cls="lore.vllm.conditional.worker.HybridWorker",
-            kv_transfer_config=KVTransferConfig(
-                kv_connector="CacheFlowConnectorV1",
-                kv_connector_module_path="lore.vllm.conditional.connector",
-                kv_role="kv_both",
-                kv_connector_extra_config={
-                    "join_mode": True,
-                    "join_bps": 163840e15 / profile.transfer,
-                    "chunk_tokens": profile.chunk,
-                },
-            ),
-        )
+        options.update(join_engine_options(profile))
     return LLM(model=str(args.model.resolve()), **options)
 
 
@@ -252,77 +224,6 @@ def build(args, store, prefixes):
     return rate
 
 
-def metadata(keys, hints, phase, submitted, seen, resumed):
-    """Subtract the submitted request group once, then retire its forecast."""
-    for key in keys:
-        anchor = key[0]
-        hint = hints[anchor]
-        due = max(0, hint["future_s"] - submitted[anchor]) if anchor not in seen else 0.0
-        resume = phase == "resume" and anchor not in resumed
-        if resume:
-            resumed.add(anchor)
-        seen.add(anchor)
-        yield {
-            "mode": hint["mode"],
-            "cuts": hint["cuts"],
-            "end": hint["end"],
-            "pending_s": due,
-            "resume": resume,
-        }
-
-
-class Inference:
-    def __init__(self, llm, prompts, query, p, labels):
-        self.llm, self.prompts, self.query, self.p, self.labels = llm, prompts, query, p, labels
-        self.stats = Counter()
-        self.current = None
-        self.resumed = set()
-        self.events = []
-        self.dispatch = hashlib.sha256()
-
-    def __call__(self, op, keys, hints, phase):
-        if hints is not self.current:
-            self.current = hints
-            self.seen = set()
-            self.resumed = set()
-        self.dispatch.update(json.dumps([op.id, phase, keys]).encode())
-        submitted = Counter()
-        inputs = []
-        for key in keys:
-            text = [self.query.docs[a][i] or "" for a, i in zip(aliases(op), key, strict=True)]
-            ids = self.prompts.request(op, *text)
-            n = hints[key[0]]["end"]
-            tail = len(ids["prompt_token_ids"]) - n
-            submitted[key[0]] += self.p.suffix(n, tail, tail * tail) / self.p.units
-            inputs.append(ids)
-        base = self.prompts.params(op)
-        params = []
-        for hint in metadata(keys, hints, phase, submitted, self.seen, self.resumed):
-            param = copy(base)
-            param.extra_args = {"kv_transfer_params": {"lore_join": hint}}
-            params.append(param)
-        start = time.perf_counter()
-        outputs = self.llm.generate(inputs, params, use_tqdm=False)
-        elapsed = time.perf_counter() - start
-        actual = [self.prompts.decode(op, o.outputs[0], "") for o in outputs]
-        if len(actual) != len(keys):
-            raise RuntimeError("Incomplete inference")
-        tokens = sum(len(x["prompt_token_ids"]) for x in inputs)
-        self.stats.update(
-            generate_s=elapsed,
-            generations=len(keys),
-            prompt_tokens=tokens,
-            generate_batches=1,
-            **{phase + "_s": elapsed},
-        )
-        self.events.append((op.id, phase, len(keys), tokens, elapsed))
-        if self.labels is None:
-            return actual
-        fixed = self.labels(op, keys, hints, phase)
-        self.stats["label_disagreements"] += sum(i != j for i, j in zip(actual, fixed, strict=True))
-        return fixed
-
-
 def telemetry(stats, offset):
     keys = (
         "external_tokens",
@@ -356,24 +257,26 @@ def telemetry(stats, offset):
     return dict(totals)
 
 
-def audit(llm, stats, prefixes):
+def audit(llm, stats, prefixes, groups):
     """Check the actual BF16 scatter on a small group and exercise mixed replay."""
     from vllm import SamplingParams
 
     group = sorted(prefixes.values(), key=len)
     group = [group[i] for i in sorted({0, len(group) // 2, len(group) - 1})]
     records = []
-    for mode in ("read", "mixed", "cf"):
+    for mode in audit_modes(groups):
         reset(llm)
         offset = stats.stat().st_size
-        llm.collective_rpc("set_hybrid_check", args=(True, mode == "read"))
+        llm.collective_rpc("set_join_check", args=(True, mode == "read"))
         inputs = []
         params = []
         for ids in group:
             inputs.append({"prompt_token_ids": ids + [198]})
             cut = (len(ids) // 32) * 16
             hint = {"end": len(ids), "pending_s": 0, "mode": "cf", "cuts": None}
-            if mode == "mixed":
+            if mode == "read":
+                hint.update(mode="cuts", cuts=[0] * 40)
+            elif mode == "mixed":
                 hint.update(mode="cuts", cuts=[len(ids)] * 12 + [cut] * 16 + [0] * 12)
             params.append(
                 SamplingParams(
@@ -396,7 +299,7 @@ def audit(llm, stats, prefixes):
         ):
             raise RuntimeError("BF16 page check did not cover the requested paths")
         records.append(result)
-    llm.collective_rpc("set_hybrid_check", args=(False, False))
+    llm.collective_rpc("set_join_check", args=(False, False))
     reset(llm)
     return records
 
@@ -434,9 +337,12 @@ def identity(args, packages, shards, summary):
 def execute(args, prompts, queries, truth, prefixes, summary):
     configure()
     packages, shards = check(args, summary, require_weights=True)
-    cpu = read(args.work / "cpu.json")
-    if cpu["inputs"] != summary:
-        raise RuntimeError("Replay the requested subset in a fresh work directory")
+    reference = {}
+    if args.action == "run" and args.mode == "controlled":
+        cpu = read(args.work / "cpu.json")
+        if cpu["inputs"] != summary or truth is None:
+            raise RuntimeError("Replay the controlled subset before measuring it")
+        reference = {q: cpu["queries"][q]["cf"]["support_sha256"] for q in queries}
     env = identity(args, packages, shards, summary)
     run_id = digest(env)
     store = args.work / "kv"
@@ -475,7 +381,7 @@ def execute(args, prompts, queries, truth, prefixes, summary):
         "arms": groups,
         "trials": args.trials,
         "resume_us": args.resume_us,
-        "reference": {q: cpu["queries"][q]["cf"]["support_sha256"] for q in queries},
+        "reference": reference,
     }
     manifest = folder / "config.json"
     if manifest.exists() and read(manifest) != config:
@@ -484,7 +390,7 @@ def execute(args, prompts, queries, truth, prefixes, summary):
     stats = folder / "worker.jsonl"
     stats.touch(exist_ok=True)
     llm = engine(args, store, p, stats)
-    write(folder / "audit.json", audit(llm, stats, prefixes))
+    write(folder / "audit.json", audit(llm, stats, prefixes, groups))
     for q, t, name, path in ledger(folder, config):
         if path.is_file():
             continue
@@ -496,10 +402,14 @@ def execute(args, prompts, queries, truth, prefixes, summary):
             advise(f)
         offset = stats.stat().st_size
         start = time.perf_counter()
-        ex = Executor(query, p, ARMS[name], infer, resume_us=args.resume_us)
+        ex = Executor(query, p, infer, arm=ARMS[name], resume_us=args.resume_us)
         result = ex.run()
         seconds = time.perf_counter() - start - result["evidence_s"]
         worker = telemetry(stats, offset)
+        if not worker.get(ARMS[name].mode + "_steps") or any(
+            worker.get(m + "_steps") for m in ("cf", "cuts", "stats") if m != ARMS[name].mode
+        ):
+            raise RuntimeError("Worker did not execute the selected restore policy")
         if (
             worker["resume_checked"] != result["resumes"]
             or sum(result["calls"].values()) != infer.stats["generations"]

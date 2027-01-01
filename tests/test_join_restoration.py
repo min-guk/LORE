@@ -74,6 +74,8 @@ def test_join_plan_and_partial_apc():
 
     hits = [Hit("x", "", (), 16, 64, 2)]
     h = {"mode": "cuts", "cuts": [64, 32, 0], "end": 64, "pending_s": 5.0}
+    with pytest.raises(ValueError, match="Missing join plan"):
+        join_decision(hits, {}, 3, 16)
     assert join_decision(hits, {"x": h}, 3, 16) == ([(64, 32, 16)], 0, "cuts")
     assert join_decision(hits, {"x": dict(h, mode="stats")}, 3, 16) == (None, 5, "stats")
     assert join_decision(hits, {"x": dict(h, mode="cf")}, 3, 16) == (None, 0, "cf")
@@ -96,7 +98,7 @@ def test_vllm_metadata_and_real_local_lookup(tmp_path, monkeypatch):
     from vllm import SamplingParams
     from vllm.v1.request import Request
 
-    from lore.vllm.conditional.connector import CacheFlowConnectorV1
+    from lore.vllm.conditional.connector import ConditionalJoinConnectorV1
     from lore.vllm.connector import _ConnectorHub
 
     for k, v in [("KV_STORE", str(tmp_path)), ("KV_CODEC", "bf16"), ("VLLM_MODEL_SPEC", "sample")]:
@@ -110,9 +112,9 @@ def test_vllm_metadata_and_real_local_lookup(tmp_path, monkeypatch):
         "sample",
         codec_name="bf16",
     )
-    c = object.__new__(CacheFlowConnectorV1)
-    c.index, c.store, c.block, c.join_mode = _ConnectorHub(), str(tmp_path), 16, True
-    c.lookup, c.media, c.admitted, c.hints, c.resume = {}, {}, {}, {}, {}
+    c = object.__new__(ConditionalJoinConnectorV1)
+    c.index, c.store, c.block = _ConnectorHub(), str(tmp_path), 16
+    c.lookup, c.admitted, c.hints, c.resume = {}, {}, {}, {}
     hint = {"end": 32, "cuts": [32, 16, 0, 0], "resume": True, "pending_s": 0, "mode": "cuts"}
     params = SamplingParams(max_tokens=1, extra_args={"kv_transfer_params": {"lore_join": hint}})
     req = Request("a", ids + [198], params, None)

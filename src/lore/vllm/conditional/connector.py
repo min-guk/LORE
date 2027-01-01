@@ -16,6 +16,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 
 from lore.core import kv_store
 from lore.core.types import lore_env
+from lore.planner.workload.conditional import Profile
 from lore.vllm.conditional.forward import recompute
 from lore.vllm.conditional.io import page_view
 from lore.vllm.conditional.plan import Hit, cacheflow, join_decision, read_ranges
@@ -23,7 +24,7 @@ from lore.vllm.connector import _ConnectorHub, _extract_mm_spans
 
 
 @dataclass
-class HybridMetadata(KVConnectorMetadata):
+class JoinMetadata(KVConnectorMetadata):
     hits: list[Hit]
     other_tokens: tuple[int, ...]
     hints: dict
@@ -63,20 +64,20 @@ def groups(hits, block, capacity, budget):
         yield group
 
 
-class CacheFlowConnectorV1(KVConnectorBase_V1):
-    policy = "cacheflow"
+class ConditionalJoinConnectorV1(KVConnectorBase_V1):
+    policy = "conditional_join"
 
     def __init__(self, vllm_config, role, kv_cache_config):
         super().__init__(vllm_config, role, kv_cache_config)
         self.block = int(vllm_config.cache_config.block_size)
         extra = self._kv_transfer_config.kv_connector_extra_config or {}
-        self.join_mode = bool(extra.get("join_mode"))
-        self.join_bps = float(extra.get("join_bps", 0))
+        self.profile = Profile(**extra["profile"])
+        self.control_ready = False
         self.hints = {}
         self.resume = {}
-        self.chunk = int(extra.get("chunk_tokens", 512))
+        self.chunk = self.profile.chunk
         self.budget = int(extra.get("window_tokens", 8192))
-        self.host_budget = int(os.environ.get("LORE_HYBRID_PINNED_BUDGET_BYTES", "0"))
+        self.host_budget = int(extra.get("pinned_budget_bytes", 0))
         self.verify = False
         self.load_only = False
         if self.chunk < self.block or self.chunk % self.block or self.budget < self.chunk:
@@ -86,7 +87,7 @@ class CacheFlowConnectorV1(KVConnectorBase_V1):
             or not vllm_config.model_config.enforce_eager
             or vllm_config.speculative_config is not None
         ):
-            raise ValueError("Hybrid connectors require one eager vLLM worker without speculation")
+            raise ValueError("Conditional joins require one eager vLLM worker without speculation")
         self.store = kv_store.store_dir()
         if not self.store or not os.path.isdir(self.store) or kv_store.codec() != "bf16":
             raise ValueError("Provide a local uncompressed BF16 KV store")
@@ -101,22 +102,21 @@ class CacheFlowConnectorV1(KVConnectorBase_V1):
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         rid = request.request_id
         self.lookup.pop(rid, None)
-        if self.join_mode:
-            hint = (request.kv_transfer_params or {}).get("lore_join")
-            if not hint:
-                raise ValueError("Missing per-request join metadata")
-            self.hints[rid] = hint
-            if hint.get("resume"):
-                self.resume[rid] = int(num_computed_tokens >= hint["end"])
+        hint = (request.kv_transfer_params or {}).get("lore_join")
+        if not hint:
+            raise ValueError("Missing per-request join metadata")
+        self.hints[rid] = hint
+        if hint.get("resume"):
+            self.resume[rid] = int(num_computed_tokens >= hint["end"])
         chain = self.index.match_prompt_chain(
             request.prompt_token_ids, "lore", self.block, _extract_mm_spans(request)
         )
-        if self.join_mode and num_computed_tokens < hint["end"] and not chain:
+        if num_computed_tokens < hint["end"] and not chain:
             raise ValueError("No KV record for the selected anchor")
         if not chain or chain[-1][3] <= num_computed_tokens:
             return 0, False
         if len(chain) != 1 or chain[0][1] != 0:
-            raise ValueError("Hybrid baselines require full documents, not delta files")
+            raise ValueError("Conditional joins require full documents")
         path, _, _, end, _ = chain[0]
         expected = os.path.join(self.store, os.path.basename(path))
         if not os.path.isfile(path) or os.path.realpath(path) != os.path.join(
@@ -148,11 +148,11 @@ class CacheFlowConnectorV1(KVConnectorBase_V1):
         other = tuple(n for rid, n in scheduled.items() if rid not in self.admitted)
         self.admitted.clear()
         self.lookup.clear()
-        hints = {h.request: self.hints[h.request] for h in hits} if self.join_mode else {}
+        hints = {h.request: self.hints[h.request] for h in hits}
         observed = [x for rid, x in self.resume.items() if rid in scheduled]
         self.hints.clear()
         self.resume.clear()
-        return HybridMetadata(hits, other, hints, (len(observed), sum(observed)))
+        return JoinMetadata(hits, other, hints, (len(observed), sum(observed)))
 
     def reset_cache(self):
         self.hints.clear()
@@ -180,43 +180,45 @@ class CacheFlowConnectorV1(KVConnectorBase_V1):
         if set(self.names) != set(self.caches) or len(layers) != len(self.caches):
             raise ValueError("Mismatch between registered KV pages and decoder")
         self.runner = runner
-        if (
-            self.geometry != (40, 8, 128)
-            or not self.join_mode
-            or not self.join_bps > 0
-            or not kv_store.calibrated()
-        ):
-            raise ValueError("Expected calibrated Qwen3-14B for the join experiment")
-        from lore.vllm.conditional.plan import warm_planner
+        if self.geometry != (40, 8, 128) or self.profile.layers != 40:
+            raise ValueError("Expected calibrated Qwen3-14B for conditional joins")
         from lore.vllm.conditional.transfer import Transfer
 
-        warm_planner()
         self.transfer = Transfer(self)
 
-    def _cacheflow(self, hits, context, other, groups_, hints):
+    def _prefill(self, n, shared=0):
+        # Use the same immutable calibration as the query planner on every worker.
+        return self.profile.suffix(shared, n - shared, (n - shared) ** 2) / self.profile.units
+
+    def _restore(self, hits, context, other, groups_, hints):
         from functools import lru_cache
 
         layers, heads, dim = self.geometry
-        bps = self.join_bps
+        bps = 4 * heads * dim * layers * 1e15 / self.profile.transfer
         self.record.update(used_Bps=bps, joint_requests=len(hits))
         t0 = time.perf_counter()
         proposed, extra, mode = join_decision(hits, hints, layers, self.block)
         self.record.update(join_mode=mode, pending_s=extra)
-        plan = (
-            [(h.start,) * layers for h in hits]
-            if self.load_only
-            else proposed
-            or cacheflow(
+        if self.load_only:
+            plan = [(h.start,) * layers for h in hits]
+        elif mode == "cuts":
+            plan = proposed
+        else:
+            if not self.control_ready:
+                from lore.vllm.conditional.plan import warm_planner
+
+                warm_planner()
+                self.control_ready = True
+            plan = cacheflow(
                 hits,
                 layers,
                 self.chunk,
                 4 * heads * dim,
                 bps,
-                lru_cache(None)(kv_store.incremental_prefill_seconds),
-                other_suffix_s=extra + sum(kv_store.prefill_seconds(n) for n in other),
+                lru_cache(None)(self._prefill),
+                other_suffix_s=extra + sum(self._prefill(n) for n in other),
                 metrics=self.record,
             )
-        )
         self.record["plan_s"] += time.perf_counter() - t0
         self.record["staircases"] += sum(row[0] != row[-1] for row in plan)
         limits = {h.request: row for h, row in zip(hits, plan, strict=True)}
@@ -285,7 +287,7 @@ class CacheFlowConnectorV1(KVConnectorBase_V1):
         if not meta.hits:
             return
         if self.runner is None:
-            raise RuntimeError("Use the HybridWorker")
+            raise RuntimeError("Use the JoinWorker")
         if self.record is not None or self.pending:
             raise RuntimeError("Previous restore did not finish")
         # Only APC dependencies partition the I/O path. Neither the token
@@ -311,7 +313,7 @@ class CacheFlowConnectorV1(KVConnectorBase_V1):
             for h in meta.hits
         }
         self.transfer.start(meta.hits)
-        self._cacheflow(meta.hits, forward_context, meta.other_tokens, batches, meta.hints)
+        self._restore(meta.hits, forward_context, meta.other_tokens, batches, meta.hints)
 
     def wait_for_layer_load(self, layer_name):
         for future in self.pending.pop(layer_name, ()):
@@ -329,7 +331,7 @@ class CacheFlowConnectorV1(KVConnectorBase_V1):
             or r["loaded_layer_tokens"] + r["recomputed_layer_tokens"]
             != r["layers"] * r["external_tokens"]
         ):
-            raise RuntimeError("Incomplete hybrid restoration")
+            raise RuntimeError("Incomplete join restoration")
         _, heads, dim = self.geometry
         r["read_payload_bytes"] = r["loaded_layer_tokens"] * 4 * heads * dim
         self.transfer.finish()

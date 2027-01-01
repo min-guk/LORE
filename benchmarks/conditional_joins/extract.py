@@ -24,14 +24,13 @@ from tokenizers import Tokenizer
 from benchmarks.conditional_joins.quail import (
     CATALOG,
     QUERIES,
-    QWEN3_CLOSE,
-    QWEN3_OPEN,
-    documents,
     tables_for,
     truth_for,
 )
 from benchmarks.quailb_cache import DEFAULT_COLLECTION
+from lore.integrations.conditional_joins import active_pairs, documents
 from lore.integrations.quailb import join_edges
+from lore.vllm.conditional.inference import QWEN3_CLOSE, QWEN3_OPEN
 
 HERE = Path(__file__).resolve().parent
 
@@ -41,20 +40,6 @@ def archive_hash(frame):
     rows = json.loads(frame.to_json(orient="records", double_precision=15))
     rows.sort(key=lambda r: json.dumps(r, sort_keys=True))
     return hashlib.sha256(json.dumps(rows, sort_keys=True, allow_nan=False).encode()).hexdigest()
-
-
-def active_pairs(edges):
-    """Exact support of every factor in a two-edge star or three-edge path."""
-    a, b = edges[-2:]
-    common = {i for i, _ in a} & {i for i, _ in b}
-    if len(edges) == 2:
-        return [{(i, j) for i, j in side if i in common} for side in (a, b)]
-    leaf = edges[0]
-    allowed = {j for _, j in leaf}
-    a = {(i, j) for i, j in a if i in common and j in allowed}
-    centers = {i for i, _ in a}
-    keys = {j for _, j in a}
-    return [{(i, j) for i, j in leaf if j in keys}, a, {(i, j) for i, j in b if i in centers}]
 
 
 def extract(args):
