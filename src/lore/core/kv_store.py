@@ -4544,7 +4544,9 @@ SLAB_SUBDIR = "_slabs"
 SLAB_ALIGN = 4096
 
 
-def write_store_manifest(store_dir: str, *, write_through_s3: str | None = None) -> str:
+def write_store_manifest(
+    store_dir: str, *, write_through_s3: str | None = None, producer: dict | None = None
+) -> str:
     """Write a single prefix-level `_manifest.json` indexing all .qkv and .meta files.
 
     Enables 1-GET (~30 ms) cold startup on S3Source and LOREKVConnectorV1 instead
@@ -4595,6 +4597,8 @@ def write_store_manifest(store_dir: str, *, write_through_s3: str | None = None)
             valid_slabs[fname] = info
 
     payload: dict = {"version": 2 if valid_slabs else 1, "files": files, "meta": meta}
+    if producer is not None:
+        payload["producer"] = producer
     if valid_slabs:
         payload["slab_order"] = existing_slab_order or "lore_pi_star"
         payload["slabs"] = valid_slabs
@@ -4605,7 +4609,7 @@ def write_store_manifest(store_dir: str, *, write_through_s3: str | None = None)
     os.replace(tmp_path, out_path)
     s3_target = write_through_s3 if write_through_s3 is not None else write_through_s3_url()
     if s3_target:
-        if any(n.endswith(".qkv") for n in files) and _env("QUAIL_KV_LAZY_SLABS") != "0":
+        if any(n.endswith(".qkv") for n in files):
             from lore.core.slab_store import streaming_manifest
             remote = streaming_manifest(payload)
             _upload_dump_object_to_s3(s3_target, MANIFEST_NAME,
@@ -4636,9 +4640,11 @@ def pack_store_slabs(
         raise ValueError("Slab and item sizes must be positive")
     flush_async_dumps()
     existing = os.path.join(store_dir, MANIFEST_NAME)
+    previous = {}
     if os.path.isfile(existing):
         with open(existing) as mf:
-            old_map = json.load(mf).get("slabs", {})
+            previous = json.load(mf)
+            old_map = previous.get("slabs", {})
         if any(not os.path.isfile(os.path.join(store_dir, key)) for key in old_map):
             raise ValueError("Unpack a staged store before changing its layout")
     files: dict[str, int] = {}
@@ -4674,6 +4680,15 @@ def pack_store_slabs(
             except Exception:
                 tokens = max(1, sz // 102400)
             qkv_records.append((0.0, tokens, sz, entry.name, entry.path))
+
+    # A pure layout change must keep the producer. Never attach an old
+    # identity to a modified build directory or overwrite its existing slabs.
+    if "producer" in previous:
+        sealed_ns = os.stat(existing).st_mtime_ns
+        if (files != previous["files"] or meta != previous.get("meta", {})
+                or any(os.stat(os.path.join(store_dir, key)).st_mtime_ns > sealed_ns
+                       for key in files)):
+            raise ValueError("KV inputs changed after the producer manifest was written")
 
     # Re-score with modality encoder savings and optional 16-token prefix-tree
     # Tree-DP priority (`pi_tree`, §5.3 & §6.2) when `.meta` carries `b16_chain`.
@@ -4879,6 +4894,8 @@ def pack_store_slabs(
         "files": files,
         "meta": meta,
     }
+    if "producer" in previous:
+        payload["producer"] = previous["producer"]
     if slabs_map:
         payload["slab_order"] = slab_order_tag
         payload["slabs"] = slabs_map
@@ -10531,7 +10548,7 @@ def _upload_dump_object_to_s3(
     local_path: str | None = None,
     payload_bytes: bytes | None = None,
 ) -> int:
-    """Upload one dumped object (`.qkv`, `.meta`, `.lmc`, or `_manifest.json`) to S3."""
+    """Upload one dumped object (`.qkvpack`, `.meta`, `.lmc`, or `_manifest.json`) to S3."""
     client, transfer_cfg, bucket, prefix = _get_s3_write_uploader(s3_url)
     s3_key = f"{prefix}/{rel_name}" if prefix else rel_name
     if local_path is not None and os.path.isfile(local_path):
@@ -10690,35 +10707,16 @@ def _build_and_persist_lore_dump(
 
     if s3_url:
         t_s3 = time.perf_counter()
-        if _env("QUAIL_KV_LAZY_SLABS") != "0":
-            slab = f"_slabs/{qkv_name}pack"
-            if qkv_path is not None:
-                # The local manifest builder publishes all metadata in a single PUT.
-                uploaded = _upload_dump_object_to_s3(s3_url, slab, local_path=qkv_path)
-            else:
-                # A direct streaming writer has no local index. Publish metadata
-                # last so discovery can ignore incomplete or abandoned slabs.
-                uploaded = _upload_dump_object_to_s3(s3_url, slab, payload_bytes=b"".join(data_parts))
-                uploaded += _upload_dump_object_to_s3(s3_url, meta_name, payload_bytes=meta_bytes)
-            return host_write_s, 1, uploaded, time.perf_counter() - t_s3
-        if qkv_path is not None and meta_path is not None:
-            b_qkv = _upload_dump_object_to_s3(
-                s3_url, qkv_name, local_path=qkv_path
-            )
-            b_meta = _upload_dump_object_to_s3(
-                s3_url, meta_name, local_path=meta_path
-            )
+        slab = f"_slabs/{qkv_name}pack"
+        if qkv_path is not None:
+            # The local manifest builder publishes all metadata in a single PUT.
+            uploaded = _upload_dump_object_to_s3(s3_url, slab, local_path=qkv_path)
         else:
-            joined = (
-                data_parts[0] if len(data_parts) == 1 else b"".join(data_parts)
-            )
-            b_qkv = _upload_dump_object_to_s3(
-                s3_url, qkv_name, payload_bytes=joined
-            )
-            b_meta = _upload_dump_object_to_s3(
-                s3_url, meta_name, payload_bytes=meta_bytes
-            )
-        return host_write_s, 1, b_qkv + b_meta, time.perf_counter() - t_s3
+            # A direct streaming writer has no local index. Publish metadata
+            # last so discovery can ignore incomplete or abandoned slabs.
+            uploaded = _upload_dump_object_to_s3(s3_url, slab, payload_bytes=b"".join(data_parts))
+            uploaded += _upload_dump_object_to_s3(s3_url, meta_name, payload_bytes=meta_bytes)
+        return host_write_s, 1, uploaded, time.perf_counter() - t_s3
     return host_write_s, 0, 0, 0.0
 
 

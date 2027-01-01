@@ -76,6 +76,14 @@ def test_publish_and_stage(tmp_path, monkeypatch):
             reader.read_range_into(key, len(data), 1, buf)
     control = tmp_path / "control"
     slab_store.unpack(staged, control)
+    raw = slab_store.read_manifest(control, None)
+    assert slab_store.require_producer(raw, producer) == producer
+    assert slab_store.require_producer(slab_store.streaming_manifest(raw), producer) == producer
+    with pytest.raises(ValueError, match="existing KV"):
+        slab_store.unpack(staged, control)
+    slab_store.single_record_slabs(control)
+    repacked = slab_store.read_manifest(control, None)
+    assert slab_store.require_producer(repacked, producer) == producer
     assert all((control / name).read_bytes() == data for name, data in src.items())
     with pytest.raises(RuntimeError):
         kv_store.write_store_manifest(str(staged))
@@ -230,3 +238,46 @@ def test_runtime_defaults_to_lossless_bf16(monkeypatch, tmp_path, setting):
     monkeypatch.setenv("LORE_KV_BF16_ONLY", "0")
     with pytest.raises(ValueError, match="Expected BF16"):
         kv_store.validate_bf16_kv("float16", kv_store.codec())
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_obsolete_lazy_switch_cannot_upload_raw_kv(tmp_path, monkeypatch, local):
+    import numpy as np
+
+    objects = {}
+
+    def upload(uri, name, *, local_path=None, payload_bytes=None):
+        assert name not in objects
+        objects[name] = Path(local_path).read_bytes() if local_path else payload_bytes
+        return len(objects[name])
+
+    monkeypatch.setattr(kv_store, "_upload_dump_object_to_s3", upload)
+    monkeypatch.setenv("LORE_KV_LAZY_SLABS", "0")
+    uri = "s3://test/write"
+    _, count, size, _ = kv_store._build_and_persist_lore_dump(
+        str(tmp_path) if local else None, uri, "x", [b"ab", b"cd"], 4,
+        np.arange(16, dtype=np.int32), 16, "model", False, False,
+    )
+    assert count == 1 and size == sum(map(len, objects.values()))
+    if local:
+        kv_store.write_store_manifest(str(tmp_path), write_through_s3=uri)
+        manifest = json.loads(objects["_manifest.json"])
+        assert slab_store.inventory(manifest) == {"_slabs/x.qkvpack": 4}
+    assert list(objects) == ["_slabs/x.qkvpack", "_manifest.json" if local else "x.meta"]
+    assert objects["_slabs/x.qkvpack"] == b"abcd"
+
+
+def test_layout_change_rejects_stale_producer_before_replacing_slabs(tmp_path):
+    import os
+
+    _build(tmp_path)
+    manifest = tmp_path / slab_store.MANIFEST
+    manifest.write_text(json.dumps(dict(json.loads(manifest.read_bytes()), producer={"engine": "vllm"})))
+    original = {s: s.read_bytes() for s in (tmp_path / "_slabs").iterdir()}
+    raw = tmp_path / "a.qkv"
+    raw.write_bytes(b"x" * raw.stat().st_size)
+    newer = manifest.stat().st_mtime_ns + 2_000_000_000
+    os.utime(raw, ns=(newer, newer))
+    with pytest.raises(ValueError, match="inputs changed"):
+        slab_store.single_record_slabs(tmp_path)
+    assert all(s.read_bytes() == content for s, content in original.items())
