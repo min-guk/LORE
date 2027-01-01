@@ -435,7 +435,15 @@ def execute(args, prompts, queries, truth, prefixes, summary):
             or sum(result["calls"].values()) != infer.stats["generations"]
         ):
             raise RuntimeError("Incomplete resume or inference accounting")
-        write(path.with_suffix(".trace.json"), {"waves": ex.plans, "generate": infer.events})
+        # Keep the actual participating ID pairs outside the timed interval.
+        # Equal row counts can conceal different answers in live inference.
+        support = [sorted(pairs) for pairs in ex.factors.values()]
+        if hashlib.sha256(json.dumps(support).encode()).hexdigest() != result["support_sha256"]:
+            raise RuntimeError("The output ID factors changed during capture")
+        write(
+            path.with_suffix(".trace.json"),
+            {"waves": ex.plans, "generate": infer.events, "support": support},
+        )
         write(
             path,
             dict(
