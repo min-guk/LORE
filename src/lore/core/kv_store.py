@@ -4089,6 +4089,8 @@ class LocalSource:
         self._fds = {}
         self._direct_fds = {}
         self._fd_lock = threading.Lock()
+        # Foreground reads share this source with prefetch workers.
+        self._delivery = threading.local()
         if self.emulated:
             self.model = read_model(root)
             self.pool = concurrent.futures.ThreadPoolExecutor(
@@ -4213,6 +4215,7 @@ class LocalSource:
                 os.close(direct_fd)
         if got != size:
             raise IOError(f"short read {got}/{size} from {name}")
+        self._delivery.direct = direct_fd is not None
         return size
 
     def _read_buffered(self, fd, view, name, spans, parts):
@@ -4414,6 +4417,7 @@ class LocalSource:
             got = self._read_buffered(fd, view, name, [(offset, length, 0)], parts)
         if got != length:
             raise IOError(f"short range read {got}/{length} from {name}@{offset}")
+        self._delivery.direct = direct_fd is not None
         return length
 
     def read_ranges_into(self, name, ranges, view, **_):
@@ -4547,7 +4551,10 @@ def _read_direct_striped(fd, view, size, name, parts=None, on_bytes=None, pace=N
         return got
 
     pool = _split_pool(len(offsets))
-    return sum(f.result() for f in [pool.submit(_slice, o) for o in offsets])
+    futures = [pool.submit(_slice, o) for o in offsets]
+    # A failed stripe must not release the descriptor or DMA slot of another.
+    concurrent.futures.wait(futures)
+    return sum(f.result() for f in futures)
 
 
 MANIFEST_NAME = "_manifest.json"
@@ -14531,13 +14538,36 @@ class KVStore:
         pf = self.prefetcher
         reserve = getattr(pf, "try_parent_slot", None)
         slot = reserve(name, expected) if reserve is not None and reason == "prefix_gap" else None
-        buf = pf.slots[slot][:expected] if slot is not None else self._buffer(expected)
+        direct = (
+            isinstance(self.source, LocalSource)
+            and not self.source.emulated
+            and _env("QUAIL_KV_DIRECT") == "1"
+        )
         dev = self.arena.k[0].device
         gpu = dev.type == "cuda" and _cuda_ready(self.torch)
         try:
+            # Give the device room for the last aligned sector, just like
+            # prefetch. Never extend a view beyond the reserved pool slot.
+            if direct:
+                rounded = -(-expected // DIRECT_ALIGN) * DIRECT_ALIGN
+                if slot is not None:
+                    # Published aliases read the header at the slot's origin.
+                    buf = pf.slots[slot][:rounded]
+                else:
+                    buf = self._buffer(rounded + DIRECT_ALIGN - 1)
+                    offset = -buf.data_ptr() % DIRECT_ALIGN
+                    buf = buf[offset : offset + rounded]
+            else:
+                buf = pf.slots[slot][:expected] if slot is not None else self._buffer(expected)
+            prepared = time.perf_counter()
             size = self.source.read_into(name, memoryview(buf.numpy()))
+            received = time.perf_counter()
+            if direct:
+                mode = "o_direct" if self.source._delivery.direct else "buffered"
             if size != expected and not isinstance(self.source, LMCacheSource):
                 raise IOError(f"Short KV record: expected {expected}, got {size}")
+            # Only the logical record belongs to the decoder and byte counters.
+            buf = buf[:size]
             hdr = parse_header(bytes(buf[:HEADER_BYTES].numpy()))
             t1 = time.perf_counter()
             P = self._restore(buf, hdr, size - HEADER_BYTES, key, prefix_ids, start_off=start)
@@ -14555,6 +14585,14 @@ class KVStore:
             pf.finish_parent_slot(name, slot, hdr, size - HEADER_BYTES, event)
             self._direct_copy = None
         self._record_direct_read(reason, size, t1 - t0)
+        if direct:
+            stats = self.direct_read_stats[reason]
+            for field, value in (
+                (mode + "_records", 1), (mode + "_bytes", size),
+                ("buffer_s", prepared - t0), ("io_s", received - prepared),
+                ("private_buffer_s", prepared - t0 if slot is None else 0.0),
+            ):
+                stats[field] = stats.get(field, 0) + value
         self.copy_s += time.perf_counter() - t1
         self.loaded_documents += 1
         self.loaded_lengths.append(P)
