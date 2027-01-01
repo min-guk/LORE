@@ -158,3 +158,36 @@ def test_progress_prevents_false_stall_during_long_document(tmp_path, monkeypatc
         assert slow()  # Genuine silence still permits a fallback.
     finally:
         src.close()
+
+
+def test_failed_direct_stripe_waits_for_other_writers(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    page = k.DIRECT_ALIGN
+    second_started = threading.Event()
+    release_second = threading.Event()
+    first_failed = threading.Event()
+
+    def read(fd, views, offset):
+        if not offset:
+            assert second_started.wait(3)
+            first_failed.set()
+            raise OSError("stripe failed")
+        second_started.set()
+        assert release_second.wait(3)
+        return len(views[0])
+
+    with ThreadPoolExecutor(2) as workers, ThreadPoolExecutor(1) as caller:
+        monkeypatch.setattr(k, "_split_pool", lambda n: workers)
+        monkeypatch.setattr(k, "SPLIT_MIN_BYTES", page)
+        monkeypatch.setattr(k.os, "preadv", read)
+        buf = memoryview(bytearray(2 * page))
+        op = caller.submit(k._read_direct_striped, -1, buf, len(buf), "record", 2)
+        try:
+            assert first_failed.wait(3)
+            with pytest.raises(TimeoutError):
+                op.result(timeout=0.1)
+        finally:
+            release_second.set()
+        with pytest.raises(OSError, match="stripe failed"):
+            op.result(timeout=3)

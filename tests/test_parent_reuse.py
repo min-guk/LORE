@@ -1,6 +1,7 @@
 """Parent payloads stay immutable across independent consumers and cancellation."""
 
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -223,7 +224,6 @@ def test_coalesced_slab_replay_skips_cancelled_ranges(records, monkeypatch, canc
     import threading
     from concurrent.futures import ThreadPoolExecutor
     from io import BytesIO
-    from pathlib import Path
 
     t, _, names, _ = records
     src = object.__new__(kv.S3Source)
@@ -662,3 +662,68 @@ def test_worker_revisits_deferred_parent_without_skipping_partial_reads(tier):
     pf.reading.add(2)
     pf._s3_cursor = pf._ssd_cursor = 0
     assert pf._pick_next_locked(tier) == (1, *pf.plan[1])
+
+
+@pytest.mark.parametrize("slab", [False, True])
+@pytest.mark.parametrize("staging", ["private", "pool", "short_slot", "misaligned", "unsupported"])
+def test_demand_direct_io_respects_slot_and_record_bounds(records, monkeypatch, slab, staging):
+    """The decoder must not see slab padding, and no read may hit the next slot."""
+    t, source, names, _ = records
+    page = kv.DIRECT_ALIGN
+    name = names[0]
+
+    raw = Path(name).read_bytes()
+    if slab:
+        path = Path(name).with_suffix(".qkvpack")
+        path.write_bytes(bytes(page) + raw + b"x" * page)
+        source._segments[name] = (str(path), page, len(raw))
+    monkeypatch.setenv("LORE_KV_DIRECT", "1")
+    # Exercise the real selection logic even on a filesystem without O_DIRECT.
+    native_open = kv.os.open
+    requested = []
+
+    def open_fd(path, flags, *args):
+        if flags & kv.os.O_DIRECT:
+            requested.append(path)
+            if staging == "unsupported":
+                raise OSError("filesystem does not support direct I/O")
+        return native_open(path, flags & ~kv.os.O_DIRECT, *args)
+
+    monkeypatch.setattr(kv.os, "open", open_fd)
+    storage = t.full((3 * page,), 17, dtype=t.uint8)
+    first = -storage.data_ptr() % page
+    if staging == "misaligned":
+        first += 1
+    length = {"short_slot": len(raw), "misaligned": 2 * page}.get(staging, page)
+    view = storage[first : first + length]
+    store = object.__new__(kv.KVStore)
+    store.source, store.torch = source, t
+    store.prefetcher = SimpleNamespace(
+        slots={0: view},
+        try_parent_slot=lambda *args: None if staging == "private" else 0,
+        finish_parent_slot=lambda *args: None,
+    )
+    store._pinned = None
+    store.arena = SimpleNamespace(k=[storage])
+    store.direct_read_stats = {}
+    store.loaded_lengths = []
+    store.loaded_documents = store.loaded_tokens = store.loaded_bytes = 0
+    store.read_s = store.copy_s = 0.0
+
+    def restore(buf, hdr, n, key, ids, start_off):
+        assert bytes(buf.numpy()) == raw and n == len(raw) - kv.HEADER_BYTES
+        assert (hdr[1], key, len(ids), start_off) == (16, 0, 16, 0)
+        return 16
+
+    store._restore = restore
+    assert store._load_record(name, 0, list(range(16)), 0, "prefix_gap") == 16
+    assert storage[first + length :].eq(17).all()
+    if staging != "private":
+        assert bytes(view[: len(raw)].numpy()) == raw
+    assert bool(requested) == (staging not in ("short_slot", "misaligned"))
+    mode = "o_direct" if staging in ("private", "pool") else "buffered"
+    stats = store.direct_read_stats["prefix_gap"]
+    assert stats["records"] == stats[mode + "_records"] == 1
+    assert stats["bytes"] == stats[mode + "_bytes"] == store.loaded_bytes == len(raw)
+    assert 0 <= stats["buffer_s"] + stats["io_s"] <= stats["seconds"]
+    assert stats["private_buffer_s"] == (stats["buffer_s"] if staging == "private" else 0)
