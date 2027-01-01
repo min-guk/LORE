@@ -33,7 +33,7 @@ def prefix_context(ctx, names, batch, block, device):
 
     meta = ctx.attn_metadata[names[0]]
     if type(meta).__name__ != "FlashAttentionMetadata":
-        raise ValueError("Hybrid prefill requires FLASH_ATTN on vLLM 0.29.0")
+        raise ValueError("Conditional join prefill requires FLASH_ATTN on vLLM 0.29.0")
     # Construct fresh metadata so suffix cascade and scheduler hints cannot leak.
     attn = type(meta)(
         num_actual_tokens=sum(lengths),

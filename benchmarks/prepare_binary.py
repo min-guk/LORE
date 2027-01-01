@@ -7,12 +7,7 @@ from pathlib import Path
 import pyarrow.parquet as pq
 from quail_b import get_query, rendering
 from quail_b.substrait import ColumnTest, Filter, Join
-
-
-# quail/specs/prompts.py and quail-planner's "ai-if" layout at 9c11014.
-QWEN3_OPEN = ("<|im_start|>system\nYou are an expert at text analysis<|im_end|>\n"
-              "<|im_start|>user\n")
-QWEN3_CLOSE = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+from lore.vllm.conditional.inference import QWEN3_OPEN, QWEN3_CLOSE
 
 
 def format_group(query, op, prefix, suffixes, prompt_format):

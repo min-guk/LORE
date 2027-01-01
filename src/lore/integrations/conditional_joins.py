@@ -17,12 +17,8 @@ from quail_b.queries import FILTER_SELECTIVITY_ESTIMATES as FILTER
 from quail_b.queries import JOIN_SELECTIVITY_ESTIMATES as JOIN
 from quail_b.substrait import Filter, Join
 
-from benchmarks.conditional_joins.quail import aliases, documents
 from lore.planner.workload.conditional import GateHistory, Wave, stochastic
-from lore.planner.workload.probes import branch_menu
-
-from .extract import active_pairs
-from .stars import block, charge, hit_rank, policy_for, price
+from lore.planner.workload.probes import block, branch_menu, charge, hit_rank, policy_for, price
 
 STARS = ("FEV-7", "FEV-8", "FEV-9", "BIO-4", "IMDB-8", "IMDB-9", "IMDB-10")
 SINGLES = ("CUAD-13", "CUAD-14", "LEP-3", "LEP-4", "LEP-5")
@@ -33,6 +29,12 @@ class Arm:
     restore: str  # cf | stats | ordered | matched | joint | mean | risk
     route: str = "full"  # full | gate | resume | pilot | priced
     online: bool = False
+
+    @property
+    def mode(self):
+        if self.restore in ("joint", "risk", "mean"):
+            return "cuts"
+        return "cf" if self.restore == "cf" else "stats"
 
 
 ARMS = {
@@ -58,6 +60,83 @@ ARMS = {
 }
 
 
+def default_arm(query_id):
+    """The default is independent of labels, hardware and comparison settings."""
+    if query_id in SINGLES:
+        return "joint"
+    if query_id in STARS:
+        return "joint_resume"
+    raise ValueError(f"Unsupported conditional join {query_id!r}")
+
+
+def supports(spec):
+    """Guard the exact ID-projection shapes verified on QUAIL-B."""
+    if getattr(spec, "id", None) not in SINGLES + STARS:
+        return False
+    info = spec.info
+    joins = info.joins
+    names = {r.alias for r in info.relations}
+    if (
+        info.tail
+        or any(op.on for op in joins)
+        or any(not isinstance(op, (Join, Filter)) for op in info.operators)
+        or len(info.relations) != len(joins) + 1
+        or set(info.select) != {f"{r.alias}.id" for r in info.relations}
+        or len(info.select) != len(info.relations)
+        or len(names) != len(info.relations)
+        or {a for op in joins for a in op.relations} != names
+        or any(f.relation not in names for f in info.filters)
+        or len({op.id for op in info.operators}) != len(info.operators)
+    ):
+        return False
+    # A filter on a fresh alias can be evaluated before a previous, unrelated
+    # join. Moving a filter past a join on its own alias would change calls.
+    joined = set()
+    for op in info.operators:
+        if isinstance(op, Join):
+            joined.update(op.relations)
+        elif op.relation in joined:
+            return False
+    if spec.id in SINGLES:
+        return len(joins) == 1
+    if len(joins) not in (2, 3) or joins[-2].relations[0] != joins[-1].relations[0]:
+        return False
+    return len(joins) == 2 or joins[0].relations[1] == joins[1].relations[1]
+
+
+def aliases(op):
+    return op.relations if isinstance(op, Join) else (op.relation,)
+
+
+def documents(spec, tables):
+    return {
+        r.alias: dict(
+            zip(
+                map(str, tables[r.table]["id"].to_pylist()),
+                tables[r.table][r.text_column].to_pylist(),
+                strict=True,
+            )
+        )
+        for r in spec.info.relations
+    }
+
+
+def active_pairs(edges):
+    """Exact support of every factor in a two-edge star or three-edge path."""
+    if len(edges) == 1:
+        return edges
+    a, b = edges[-2:]
+    common = {i for i, _ in a} & {i for i, _ in b}
+    if len(edges) == 2:
+        return [{(i, j) for i, j in side if i in common} for side in (a, b)]
+    leaf = edges[0]
+    allowed = {j for _, j in leaf}
+    a = {(i, j) for i, j in a if i in common and j in allowed}
+    centers = {i for i, _ in a}
+    keys = {j for _, j in a}
+    return [{(i, j) for i, j in leaf if j in keys}, a, {(i, j) for i, j in b if i in centers}]
+
+
 def batches(items, n):
     it = iter(items)
     while batch := list(islice(it, n)):
@@ -66,12 +145,15 @@ def batches(items, n):
 
 def evidence(edges):
     """Support + cardinality determines the bag of all-ID rows in these trees."""
-    exact = active_pairs(edges) if len(edges) > 1 else edges
-    if len(edges) == 1:
+    return _evidence(active_pairs(edges))
+
+
+def _evidence(exact):
+    if len(exact) == 1:
         rows = len(exact[0])
     else:
         right = Counter(i for i, _ in exact[-1])
-        leaf = Counter(j for _, j in exact[0]) if len(edges) == 3 else None
+        leaf = Counter(j for _, j in exact[0]) if len(exact) == 3 else None
         rows = sum(right[i] * (leaf[j] if leaf is not None else 1) for i, j in exact[-2])
     digest = hashlib.sha256(json.dumps([sorted(e) for e in exact]).encode()).hexdigest()
     return {"rows": rows, "support_sha256": digest, "support_sizes": list(map(len, exact))}
@@ -80,20 +162,29 @@ def evidence(edges):
 class Query:
     """Precompute only token lengths and relation metadata, including potential partners."""
 
-    def __init__(self, spec, tables, prompts):
+    def __init__(self, spec, tables, prompts=None):
         info = spec.info
-        if (
-            spec.id not in STARS + SINGLES
-            or info.tail
-            or any(j.on for j in info.joins)
-            or any(not isinstance(o, (Join, Filter)) for o in info.operators)
-            or set(info.select) != {f"{r.alias}.id" for r in info.relations}
-        ):
+        if not supports(spec):
             raise ValueError("Unsupported join shape")
         self.spec = spec
-        self.docs = docs = documents(spec, tables)
+        self.priced = prompts is not None
+        self.docs = docs = (
+            documents(spec, tables)
+            if self.priced
+            else {
+                r.alias: dict.fromkeys(map(str, tables[r.table]["id"].to_pylist()))
+                for r in info.relations
+            }
+        )
         if any(len(docs[r.alias]) != len(tables[r.table]) for r in info.relations):
             raise ValueError("IDs must be unique within each input")
+        if not self.priced:
+            self.lengths = {a: dict.fromkeys(d, 0) for a, d in docs.items()}
+            self.tails = {
+                op.id: dict.fromkeys(docs[op.relations[1]] if isinstance(op, Join) else [None], 1)
+                for op in info.operators
+            }
+            return
         self.lengths = {
             a: {i: len(prompts.prefix(t)) for i, t in d.items()} for a, d in docs.items()
         }
@@ -108,11 +199,20 @@ class Query:
                 for j, t in right.items()
             }
             self.tails[op.id] = tail
-            self.maximum = max(self.maximum, max(self.lengths[a].values()) + max(tail.values()))
+            self.maximum = max(
+                self.maximum,
+                max(self.lengths[a].values(), default=0) + max(tail.values(), default=0),
+            )
 
 
 class Executor:
-    def __init__(self, query, profile, arm, predict, *, width=32, size=8, resume_us=0):
+    def __init__(self, query, profile, predict, *, arm=None, width=32, size=8, resume_us=0):
+        if arm is None:
+            arm = ARMS[default_arm(query.spec.id)]
+        if query.priced != (profile is not None):
+            raise ValueError("Supply prompts and a cost profile together")
+        if profile is None and arm.route == "priced":
+            raise ValueError("A measured profile is required to price resumption")
         if min(width, size) <= 0:
             raise ValueError("Positive wave and probe sizes required")
         self.q, self.p, self.a, self.predict = query, profile, arm, predict
@@ -128,6 +228,9 @@ class Executor:
         self.hints = {}
 
     def plan(self, alias, ids, estimate, *, chain=None, history=None):
+        if self.p is None:
+            self.plans.append({"n": len(ids), "order": list(range(len(ids)))})
+            return ids
         start = time.perf_counter()
         lengths = [self.q.lengths[alias][i] // 16 * 16 for i in ids]
         if min(lengths) == 0:
@@ -150,11 +253,7 @@ class Executor:
                 cuts = wave.cuts(schedule)
         self.hints = {
             i: {
-                "mode": "cuts"
-                if kind in ("joint", "risk", "mean")
-                else "cf"
-                if kind == "cf"
-                else "stats",
+                "mode": self.a.mode,
                 "end": n,
                 "cuts": row,
                 "future_s": 0 if kind == "cf" else work / self.p.units,
@@ -193,7 +292,11 @@ class Executor:
             keep = set()
             for ids in batches(self.domains[a], self.width):
                 t = self.q.tails[op.id][None]
-                costs = [self.p.suffix(self.q.lengths[a][i], t, t * t) for i in ids]
+                costs = (
+                    [self.p.suffix(self.q.lengths[a][i], t, t * t) for i in ids]
+                    if self.p is not None
+                    else None
+                )
                 order = self.plan(a, ids, costs)
                 keep.update(i for (i,) in self.ask(op, [(i,) for i in order], "unary"))
             self.domains[a] = [i for i in self.domains[a] if i in keep]
@@ -255,7 +358,7 @@ class Executor:
         groups = block(tails, self.size)
         widths = [[len(g) for g in arm] for arm in groups]
         lines = [[charge(self.p, g) for g in arm] for arm in groups]
-        rates = [JOIN[op.prompt] for op in ops]
+        rates = [JOIN.get(op.prompt, 0.2) for op in ops]
         lengths = self.q.lengths[center]
         mean = sum(lengths[i] for i in ids) / len(ids)
         samples = []
@@ -275,7 +378,6 @@ class Executor:
                         best = branch_menu(
                             widths, rates, price(lines, mean), self.resume_us * self.p.units / 1e6
                         )[0]
-                        kind = "resume" if best.pause else "gate"
 
                         # Use the priced direction even if the unpriced policy differs.
                         def priced(n, best=best):
@@ -340,7 +442,8 @@ class Executor:
         self.resumes += len(again)
         self.scan(ops[k], again, sides[k], "resume", offset)
 
-    def run(self):
+    def evaluate(self):
+        """Execute the predicates once, leaving the relation factors in self.edges."""
         if len(self.info.joins) == 1:
             (op,) = self.info.joins
             a = op.relations[0]
@@ -349,8 +452,16 @@ class Executor:
         else:
             self.unary()
             self.branches()
+
+    def support(self):
+        """Return only pairs participating in at least one complete output row."""
+        return dict(zip(self.edges, active_pairs(list(self.edges.values())), strict=True))
+
+    def run(self):
+        self.evaluate()
         start = time.perf_counter()
-        result = evidence(list(self.edges.values()))
+        self.factors = self.support()
+        result = _evidence(list(self.factors.values()))
         return dict(
             **result,
             calls=dict(self.calls),

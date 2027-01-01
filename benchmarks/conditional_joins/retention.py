@@ -5,10 +5,9 @@ from functools import lru_cache
 from pathlib import Path
 
 from lore.planner.workload.conditional import Wave
-from lore.planner.workload.probes import Policy, branch_menu
+from lore.planner.workload.probes import Policy, block, branch_menu, charge, hit_rank, price
 
 from .stages import HERE, data, profile, save
-from .stars import block, charge, hit_rank, price
 
 
 def case(star, p, ms, size=8):

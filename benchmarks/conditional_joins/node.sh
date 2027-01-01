@@ -8,7 +8,7 @@ export PYTHONUNBUFFERED=1
 export TOKENIZERS_PARALLELISM=false
 
 if [[ $# -lt 3 ]]; then
-    echo "Usage: node.sh cpu|gpu|controlled|live|report|plan WORKDIR smoke|single|multi|all|QUERY [options]" >&2
+    echo "Usage: node.sh check|cpu|gpu|controlled|live|report|plan WORKDIR smoke|single|multi|all|QUERY [options]" >&2
     exit 2
 fi
 stage=$1
@@ -26,11 +26,17 @@ case "$stage" in
             exit 2
         fi
         ;;
-    cpu|report|plan) export CUDA_VISIBLE_DEVICES="" ;;
+    check|cpu|report|plan) export CUDA_VISIBLE_DEVICES="" ;;
     *) echo "Unknown stage" >&2; exit 2 ;;
 esac
 command_base=(python -m benchmarks.conditional_joins.experiment)
 extra=("$@")
+compare_plan=false
+if [[ "$stage" == plan ]]; then
+    for option in "${extra[@]}"; do
+        if [[ "$option" == --compare ]]; then compare_plan=true; fi
+    done
+fi
 run_join_stage() {
     local command=("${command_base[@]}" "$@" --work "$work" "${group[@]}" "${extra[@]}")
     printf '%q ' "${command[@]}"
@@ -45,14 +51,14 @@ if [[ "$stage" != plan ]]; then
     flock -n 9 || { echo "Work directory is busy" >&2; exit 1; }
 fi
 case "$stage" in
-    cpu|plan) run_join_stage check; run_join_stage replay ;;
+    check|plan) run_join_stage check ;;
+    cpu) run_join_stage check; run_join_stage replay ;;
     report) run_join_stage report ;;
 esac
+if [[ "$compare_plan" == true ]]; then
+    run_join_stage replay
+fi
 if [[ "$stage" == gpu || "$stage" == plan ]]; then
-    if [[ "$stage" == gpu && ! -s "$work/cpu.json" ]]; then
-        echo "Run the CPU stage with the same selection first" >&2
-        exit 2
-    fi
     if [[ "$stage" == plan || ! -s "$work/calibration.json" ]]; then
         run_join_stage calibrate
     fi
@@ -60,7 +66,11 @@ if [[ "$stage" == gpu || "$stage" == plan ]]; then
         run_join_stage build
     fi
 fi
-if [[ "$stage" == controlled || "$stage" == plan ]]; then
+if [[ "$stage" == controlled && ! -s "$work/cpu.json" ]]; then
+    echo "Run the CPU replay with the same selection before a controlled trial" >&2
+    exit 2
+fi
+if [[ "$stage" == controlled || "$compare_plan" == true ]]; then
     run_join_stage run --mode controlled
 fi
 if [[ "$stage" == live || "$stage" == plan ]]; then

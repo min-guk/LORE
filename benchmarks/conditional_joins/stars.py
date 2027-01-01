@@ -6,57 +6,9 @@ import argparse
 from pathlib import Path
 
 from lore.planner.workload.conditional import Wave
-from lore.planner.workload.probes import FirstHits, Policy, direction_costs
+from lore.planner.workload.probes import block, charge, hit_rank, policy_for
 
-from .stages import HERE, data, moments, order, profile, save
-
-
-def block(sides, size):
-    return [[t[j : j + size] for j in range(0, len(t), size)] for t in sides]
-
-
-def charge(p, tokens):
-    """Store each chunk's cost as intercept+slope*prefix."""
-    total, sq = moments(tokens)
-    c = p.suffix(0, total, sq)
-    return (c, p.suffix(1, total, sq) - c)
-
-
-def price(lines, n):
-    return [[a + b * n for a, b in side] for side in lines]
-
-
-def hit_rank(row, sides, size):
-    return tuple(
-        rank // size if rank < len(t) else (len(t) + size - 1) // size
-        for rank, t in zip(row, sides, strict=True)
-    )
-
-
-def policy_for(kind, widths, prior, samples, lines, mean):
-    if kind == "resume":
-        scores = direction_costs(widths, prior, price(lines, mean), samples, scores=True)
-        k = int(scores[1] < scores[0])
-
-        def expected_resume(n):
-            return direction_costs(widths, prior, price(lines, n), samples)[k]
-
-        path = (k,) * len(widths[k])
-        return Policy(path, expected_resume(mean)), [expected_resume(0), expected_resume(1)]
-    dist = FirstHits(widths, prior, samples)
-    costs = price(lines, mean)
-    if kind == "gate":
-        # A full-side semijoin: decide only the first branch, then test all
-        # of the other side if the first was nonempty.
-        live = [1 - dist.s[-1][0], 1 - dist.s[0][-1]]
-
-        def expected(cost, k):
-            return sum(cost[k]) + live[k] * sum(cost[1 - k])
-
-        k = min((0, 1), key=lambda key: expected(costs, key))
-        return k, [expected(price(lines, n), k) for n in (0, 1)]
-    choice = dist.optimize(costs)
-    return choice, [dist.evaluate(price(lines, n), choice.path) for n in (0, 1)]
+from .stages import HERE, data, order, profile, save
 
 
 def replay(star, p, size, seed, kind, pilot=0, width=32, cold=False):

@@ -8,7 +8,7 @@ import math
 import random
 from statistics import median
 
-from .experiment import digest, write
+from .experiment import audit_modes, digest, write
 
 # Ordered pairs. True requires the identical ordered input and batch trace.
 CONTRASTS = [
@@ -56,7 +56,7 @@ def summarize(folder):
     cfg = json.loads((folder / "config.json").read_bytes())
     audit = json.loads((folder / "audit.json").read_bytes())
     if (
-        len(audit) != 3
+        len(audit) != len(audit_modes(cfg["arms"]))
         or not audit[0]["verified_layer_tokens"]
         or not audit[1]["recomputed_layer_tokens"]
     ):
@@ -81,6 +81,37 @@ def summarize(folder):
         records[q, t, name] = r
     rows = []
     for q, names in cfg["arms"].items():
+        if len(names) == 1:
+            (name,) = names
+            runs = [records[q, t, name] for t in range(cfg["trials"])]
+            controlled = cfg["mode"] == "controlled"
+            mismatches = (
+                sum(r["support_sha256"] != cfg["reference"][q] for r in runs)
+                if controlled
+                else None
+            )
+            rows.append(
+                {
+                    "query": q,
+                    "smoke": cfg["environment"]["inputs"]["smoke"],
+                    "mode": cfg["mode"],
+                    "candidate": name,
+                    "baseline": None,
+                    "speedup": None,
+                    "trials": len(runs),
+                    "candidate_s": median(r["seconds"] for r in runs),
+                    "candidate_pairs": median(r["pairs"] for r in runs),
+                    "candidate_bytes": median(r["worker"]["fetched_bytes"] for r in runs),
+                    "candidate_planner_s": median(
+                        r["planning_s"] + r["worker"]["plan_s"] for r in runs
+                    ),
+                    "rows": [r["rows"] for r in runs],
+                    "distinct_results": len({r["support_sha256"] for r in runs}),
+                    "result_mismatches": mismatches,
+                    "valid": mismatches == 0 if controlled else None,
+                }
+            )
+            continue
         comparisons = [c for c in CONTRASTS if c[0] in names and c[1] in names]
         comparisons.extend(
             ("cf", name, False)
@@ -140,14 +171,18 @@ def summarize(folder):
                 }
             )
     if not rows:
-        raise ValueError("At least two arms required to compare timings")
+        raise ValueError("No runs to summarize")
     write(folder / "summary.json", rows)
     with (folder / "summary.csv").open("w", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=rows[0], lineterminator="\n")
+        writer = csv.DictWriter(
+            stream,
+            fieldnames=list(dict.fromkeys(k for row in rows for k in row)),
+            lineterminator="\n",
+        )
         writer.writeheader()
         writer.writerows(rows)
-    print(folder / "summary.csv", len(rows), "paired comparisons")
-    if not all(row["valid"] for row in rows):
+    print(folder / "summary.csv", len(rows), "summaries")
+    if any(row["valid"] is False for row in rows):
         raise ValueError(
             "Invalid comparison(s) suppressed. Inspect summary.csv before publication."
         )

@@ -7,11 +7,12 @@ from types import SimpleNamespace
 import pytest
 
 quail = pytest.importorskip("quail_b")
-from benchmarks.conditional_joins.executor import ARMS, Executor, evidence
 from benchmarks.conditional_joins.experiment import digest, write
-from benchmarks.conditional_joins.gpu import metadata, telemetry
+from benchmarks.conditional_joins.gpu import telemetry
 from benchmarks.conditional_joins.report import interval, ledger, summarize
+from lore.integrations.conditional_joins import ARMS, Executor, evidence
 from lore.planner.workload.conditional import Profile
+from lore.vllm.conditional.inference import metadata
 
 
 def fixture(qid):
@@ -20,7 +21,7 @@ def fixture(qid):
     lengths = {a: dict(zip(d, [48, 16, 80, 32, 64], strict=True)) for a, d in docs.items()}
     tails = {j.id: dict.fromkeys(docs[j.relations[1]], 40) for j in spec.info.joins}
     tails.update({f.id: {None: 10} for f in spec.info.filters})
-    return SimpleNamespace(spec=spec, docs=docs, lengths=lengths, tails=tails)
+    return SimpleNamespace(spec=spec, docs=docs, lengths=lengths, tails=tails, priced=True)
 
 
 @pytest.mark.parametrize("qid", ["FEV-7", "FEV-8", "FEV-9"])
@@ -54,7 +55,7 @@ def test_all_routes_preserve_witnesses_and_bag(qid):
             return out
 
         result = Executor(
-            q, Profile(30, 1, 40), ARMS[name], predict, width=2, size=1, resume_us=2
+            q, Profile(30, 1, 40), predict, arm=ARMS[name], width=2, size=1, resume_us=2
         ).run()
         assert result["support_sha256"] == evidence(positive)["support_sha256"]
         assert result["rows"] == (7 if len(positive) == 3 else 5)
@@ -79,7 +80,9 @@ def test_exhaustive_two_by_two_and_empty_output():
         def predict(op, keys, hints, phase, edges=edges):
             return [key in edges[q.spec.info.joins.index(op)] for key in keys]
 
-        r = Executor(q, Profile(20, 1, 80), ARMS["joint_resume"], predict, width=2, size=1).run()
+        r = Executor(
+            q, Profile(20, 1, 80), predict, arm=ARMS["joint_resume"], width=2, size=1
+        ).run()
         assert r["support_sha256"] == evidence(edges)["support_sha256"]
         assert r["rows"] == sum(a == b for a, x in edges[0] for b, y in edges[1])
 
@@ -91,7 +94,7 @@ def test_scheduled_gate_updates_only_after_completed_waves():
         def predict(op, keys, hints, phase):
             return [key[0] in accepted for key in keys]
 
-        ex = Executor(q, Profile(30, 1, 40), ARMS["risk"], predict, width=2, size=1)
+        ex = Executor(q, Profile(30, 1, 40), predict, arm=ARMS["risk"], width=2, size=1)
         return ex.run(), ex.plans
 
     no, p = execute(set())
@@ -185,8 +188,7 @@ def test_reports_fail_closed(tmp_path, failure):
 
 def test_live_and_controlled_emit_identical_real_sampling_metadata():
     pytest.importorskip("vllm")
-    from benchmarks.conditional_joins.gpu import Inference
-    from benchmarks.conditional_joins.quail import Prompts
+    from lore.vllm.conditional.inference import Inference, Prompts
 
     q = fixture("FEV-7")
     p = Profile(30, 1, 40)

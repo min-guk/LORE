@@ -57,7 +57,30 @@ def edge_join_count(edges):
 
 
 def execute(spec, tables, predict):
-    """Evaluate the logical tree using ID pairs for joins, never a product of texts."""
+    """Return all SQL rows. Supported ID joins use the same causal executor as vLLM.
+
+    Plain two-argument predicates expose no measured token costs. Minimize
+    predicate work, preserving the complete-edge API for reference scorers.
+    """
+    from lore.integrations.conditional_joins import Executor, Query, supports
+
+    if supports(spec):
+        query = Query(spec, tables)
+        executor = Executor(query, None, lambda op, keys, hints, phase: predict(op, keys))
+        executor.evaluate()
+        factors = executor.support()
+        rows = None
+        for op in spec.info.joins:
+            columns = [f"{alias}.id" for alias in op.relations]
+            frame = pd.DataFrame(sorted(factors[op.id]), columns=columns, dtype="string")
+            rows = frame if rows is None else rows.merge(frame, how="inner")
+        return _project(rows, spec), dict(executor.calls)
+
+    return _execute_relational(spec, tables, predict)
+
+
+def _execute_relational(spec, tables, predict):
+    """General relational plans, including keyed joins, scores and non-ID projections."""
     info = spec.info
     groups = {}
     for rel in info.relations:
@@ -123,9 +146,13 @@ def execute(spec, tables, predict):
 
     if len({id(group) for group in groups.values()}) != 1:
         raise ValueError(f"{spec.id}: disconnected relations")
-    result = relational.apply_tail(next(iter(groups.values())), spec)
+    return _project(next(iter(groups.values())), spec), dict(calls)
+
+
+def _project(frame, spec):
+    result = relational.apply_tail(frame, spec)
     fields = relational.scored_fields(spec)
     result = result[fields].rename(columns={field: output_name(field) for field in fields})
-    if not info.relational:
+    if not spec.info.relational:
         result = result.drop_duplicates()
-    return result, dict(calls)
+    return result

@@ -191,4 +191,8 @@ $$T_s^*(M)\le T_s(\mathrm{witness})\le D_s\le(1+\epsilon)T_s^*(\mathrm{all}).$$
 
 ## 15　조건부 조인 실행
 
-[노드 인계서](conditional-joins-handoff.ko.md)에서 실제 조인 실행과 CPU 재생을 구분한다. [실행기](../benchmarks/conditional_joins/executor.py)가 선택도와 입력 길이로 후속 작업을 예측한다. [선택형 커넥터](../src/lore/vllm/conditional/connector.py)는 현재 vLLM 스텝의 동적 계획, 추가 추정량을 제공한 대조군, 질의가 지정한 레이어별 경계를 같은 BF16 경로로 실행한다.
+[조인 실행기](../src/lore/integrations/conditional_joins.py)가 CUAD-13·14와 LEP-3·4·5에는 `joint`, FEV-7·8·9와 BIO-4, IMDB-8·9·10에는 `joint_resume`을 적용한다. 후자는 한쪽에서 첫 매치를 찾으면 반대쪽을 확인하고, 양쪽이 모두 살아 있는 문서만 남은 비교를 마친다. 입력 ID를 보존하므로 본문이 같은 두 문서도 각각 결과에 기여한다.
+
+[Qwen3 실행 경로](../src/lore/vllm/conditional/inference.py)는 프롬프트 길이, 사전 선택도와 측정한 하드웨어 비용을 사용한다. [커넥터](../src/lore/vllm/conditional/connector.py)는 계획기가 넘긴 레이어별 재계산 경계를 검증한다. 현재 스텝의 동적 계획과 다른 비교군은 [노드 인계서](conditional-joins-handoff.ko.md)의 `--compare` 또는 `--arms`로 지정한다.
+
+일반 `quailb.execute`에서는 비용 보정이 없으므로 비교 횟수로 분기 방향을 결정한다. 전체 간선이 필요한 정답 검산은 `join_edges`를 쓴다. §1–14의 물리 읽기, 공유 트리, 저장량 보장은 각각의 입력과 전제 조건을 갖는 계획 API다. 일반 vLLM 요청이나 KV 저장 정책에 이 조인 전용 실행기를 강제하지 않는다.
