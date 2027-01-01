@@ -136,7 +136,7 @@ import os
 import struct
 import threading
 import time
-from typing import Any, Iterable
+from typing import Any, Iterable, NamedTuple
 
 from lore.core.types import lore_env
 
@@ -10593,18 +10593,33 @@ def _snapshot_int32_tokens(prefix_ids, limit: int | None = None):
     return arr[:limit] if limit is not None else arr
 
 
+class BF16Layers(NamedTuple):
+    """Borrow a sequence of [K/V, tokens, heads, dim] views until the write returns."""
+
+    shape: tuple[int, int, int, int, int]
+    layers: Iterable
+
+
 def _raw_bf16_parts(t, header, kv):
-    """Bound synchronous BF16 dump staging even for multi-GiB documents."""
+    """Consume a layer at a time, reusing at most 64 MiB of pinned staging."""
     yield header
-    data = kv.contiguous().view(t.uint8).reshape(-1)
-    capacity = min(data.numel(), 64 << 20)
+    layers = kv.layers if isinstance(kv, BF16Layers) else kv
+    count, *shape = kv.shape
+    capacity = min(math.prod(shape) * 2, 64 << 20)
     if not capacity:
-        return
-    staging = t.empty(capacity, dtype=t.uint8, pin_memory=True) if data.is_cuda else None
-    for part in data.split(capacity):
-        if staging is not None:
-            part = staging[:part.numel()].copy_(part)
-        yield memoryview(part.numpy())
+        raise ValueError("Empty BF16 layer")
+    staging = None
+    for _, layer in zip(range(count), layers, strict=True):
+        if layer.dtype != t.bfloat16 or list(layer.shape) != shape:
+            raise ValueError("Unexpected BF16 layer dtype or layout")
+        data = layer.contiguous().view(t.uint8).reshape(-1)
+        for part in data.split(capacity):
+            if part.is_cuda:
+                if staging is None:
+                    staging = t.empty(capacity, dtype=t.uint8, pin_memory=True)
+                part = staging[:part.numel()].copy_(part)
+            yield memoryview(part.numpy())
+        del layer, data, part
 
 
 def _write_atomic_bytes(
@@ -11040,14 +11055,20 @@ def dump_kv_tensor(
     `fp8_e4m3fn`, `fp8_e5m2`, `fp32`, `int8`, packed `nvfp4`/`int4` + optional `kv_scales`)
     into `dump_to` in LORE (`.qkv` + `.meta`) or LMCache (`.lmc` 256-token chunks) format.
     """
+    layered = isinstance(kv, BF16Layers)
+    if layered and (dump_mode != "lore" or codec_name != "bf16" or async_write
+                    or dump_to.startswith("s3://") or logical_dtype is not None
+                    or kv_scales is not None or kv.shape[1] != 2 or min(kv.shape) <= 0):
+        raise ValueError("Layered dumps require a synchronous local BF16 store")
+    dtype = t.bfloat16 if layered else kv.dtype
     if dump_mode == "lore":
-        validate_bf16_kv(kv.dtype, codec_name)
+        validate_bf16_kv(dtype, codec_name)
         if logical_dtype is not None:
             validate_bf16_kv(logical_dtype, codec_name)
     eff_model = (
         model
         if dump_mode == "lmcache"
-        else salted_model_id(model, logical_dtype or kv.dtype)
+        else salted_model_id(model, logical_dtype or dtype)
     )
     local_dir, s3_url, target_id = _resolve_dump_targets(dump_to, write_through_s3)
     if local_dir is not None:
@@ -11127,7 +11148,7 @@ def dump_kv_tensor(
             return qkv_name, os.path.getsize(qkv_path)
 
     _nvcomp_ok = False
-    if kv.is_cuda and codec_name in ("bf16e8", "bf16z"):
+    if codec_name in ("bf16e8", "bf16z") and kv.is_cuda:
         try:
             import nvidia.nvcomp  # noqa: F401
             _nvcomp_ok = True
@@ -11136,7 +11157,7 @@ def dump_kv_tensor(
     use_qkv3 = (
         codec_name in TBP_CODEC_NAMES
         or (codec_name in ("bf16e8", "bf16z") and not _nvcomp_ok)
-        or kv.dtype != t.bfloat16
+        or dtype != t.bfloat16
         or logical_dtype is not None
         or kv_scales is not None
     )
@@ -11178,10 +11199,7 @@ def dump_kv_tensor(
                 total_layers=L,
             )
         else:
-            streaming = (
-                codec_name == "bf16" and local_dir and not s3_url and not async_write
-                and _env("QUAIL_KV_STREAM_DUMP") == "1"
-            )
+            streaming = codec_name == "bf16" and local_dir and not async_write
             payload, ext = (None, (0, 0)) if streaming else encode(t, kv, codec_name)
             if codec_name == "bf16e8" and os.getenv("LORE_BUILD_TILES") == "1":
                 from lore.vllm.hybrid_tiles import pack_tiles
@@ -11201,7 +11219,7 @@ def dump_kv_tensor(
                 _HDR.pack(MAGIC, P, L, H, D, CODECS[codec_name]) + _EXT.pack(*ext)
             ).ljust(HEADER_BYTES, b"\0")
         if payload is None:
-            size = len(hdr) + kv.numel() * kv.element_size()
+            size = len(hdr) + math.prod(kv.shape) * 2
             data_parts = _raw_bf16_parts(t, hdr, kv)
         else:
             size = len(hdr) + len(payload)

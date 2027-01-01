@@ -45,7 +45,6 @@ def configure(args):
         QUAIL_FORCE_PAGED="1",
         QUAIL_KV_TRACE_PLAN="1",
         QUAIL_KV_ASYNC_DUMP="0",
-        QUAIL_KV_STREAM_DUMP="1",
         QUAIL_KV_PINNED_GB=str((4 << 30) / 1e9),
     )
     for k in ("STORE", "DUMP", "A1_MS", "OVERLAP_PATH"):
